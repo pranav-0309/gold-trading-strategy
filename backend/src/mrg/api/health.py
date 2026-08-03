@@ -1,0 +1,96 @@
+"""GET /api/health — liveness + component status.
+
+Public (no auth) per docs/OPERATIONS.md §4.1.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Annotated
+
+from fastapi import APIRouter, Depends
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from mrg import __version__
+from mrg.config import get_settings
+from mrg.db import get_db
+from mrg.models import AuditLog, Candle, RegimeState
+from mrg.schemas import HealthComponentStatus, HealthResponse
+
+router = APIRouter()
+
+
+def _db_ok(db: Session) -> bool:
+    try:
+        db.execute(text("SELECT 1"))
+        return True
+    except Exception:
+        return False
+
+
+def _last_candle_age_seconds(db: Session) -> int | None:
+    row = (
+        db.query(Candle)
+        .filter(Candle.instrument == "XAU_USD", Candle.granularity == "H4")
+        .order_by(Candle.timestamp.desc())
+        .first()
+    )
+    if row is None:
+        return None
+    ts = row.timestamp
+    # stored as ISO 8601 UTC
+    if ts.endswith("Z"):
+        ts = ts[:-1] + "+00:00"
+    candle_dt = datetime.fromisoformat(ts)
+    if candle_dt.tzinfo is None:
+        candle_dt = candle_dt.replace(tzinfo=timezone.utc)
+    age = (datetime.now(tz=timezone.utc) - candle_dt).total_seconds()
+    return int(age)
+
+
+def _last_audit_at(db: Session, message_prefix: str) -> str | None:
+    row = (
+        db.query(AuditLog)
+        .filter(AuditLog.message.like(f"{message_prefix}%"))
+        .order_by(AuditLog.timestamp.desc())
+        .first()
+    )
+    return row.timestamp if row is not None else None
+
+
+@router.get("/health", response_model=HealthResponse)
+def health(
+    db: Annotated[Session, Depends(get_db)],
+) -> HealthResponse:
+    settings = get_settings()
+    db_ok = _db_ok(db)
+    last_candle_age = _last_candle_age_seconds(db) if db_ok else None
+    last_regime_at = _last_audit_at(db, "eval_regime_done") if db_ok else None
+    last_signal_at = _last_audit_at(db, "eval_signal_done") if db_ok else None
+    last_regime_row = (
+        db.query(RegimeState).order_by(RegimeState.date.desc()).first()
+        if db_ok
+        else None
+    )
+
+    components = HealthComponentStatus(
+        database="ok" if db_ok else "error",
+        oanda_api="unknown",  # Phase 0 doesn't poll OANDA continuously
+        last_candle_age_seconds=last_candle_age,
+        last_regime_eval_at=last_regime_at,
+        last_signal_eval_at=last_signal_at,
+        open_positions=0,  # Phase 0 has no live positions
+    )
+
+    # Overall status: ok if DB is reachable; degraded if a key table is empty.
+    status = "ok" if db_ok else "error"
+    if db_ok and last_candle_age is None and last_regime_row is None:
+        status = "degraded"
+
+    return HealthResponse(
+        status=status,
+        components=components,
+        version=__version__,
+        mode=settings.mode,
+    )

@@ -1,0 +1,121 @@
+"""APScheduler wiring for the four Phase 0 jobs.
+
+Schedule (per docs/ARCHITECTURE.md §7 and docs/STRATEGY.md §4):
+- ingest_4h_candles: 04:05, 08:05, 12:05, 16:05, 20:05, 00:05 UAE
+- ingest_daily:     01:00 UAE
+- ingest_events:    01:30 UAE
+- eval_regime:      01:15 UAE (15 min after ingest_daily)
+
+Uses AsyncIOScheduler so jobs can `await` OANDA / FMP / FRED calls directly.
+A per-job lock prevents re-entrancy (a slow run is skipped if the previous
+one is still in flight).
+"""
+from __future__ import annotations
+
+import asyncio
+from typing import Awaitable, Callable
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from mrg.utils import UAE
+from mrg.utils.logging import get_logger
+
+log = get_logger("mrg.jobs.scheduler")
+
+_locks: dict[str, asyncio.Lock] = {}
+
+
+def _guarded(name: str, fn: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+    async def _wrapped() -> None:
+        lock = _locks.setdefault(name, asyncio.Lock())
+        if lock.locked():
+            log.warning("job_skipped_still_running", job=name)
+            return
+        async with lock:
+            try:
+                await fn()
+            except Exception as exc:  # belt-and-suspenders; jobs already log
+                log.error("job_uncaught", job=name, error=str(exc))
+
+    return _wrapped
+
+
+def build_scheduler() -> AsyncIOScheduler:
+    sched = AsyncIOScheduler(timezone=UAE)
+
+    # 4H candle ingestion at 04:05, 08:05, 12:05, 16:05, 20:05, 00:05 UAE.
+    for hour, minute in [(0, 5), (4, 5), (8, 5), (12, 5), (16, 5), (20, 5)]:
+        sched.add_job(
+            _guarded("ingest_4h_candles", _run_ingest_candles),
+            CronTrigger(hour=hour, minute=minute, timezone=UAE),
+            id=f"ingest_4h_candles_{hour:02d}{minute:02d}",
+            replace_existing=True,
+            max_instances=1,
+        )
+
+    sched.add_job(
+        _guarded("ingest_daily", _run_ingest_daily),
+        CronTrigger(hour=1, minute=0, timezone=UAE),
+        id="ingest_daily",
+        replace_existing=True,
+        max_instances=1,
+    )
+    sched.add_job(
+        _guarded("eval_regime", _run_eval_regime),
+        CronTrigger(hour=1, minute=15, timezone=UAE),
+        id="eval_regime",
+        replace_existing=True,
+        max_instances=1,
+    )
+    sched.add_job(
+        _guarded("ingest_events", _run_ingest_events),
+        CronTrigger(hour=1, minute=30, timezone=UAE),
+        id="ingest_events",
+        replace_existing=True,
+        max_instances=1,
+    )
+
+    return sched
+
+
+async def _run_ingest_candles() -> None:
+    from mrg.jobs import ingest_candles
+
+    await ingest_candles.run()
+
+
+async def _run_ingest_daily() -> None:
+    from mrg.jobs.ingest_daily import run
+
+    await run()
+
+
+async def _run_ingest_events() -> None:
+    from mrg.jobs.ingest_events import run
+
+    await run()
+
+
+async def _run_eval_regime() -> None:
+    from mrg.jobs.eval_regime import run
+
+    # The job is synchronous internally (regime state machine is in-process)
+    run()
+
+
+# Eager-mode runners used by tests and one-shot triggers.
+async def trigger_ingest_candles() -> None:
+    await _run_ingest_candles()
+
+
+async def trigger_ingest_daily() -> None:
+    await _run_ingest_daily()
+
+
+async def trigger_ingest_events() -> None:
+    await _run_ingest_events()
+
+
+def trigger_eval_regime() -> None:
+    _run_eval_regime()

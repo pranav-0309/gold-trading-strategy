@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+build/
+dist/
+*.log
+*.tsbuildinfo
+.npm
+.pnpm-store/
+.turbo/
+
+# Env
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Data (SQLite, logs)
+data/
+backend/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+logs/
+*.log
+
+# Backtest reports (generated PNGs)
+reports/
+
+# Tests
+.pytest_cache/
+.coverage
+.tox/
+.nox/
+
+# Docker
+.docker/
+
+# OS
+Thumbs.db
