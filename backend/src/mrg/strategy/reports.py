@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from dataclasses import asdict, is_dataclass
 from datetime import datetime
 
 
@@ -271,6 +272,26 @@ def render_charts(
         paths.append(p)
 
     return paths
+
+
+def to_json_payload(result: dict) -> dict:
+    """Serialize a `BacktestResult` to dashboard-friendly JSON."""
+    def _serialize(obj):
+        if is_dataclass(obj):
+            return _serialize(asdict(obj))
+        if isinstance(obj, dict):
+            return {k: _serialize(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_serialize(x) for x in obj]
+        if isinstance(obj, datetime):
+            return obj.isoformat()
+        if hasattr(obj, "value"):
+            return obj.value
+        return obj
+
+    out = _serialize(dict(result))
+    out.setdefault("run_id", "")
+    return out
 
 
 def _stdev(xs: list[float]) -> float:

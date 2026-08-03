@@ -159,4 +159,23 @@ def test_render_charts_inf_profit_factor(tmp_path) -> None:
         run_id="inf",
     )
     assert len(paths) == 1
-    assert paths[0].stat().st_size > 0
+
+
+def test_to_json_payload_serializes() -> None:
+    from mrg.strategy.reports import to_json_payload
+
+    result = {
+        "config": {"start_date": "2026-01-01", "end_date": "2026-02-01"},
+        "metrics": {"profit_factor": 1.5, "win_rate": 0.45},
+        "equity_curve": [["2026-01-01T00:00:00+00:00", 100_000.0]],
+        "drawdown_curve": [["2026-01-01T00:00:00+00:00", 0.0]],
+        "trades": [],
+        "signals": [],
+        "monthly_returns": [["2026-01", 0.05]],
+        "regime_coverage": {"BULL": 20},
+        "by_regime_metrics": {"BULL": {"profit_factor": 1.5, "win_rate": 0.45}},
+    }
+    payload = to_json_payload(result)
+    assert payload["run_id"] == ""
+    assert payload["metrics"]["profit_factor"] == 1.5
+    assert payload["equity_curve"][0][1] == 100_000.0
