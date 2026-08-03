@@ -17,6 +17,9 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 
+from mrg.strategy.indicators import donchian_high
+from mrg.strategy.regime import RegimeEvaluation
+
 
 class Side(StrEnum):
     LONG = "LONG"
@@ -196,3 +199,47 @@ def in_event_window(
         if candle_ts.timestamp() < ev_ts <= window_end:
             return True
     return False
+
+
+def evaluate_signal(
+    candle: Candle,
+    candle_history: list[Candle],
+    regime: RegimeEvaluation | None,
+    upcoming_events: list[Event],
+    mode: Mode = "full",
+) -> Signal | None:
+    """Entry conditions when no position is open (STRATEGY.md §6).
+
+    Returns a Signal(type=ENTRY) iff all of:
+    1. regime is BULL or MIXED (BEAR blocks)
+    2. Donchian 50 breakout: candle.close > max(high of previous 50)
+    3. Not within 24h of an event
+
+    `units=None` is a placeholder; the driver fills it via
+    `compute_position_size` (after MIXED halving).
+    """
+    if regime is None or regime.state == "BEAR":
+        return None
+    if in_event_window(candle.timestamp, upcoming_events, hours_before=24):
+        return None
+
+    donchian_level = donchian_high(candle_history, period=50, include_current=False)
+    if donchian_level is None or candle.close <= donchian_level:
+        return None
+
+    context = {
+        "regime_state": regime.state,
+        "regime_persistent_days": regime.persistent_days,
+        "donchian_level": donchian_level,
+        "candle_close": candle.close,
+        "mode": mode,
+    }
+    return Signal(
+        type=SignalType.ENTRY,
+        side=Side.LONG,
+        timestamp=candle.timestamp,
+        price=candle.close,
+        units=None,
+        reason="donchian_breakout",
+        context=context,
+    )

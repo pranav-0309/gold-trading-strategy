@@ -222,3 +222,106 @@ def test_in_event_window_includes_event_at_window_end() -> None:
     upcoming = [Event(timestamp=event_ts, type="FOMC", name="FOMC")]
     assert in_event_window(candle_ts, upcoming, hours_before=24) is True
 
+
+def _make_candles(closes: list) -> list:
+    from mrg.strategy.engine import Candle
+    base = datetime(2026, 8, 1, 0, 0, 0, tzinfo=timezone.utc)
+    return [
+        Candle(
+            timestamp=base.replace(hour=(4 * i) % 24) + timedelta(hours=24 * (i // 6)),
+            open=c, high=c, low=c, close=c, volume=100,
+        )
+        for i, c in enumerate(closes)
+    ]
+
+
+def _dummy_regime(state: str = "BULL"):
+    from mrg.strategy.regime import RegimeEvaluation
+    return RegimeEvaluation(
+        state=state, tips_bullish=True, dxy_bullish=True, vix_bullish=True,
+        persistent_days=2, tips_20d_change=0.0, dxy_50sma=100.0, vix_5d_change=0.0,
+    )
+
+
+def test_evaluate_signal_returns_none_in_bear() -> None:
+    from mrg.strategy.engine import evaluate_signal
+
+    candles = _make_candles([100.0] * 50 + [105.0])
+    sig = evaluate_signal(
+        candle=candles[-1], candle_history=candles,
+        regime=_dummy_regime("BEAR"), upcoming_events=[],
+    )
+    assert sig is None
+
+
+def test_evaluate_signal_returns_entry_on_donchian_breakout() -> None:
+    from mrg.strategy.engine import evaluate_signal, SignalType, Side
+
+    closes = [100.0] * 50 + [101.0]
+    candles = _make_candles(closes)
+    sig = evaluate_signal(
+        candle=candles[-1], candle_history=candles,
+        regime=_dummy_regime("BULL"), upcoming_events=[],
+    )
+    assert sig is not None
+    assert sig.type is SignalType.ENTRY
+    assert sig.side is Side.LONG
+    assert sig.units is None
+    assert sig.price == closes[-1]
+
+
+def test_evaluate_signal_blocks_in_event_window() -> None:
+    from datetime import timedelta
+    from mrg.strategy.engine import evaluate_signal, Event
+
+    closes = [100.0] * 50 + [101.0]
+    candles = _make_candles(closes)
+    upcoming = [
+        Event(
+            timestamp=candles[-1].timestamp + timedelta(hours=12),
+            type="FOMC", name="FOMC",
+        )
+    ]
+    sig = evaluate_signal(
+        candle=candles[-1], candle_history=candles,
+        regime=_dummy_regime("BULL"), upcoming_events=upcoming,
+    )
+    assert sig is None
+
+
+def test_evaluate_signal_no_entry_when_no_breakout() -> None:
+    from mrg.strategy.engine import evaluate_signal
+
+    closes = [100.0] * 60
+    candles = _make_candles(closes)
+    sig = evaluate_signal(
+        candle=candles[-1], candle_history=candles,
+        regime=_dummy_regime("BULL"), upcoming_events=[],
+    )
+    assert sig is None
+
+
+def test_evaluate_signal_allows_mixed_regime() -> None:
+    from mrg.strategy.engine import evaluate_signal, SignalType
+
+    closes = [100.0] * 50 + [101.0]
+    candles = _make_candles(closes)
+    sig = evaluate_signal(
+        candle=candles[-1], candle_history=candles,
+        regime=_dummy_regime("MIXED"), upcoming_events=[],
+    )
+    assert sig is not None
+    assert sig.type is SignalType.ENTRY
+
+
+def test_evaluate_signal_returns_none_when_regime_is_none() -> None:
+    from mrg.strategy.engine import evaluate_signal
+
+    closes = [100.0] * 50 + [101.0]
+    candles = _make_candles(closes)
+    sig = evaluate_signal(
+        candle=candles[-1], candle_history=candles,
+        regime=None, upcoming_events=[],
+    )
+    assert sig is None
+
