@@ -222,3 +222,36 @@ def test_run_backtest_same_data_same_metrics() -> None:
     r2 = run_backtest(cfg, candles=candles, daily_indicators=[], events=[])
     assert r1.metrics == r2.metrics
     assert r1.run_id != r2.run_id
+
+
+def test_run_segmented_runs_three_segments() -> None:
+    from mrg.strategy.backtest import run_segmented
+
+    cfg = BacktestConfig(
+        start_date=date(2026, 1, 1), end_date=date(2026, 3, 1),
+    )
+    results = run_segmented(cfg, candles=[], daily_indicators=[], events=[])
+    assert set(results.keys()) == {"full", "pre_2022", "post_2022"}
+    for r in results.values():
+        assert r.metrics["num_trades"] == 0
+
+
+def test_run_rolling_oos_walks_train_test_windows() -> None:
+    """Rolling OOS with start=2026-01-01, train_months=6, test_months=1, roll_months=1
+    produces a sequence of windows from cursor=2026-07-01 onward, advancing by 1 month.
+    """
+    from mrg.strategy.backtest import run_rolling_oos
+
+    cfg = BacktestConfig(
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 9, 1),
+        train_months=6,
+        test_months=1,
+        roll_months=1,
+    )
+    results = run_rolling_oos(cfg, candles=[], daily_indicators=[], events=[])
+    # Cursor starts at start + train_months = 2026-07-01, advances by 1 month.
+    # Windows: cursor in {2026-07-01, 2026-08-01, 2026-09-01} -> 3 results
+    assert len(results) == 3
+    for r in results:
+        assert r.metrics["num_trades"] == 0

@@ -8,7 +8,7 @@ import dataclasses
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Literal
 
 import yaml
@@ -349,3 +349,69 @@ def run_backtest(
         regime_coverage=coverage,
         by_regime_metrics=by_regime,
     )
+
+
+def _add_months(d: date, months: int) -> date:
+    """Add `months` to a date, clamping the day to the new month's length."""
+    month_index = d.month - 1 + months
+    new_year = d.year + month_index // 12
+    new_month = month_index % 12 + 1
+    # Use 28 as a safe day for all months
+    return date(new_year, new_month, min(d.day, 28))
+
+
+def run_rolling_oos(
+    config: BacktestConfig, candles: list[Candle], daily_indicators: list, events: list[Event]
+) -> list[BacktestResult]:
+    """Rolling out-of-sample: for each `roll_months` window from start_date
+    to end_date, run a backtest over [window_start - train_months,
+    window_start + test_months].
+    """
+    results: list[BacktestResult] = []
+    start = config.start_date
+    end = config.end_date
+    cursor = _add_months(start, config.train_months)
+    while cursor <= end:
+        test_end = _add_months(cursor, config.test_months)
+        train_start = _add_months(cursor, -config.train_months)
+
+        window_cfg = dataclasses.replace(
+            config, start_date=train_start, end_date=test_end,
+        )
+        window_candles = _filter_candles_by_date(candles, train_start, test_end)
+        results.append(
+            run_backtest(window_cfg, window_candles, daily_indicators, events)
+        )
+        cursor = _add_months(cursor, config.roll_months)
+    return results
+
+
+def run_segmented(
+    config: BacktestConfig, candles: list[Candle], daily_indicators: list, events: list[Event]
+) -> dict[str, BacktestResult]:
+    """Run one segment (full / pre-2022 / post-2022) end-to-end."""
+    if config.segments is None:
+        segments = [
+            ("full", date(2010, 1, 1), date(2026, 7, 31)),
+            ("pre_2022", date(2010, 1, 1), date(2021, 12, 31)),
+            ("post_2022", date(2022, 1, 1), date(2026, 7, 31)),
+        ]
+    else:
+        segments = config.segments
+
+    out: dict[str, BacktestResult] = {}
+    for name, seg_start, seg_end in segments:
+        seg_cfg = dataclasses.replace(
+            config, start_date=seg_start, end_date=seg_end,
+        )
+        seg_candles = _filter_candles_by_date(candles, seg_start, seg_end)
+        out[name] = run_backtest(seg_cfg, seg_candles, daily_indicators, events)
+    return out
+
+
+def _filter_candles_by_date(
+    candles: list[Candle], start: date, end: date
+) -> list[Candle]:
+    start_ts = datetime(start.year, start.month, start.day, tzinfo=timezone.utc)
+    end_ts = datetime(end.year, end.month, end.day, 23, 59, 59, tzinfo=timezone.utc)
+    return [c for c in candles if start_ts <= c.timestamp <= end_ts]
