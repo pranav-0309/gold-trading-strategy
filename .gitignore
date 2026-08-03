@@ -38,7 +38,7 @@ dist/
 .DS_Store
 
 # Data (SQLite, logs)
-data/
+/data/
 backend/data/
 *.db
 *.db-journal
