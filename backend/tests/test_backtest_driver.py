@@ -255,3 +255,26 @@ def test_run_rolling_oos_walks_train_test_windows() -> None:
     assert len(results) == 3
     for r in results:
         assert r.metrics["num_trades"] == 0
+
+
+def test_persist_run_inserts_rows(db_session) -> None:
+    from mrg.strategy.backtest import persist_run, run_backtest
+
+    cfg = BacktestConfig(
+        start_date=date(2026, 1, 1), end_date=date(2026, 1, 3),
+    )
+    candles = []
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for i in range(10):
+        ts = base.replace(hour=(4 * i) % 24, day=1 + (4 * i) // 24)
+        candles.append(Candle(
+            timestamp=ts, open=100.0, high=101.0, low=99.0, close=100.5, volume=10,
+        ))
+    result = run_backtest(cfg, candles=candles, daily_indicators=[], events=[])
+    persist_run(result.run_id, result, db_session)
+
+    from mrg.models import BacktestRun
+    run = db_session.query(BacktestRun).filter_by(id=result.run_id).first()
+    assert run is not None
+    assert run.status == "COMPLETED"
+    assert run.metrics_json is not None

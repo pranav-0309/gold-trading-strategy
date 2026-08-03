@@ -415,3 +415,77 @@ def _filter_candles_by_date(
     start_ts = datetime(start.year, start.month, start.day, tzinfo=timezone.utc)
     end_ts = datetime(end.year, end.month, end.day, 23, 59, 59, tzinfo=timezone.utc)
     return [c for c in candles if start_ts <= c.timestamp <= end_ts]
+
+
+def persist_run(run_id: str, result: BacktestResult, db) -> None:
+    """Insert/upsert backtest_runs row + positions + trades.
+
+    Idempotent: existing run_id is overwritten. Used by both CLI and API.
+    """
+    import json as _json
+
+    from mrg.models import BacktestRun, Position as DBPosition, Trade as DBTrade
+
+    existing = db.query(BacktestRun).filter_by(id=run_id).one_or_none()
+    if existing is None:
+        db.add(BacktestRun(
+            id=run_id,
+            started_at=datetime.now(tz=timezone.utc).isoformat(),
+            completed_at=datetime.now(tz=timezone.utc).isoformat(),
+            status="COMPLETED",
+            config_json=_json.dumps({
+                "start_date": str(result.config.start_date),
+                "end_date": str(result.config.end_date),
+                "mode": result.config.mode,
+            }),
+            metrics_json=_json.dumps(result.metrics),
+            error_message=None,
+        ))
+    else:
+        existing.status = "COMPLETED"
+        existing.completed_at = datetime.now(tz=timezone.utc).isoformat()
+        existing.metrics_json = _json.dumps(result.metrics)
+    db.commit()
+
+    # Idempotent re-run: clear prior rows for this run_id
+    db.query(DBTrade).filter_by(run_id=run_id).delete()
+    db.query(DBPosition).filter_by(run_id=run_id).delete()
+    db.commit()
+
+    for trade in result.trades:
+        if db.query(DBPosition).filter_by(id=trade.position_id).one_or_none() is None:
+            db.add(DBPosition(
+                id=trade.position_id,
+                opened_at=trade.opened_at.isoformat(),
+                closed_at=trade.closed_at.isoformat(),
+                side=trade.side.value,
+                original_units=trade.units,
+                remaining_units=0,
+                entry_price=trade.entry_price,
+                exit_price=trade.exit_price,
+                initial_stop=trade.entry_price * 0.95,
+                current_stop=trade.entry_price * 0.95,
+                trim_count=0,
+                realized_pnl=trade.pnl,
+                regime_at_entry=trade.regime_at_entry,
+                regime_at_exit=trade.regime_at_exit,
+                run_id=run_id,
+            ))
+        db.add(DBTrade(
+            id=trade.id,
+            position_id=trade.position_id,
+            opened_at=trade.opened_at.isoformat(),
+            closed_at=trade.closed_at.isoformat(),
+            side=trade.side.value,
+            units=trade.units,
+            entry_price=trade.entry_price,
+            exit_price=trade.exit_price,
+            pnl=trade.pnl,
+            fees=trade.fees,
+            r_multiple=trade.r_multiple,
+            regime_at_entry=trade.regime_at_entry,
+            regime_at_exit=trade.regime_at_exit,
+            exit_reason=trade.exit_reason.value,
+            run_id=run_id,
+        ))
+    db.commit()
