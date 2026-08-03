@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import dataclasses
 import pytest
 
 from mrg.strategy.engine import (
@@ -324,4 +325,200 @@ def test_evaluate_signal_returns_none_when_regime_is_none() -> None:
         regime=None, upcoming_events=[],
     )
     assert sig is None
+
+
+def _open_position(units: int = 30, atr_at_entry: float = 10.0, age_candles: int = 0):
+    from datetime import timedelta
+    from mrg.strategy.engine import Position, Side
+
+    base = datetime(2026, 8, 1, tzinfo=timezone.utc)
+    return Position(
+        id="p1", side=Side.LONG, original_units=units, remaining_units=units,
+        entry_price=2000.0,
+        entry_time=base - timedelta(hours=4 * age_candles),
+        initial_stop=2000.0 - 1.5 * atr_at_entry,
+        current_stop=2000.0 - 1.5 * atr_at_entry,
+        trim_count=0, unrealized_pnl=0.0,
+        atr_at_entry=atr_at_entry, current_atr=atr_at_entry,
+        trailing_high=2000.0,
+    )
+
+
+def test_update_position_trim_1_at_plus_1_atr() -> None:
+    from mrg.strategy.engine import update_position, Candle, SignalType
+
+    pos = _open_position(units=30, atr_at_entry=10.0)
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2009.0, high=2011.0, low=2008.0, close=2010.5, volume=10,
+    )
+    new_pos, sig = update_position(pos, candle, regime=_dummy_regime("BULL"))
+    assert sig is not None
+    assert sig.type is SignalType.TRIM_1
+    assert new_pos.remaining_units == 20
+    assert new_pos.trim_count == 1
+    assert new_pos.current_stop == 2000.0
+
+
+def test_update_position_stop_at_minus_1_5_atr() -> None:
+    from mrg.strategy.engine import update_position, Candle, SignalType
+
+    pos = _open_position(units=30, atr_at_entry=10.0)
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=1989.0, high=1990.0, low=1983.0, close=1984.5, volume=10,
+    )
+    new_pos, sig = update_position(pos, candle, regime=_dummy_regime("BULL"))
+    assert sig is not None
+    assert sig.type is SignalType.STOP
+    assert new_pos.remaining_units == 0
+
+
+def test_update_position_does_not_trigger_on_close_above_stop() -> None:
+    from mrg.strategy.engine import update_position, Candle
+
+    pos = _open_position(units=30, atr_at_entry=10.0)
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=1990.0, high=1992.0, low=1983.0, close=1990.0, volume=10,
+    )
+    new_pos, sig = update_position(pos, candle, regime=_dummy_regime("BULL"))
+    assert sig is None
+    assert new_pos.remaining_units == 30
+
+
+def test_update_position_time_stop_at_80_candles() -> None:
+    from mrg.strategy.engine import update_position, Candle, SignalType
+
+    pos = _open_position(units=30, atr_at_entry=10.0, age_candles=80)
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2005.0, high=2009.0, low=2004.0, close=2005.5, volume=10,
+    )
+    new_pos, sig = update_position(pos, candle, regime=_dummy_regime("BULL"))
+    assert sig is not None
+    assert sig.type is SignalType.TIME_EXIT
+    assert new_pos.remaining_units == 0
+
+
+def test_update_position_regime_exit_on_bear() -> None:
+    from mrg.strategy.engine import update_position, Candle, SignalType
+
+    pos = _open_position(units=30, atr_at_entry=10.0, age_candles=10)
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2010.0, high=2011.0, low=2009.0, close=2010.5, volume=10,
+    )
+    new_pos, sig = update_position(pos, candle, regime=_dummy_regime("BEAR"))
+    assert sig is not None
+    assert sig.type is SignalType.REGIME_EXIT
+    assert new_pos.remaining_units == 0
+
+
+def test_update_position_small_account_tp_at_1x_atr() -> None:
+    from mrg.strategy.engine import update_position, Candle, SignalType
+
+    pos = _open_position(units=10, atr_at_entry=10.0, age_candles=10)
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2009.0, high=2011.0, low=2008.0, close=2010.5, volume=10,
+    )
+    new_pos, sig = update_position(
+        pos, candle, regime=_dummy_regime("BULL"), mode="small_account"
+    )
+    assert sig is not None
+    assert sig.type is SignalType.TIME_EXIT
+    assert new_pos.remaining_units == 0
+
+
+def test_update_position_no_signal_when_idle() -> None:
+    from mrg.strategy.engine import update_position, Candle
+
+    pos = _open_position(units=30, atr_at_entry=10.0, age_candles=10)
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2003.0, high=2004.0, low=2002.0, close=2003.5, volume=10,
+    )
+    new_pos, sig = update_position(pos, candle, regime=_dummy_regime("BULL"))
+    assert sig is None
+    assert new_pos.remaining_units == 30
+
+
+def test_update_position_trim_2_at_plus_2_atr() -> None:
+    """After trim 1, candle high >= trim2_level triggers trim 2."""
+    from mrg.strategy.engine import update_position, Candle, SignalType
+
+    pos = _open_position(units=30, atr_at_entry=10.0, age_candles=5)
+    pos = dataclasses.replace(pos, trim_count=1, remaining_units=20,
+                               current_stop=2000.0)  # already trimmed
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2019.0, high=2021.0, low=2018.0, close=2020.5, volume=10,
+    )
+    new_pos, sig = update_position(pos, candle, regime=_dummy_regime("BULL"))
+    assert sig is not None
+    assert sig.type is SignalType.TRIM_2
+    assert new_pos.remaining_units == 10  # 20 // 2 = 10
+    assert new_pos.trim_count == 2
+    assert new_pos.current_stop == 2000.0 + 1 * 10  # entry + 1 ATR
+
+
+def test_update_position_trailing_stop_trigger() -> None:
+    """After trim 2, chandelier trail ratchets; close below new stop fires STOP."""
+    from mrg.strategy.engine import update_position, Candle, SignalType
+
+    pos = _open_position(units=30, atr_at_entry=10.0, age_candles=15)
+    pos = dataclasses.replace(pos, trim_count=2, remaining_units=10,
+                               current_stop=2005.0, trailing_high=2020.0,
+                               current_atr=10.0)
+    # New high at 2030, trailing stop = 2030 - 2*10 = 2010 (ratchets up from 2005)
+    # Close at 2008 triggers trailing stop
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2025.0, high=2030.0, low=2007.0, close=2008.0, volume=10,
+    )
+    new_pos, sig = update_position(pos, candle, regime=_dummy_regime("BULL"),
+                                    atr_current=10.0)
+    assert sig is not None
+    assert sig.type is SignalType.STOP
+    assert new_pos.remaining_units == 0
+
+
+def test_update_position_trailing_stop_ratchet_no_trigger() -> None:
+    """Chandelier trail ratchets up but close stays above new stop — no exit."""
+    from mrg.strategy.engine import update_position, Candle
+
+    pos = _open_position(units=30, atr_at_entry=10.0, age_candles=15)
+    pos = dataclasses.replace(pos, trim_count=2, remaining_units=10,
+                               current_stop=2005.0, trailing_high=2020.0,
+                               current_atr=10.0)
+    # New high at 2030, trailing stop = 2030 - 2*10 = 2010
+    # Close at 2012 stays above 2010
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2025.0, high=2030.0, low=2028.0, close=2029.0, volume=10,
+    )
+    new_pos, sig = update_position(pos, candle, regime=_dummy_regime("BULL"),
+                                    atr_current=10.0)
+    assert sig is None
+    assert new_pos.current_stop == 2010.0  # ratcheted from 2005
+    assert new_pos.trailing_high == 2030.0
+
+
+def test_update_position_small_account_stop_trigger() -> None:
+    """Small-account stop fires when close <= current_stop."""
+    from mrg.strategy.engine import update_position, Candle, SignalType
+
+    pos = _open_position(units=10, atr_at_entry=10.0, age_candles=5)
+    # initial_stop = current_stop = 2000 - 1.5*10 = 1985
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=1989.0, high=1990.0, low=1983.0, close=1984.5, volume=10,
+    )
+    new_pos, sig = update_position(
+        pos, candle, regime=_dummy_regime("BULL"), mode="small_account"
+    )
+    assert sig is not None
+    assert sig.type is SignalType.STOP
+    assert new_pos.remaining_units == 0
 

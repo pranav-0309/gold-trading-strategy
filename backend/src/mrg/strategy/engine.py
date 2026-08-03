@@ -12,6 +12,7 @@ mode alternative path (FLAT -> LONG -> TP at +1xATR -> FLAT).
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -243,3 +244,182 @@ def evaluate_signal(
         reason="donchian_breakout",
         context=context,
     )
+
+
+TIME_STOP_CANDLES = 80
+
+
+def update_position(
+    position: Position,
+    candle: Candle,
+    regime: RegimeEvaluation | None,
+    mode: Mode = "full",
+    atr_current: float | None = None,
+) -> tuple[Position, Signal | None]:
+    """Per-candle position state machine (STRATEGY.md §6/§8/§11).
+
+    Full mode: trim 1 at +1× ATR, trim 2 at +2× ATR, trailing ⅓ with 2× ATR
+    chandelier, stop on close-triggered basis, time stop at 80 candles,
+    regime exit on BEAR flip.
+
+    Small-account mode: no trim states, full close at +1× ATR, stop on
+    0.1× ATR, time stop at 80 candles.
+    """
+    params = params_for_mode(mode, 0.0)
+    atr_used = atr_current if atr_current is not None else position.atr_at_entry
+
+    candles_since_entry = max(
+        0,
+        int((candle.timestamp - position.entry_time).total_seconds() // (4 * 3600)),
+    )
+    age_exceeded = candles_since_entry >= TIME_STOP_CANDLES
+
+    if regime is not None and regime.state == "BEAR" and position.remaining_units > 0:
+        sig = Signal(
+            type=SignalType.REGIME_EXIT,
+            side=position.side,
+            timestamp=candle.timestamp,
+            price=candle.close,
+            units=position.remaining_units,
+            reason="regime_bear",
+            context={"candles_since_entry": candles_since_entry},
+        )
+        return _close_position(position), sig
+
+    if mode == "small_account":
+        return _update_small_account(position, candle, params, age_exceeded)
+
+    return _update_full_spec(position, candle, atr_used, age_exceeded)
+
+
+def _update_full_spec(
+    position: Position, candle: Candle, atr_current: float, age_exceeded: bool
+) -> tuple[Position, Signal | None]:
+    entry = position.entry_price
+    trim1_level = entry + 1 * position.atr_at_entry
+    trim2_level = entry + 2 * position.atr_at_entry
+
+    if candle.close <= position.current_stop and position.remaining_units > 0:
+        sig = Signal(
+            type=SignalType.STOP, side=position.side,
+            timestamp=candle.timestamp, price=candle.close,
+            units=position.remaining_units, reason="stop_close_trigger",
+            context={"current_stop": position.current_stop, "candle_low": candle.low},
+        )
+        return _close_position(position), sig
+
+    if (
+        position.trim_count == 0
+        and position.remaining_units > 0
+        and candle.high >= trim1_level
+    ):
+        trim_units = position.original_units // 3
+        if trim_units <= 0:
+            sig = Signal(
+                type=SignalType.TRIM_1, side=position.side,
+                timestamp=candle.timestamp, price=candle.close,
+                units=position.remaining_units,
+                reason="trim1_close_all_small_units", context={},
+            )
+            return _close_position(position), sig
+        new_pos = _replace(
+            position,
+            remaining_units=position.remaining_units - trim_units,
+            trim_count=1, current_stop=entry,
+        )
+        sig = Signal(
+            type=SignalType.TRIM_1, side=position.side,
+            timestamp=candle.timestamp, price=candle.close,
+            units=trim_units, reason="trim_1_at_plus_1_atr",
+            context={"trim1_level": trim1_level, "candle_high": candle.high},
+        )
+        return new_pos, sig
+
+    if (
+        position.trim_count == 1
+        and position.remaining_units > 0
+        and candle.high >= trim2_level
+    ):
+        trim_units = position.remaining_units // 2
+        if trim_units > 0:
+            new_pos = _replace(
+                position,
+                remaining_units=position.remaining_units - trim_units,
+                trim_count=2, current_stop=entry + 1 * position.atr_at_entry,
+            )
+            sig = Signal(
+                type=SignalType.TRIM_2, side=position.side,
+                timestamp=candle.timestamp, price=candle.close,
+                units=trim_units, reason="trim_2_at_plus_2_atr",
+                context={"trim2_level": trim2_level},
+            )
+            return new_pos, sig
+
+    if position.trim_count == 2 and position.remaining_units > 0:
+        new_trailing_high = max(position.trailing_high, candle.high)
+        new_stop = new_trailing_high - 2 * atr_current
+        if new_stop > position.current_stop:
+            new_pos = _replace(
+                position, current_stop=new_stop,
+                trailing_high=new_trailing_high, current_atr=atr_current,
+            )
+            if candle.close <= new_stop:
+                sig = Signal(
+                    type=SignalType.STOP, side=position.side,
+                    timestamp=candle.timestamp, price=candle.close,
+                    units=position.remaining_units,
+                    reason="trailing_stop_close_trigger",
+                    context={"trailing_high": new_trailing_high, "new_stop": new_stop},
+                )
+                return _close_position(new_pos), sig
+            return new_pos, None
+
+    if age_exceeded and position.remaining_units > 0:
+        sig = Signal(
+            type=SignalType.TIME_EXIT, side=position.side,
+            timestamp=candle.timestamp, price=candle.close,
+            units=position.remaining_units, reason="time_stop_80_candles",
+            context={"candles_since_entry": 80},
+        )
+        return _close_position(position), sig
+
+    return position, None
+
+
+def _update_small_account(
+    position: Position, candle: Candle, params: SizingParams, age_exceeded: bool
+) -> tuple[Position, Signal | None]:
+    entry = position.entry_price
+    assert params.take_profit_atr_mult is not None
+    tp_level = entry + params.take_profit_atr_mult * position.atr_at_entry
+    if candle.close <= position.current_stop and position.remaining_units > 0:
+        sig = Signal(
+            type=SignalType.STOP, side=position.side,
+            timestamp=candle.timestamp, price=candle.close,
+            units=position.remaining_units, reason="small_account_stop", context={},
+        )
+        return _close_position(position), sig
+    if candle.high >= tp_level and position.remaining_units > 0:
+        sig = Signal(
+            type=SignalType.TIME_EXIT, side=position.side,
+            timestamp=candle.timestamp, price=candle.close,
+            units=position.remaining_units, reason="small_account_tp_1x_atr",
+            context={"tp_level": tp_level},
+        )
+        return _close_position(position), sig
+    if age_exceeded and position.remaining_units > 0:
+        sig = Signal(
+            type=SignalType.TIME_EXIT, side=position.side,
+            timestamp=candle.timestamp, price=candle.close,
+            units=position.remaining_units, reason="time_stop_80_candles", context={},
+        )
+        return _close_position(position), sig
+    return position, None
+
+
+def _close_position(position: Position) -> Position:
+    return _replace(position, remaining_units=0)
+
+
+def _replace(position: Position, **changes) -> Position:
+    return dataclasses.replace(position, **changes)
