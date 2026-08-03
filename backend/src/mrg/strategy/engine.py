@@ -177,3 +177,22 @@ def compute_position_size(
     if actual_risk_pct > p.per_trade_risk_cap_pct:
         return 0
     return units
+
+
+def in_event_window(
+    candle_ts: datetime, upcoming_events: list[Event], hours_before: int = 24
+) -> bool:
+    """True if the candle falls within `hours_before` of any event.
+
+    Per STRATEGY.md §10: block entries in the 24h before FOMC / CPI / NFP /
+    PCE / ECB. Returns True if any event timestamp is in the half-open
+    window (candle_ts, candle_ts + hours_before].
+    """
+    if not upcoming_events:
+        return False
+    window_end = candle_ts.timestamp() + hours_before * 3600
+    for ev in upcoming_events:
+        ev_ts = ev.timestamp.timestamp()
+        if candle_ts.timestamp() < ev_ts <= window_end:
+            return True
+    return False

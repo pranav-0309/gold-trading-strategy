@@ -1,7 +1,7 @@
 """Tests for the strategy engine: signals, position updates, dataclass shapes."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -184,4 +184,41 @@ def test_donchian_high_include_current() -> None:
         for i in range(10)
     ]
     assert donchian_high(candles, period=5, include_current=True) == 109
+
+
+def test_in_event_window_blocks_within_24h() -> None:
+    from mrg.strategy.engine import in_event_window, Event
+
+    candle_ts = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc)
+    event_ts = datetime(2026, 8, 1, 18, 0, 0, tzinfo=timezone.utc)
+    upcoming = [Event(timestamp=event_ts, type="FOMC", name="FOMC Statement")]
+    assert in_event_window(candle_ts, upcoming, hours_before=24) is True
+
+
+def test_in_event_window_allows_far_away_events() -> None:
+    from mrg.strategy.engine import in_event_window, Event
+
+    candle_ts = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc)
+    event_ts = datetime(2026, 8, 3, 12, 0, 0, tzinfo=timezone.utc)
+    upcoming = [Event(timestamp=event_ts, type="FOMC", name="FOMC")]
+    assert in_event_window(candle_ts, upcoming, hours_before=24) is False
+
+
+def test_in_event_window_excludes_event_at_candle_ts() -> None:
+    """An event that already happened at candle_ts is excluded (no look-ahead)."""
+    from mrg.strategy.engine import Event, in_event_window
+
+    candle_ts = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc)
+    upcoming = [Event(timestamp=candle_ts, type="FOMC", name="FOMC")]
+    assert in_event_window(candle_ts, upcoming, hours_before=24) is False
+
+
+def test_in_event_window_includes_event_at_window_end() -> None:
+    """An event exactly at candle_ts + 24h is included (closed right edge)."""
+    from mrg.strategy.engine import Event, in_event_window
+
+    candle_ts = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc)
+    event_ts = candle_ts + timedelta(hours=24)
+    upcoming = [Event(timestamp=event_ts, type="FOMC", name="FOMC")]
+    assert in_event_window(candle_ts, upcoming, hours_before=24) is True
 
