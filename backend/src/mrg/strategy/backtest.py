@@ -5,13 +5,32 @@ Per docs/superpowers/specs/2026-08-02-phase-1-backtest-design.md §4.
 from __future__ import annotations
 
 import dataclasses
+import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Literal
 
 import yaml
 
-from mrg.strategy.engine import Candle, Position, Side, Signal, SignalType, Trade
+from mrg.strategy.engine import (
+    Candle,
+    Event,
+    Position,
+    Side,
+    Signal,
+    SignalType,
+    Trade,
+    compute_position_size,
+    evaluate_signal,
+    update_position,
+)
+from mrg.strategy.indicators import OHLCCandle, atr
+from mrg.strategy.reports import (
+    by_regime_breakdown,
+    compute_metrics,
+    monthly_returns,
+)
 
 
 @dataclass(frozen=True)
@@ -179,3 +198,154 @@ def _is_window_boundary(
     d = candle.timestamp.date()
     months_diff = (d.year - current_window_start.year) * 12 + (d.month - current_window_start.month)
     return months_diff >= config.roll_months
+
+
+def run_backtest(
+    config: BacktestConfig,
+    candles: list[Candle],
+    daily_indicators: list,
+    events: list[Event],
+) -> BacktestResult:
+    """Run a single backtest over the provided candles (no auto-backfill).
+
+    Auto-backfill is the caller's responsibility; this function operates
+    purely on the in-memory inputs. Phase 1 callers load from DB before
+    invoking this function.
+    """
+    cash = config.initial_capital_for_mode()
+    pos: Position | None = None
+    pending: list[PendingFill] = []
+    equity_curve: list[tuple[datetime, float]] = []
+    drawdown_curve: list[tuple[datetime, float]] = []
+    trades: list[Trade] = []
+    signals: list[Signal] = []
+    # TODO(Task 15/16): resolve last_regime from daily_indicators via RegimeStateMachine.
+    # Until then, all entries are blocked because evaluate_signal returns None when regime is None.
+    last_regime = None
+    pos_n = 0
+    seq = 0
+    peak = cash
+
+    candle_history: deque = deque(maxlen=200)
+
+    for candle in candles:
+        candle_history.append(candle)
+
+        # ATR from history
+        period = 14
+        atr_current = 0.0
+        if len(candle_history) >= period + 1:
+            ohlc = [OHLCCandle(
+                timestamp=c.timestamp, open=c.open, high=c.high, low=c.low, close=c.close
+            ) for c in candle_history]
+            atr_current = atr(ohlc, period) or 0.0
+
+        # 4a. Process pending fills
+        if pending:
+            pos, cash, new_trades, pending = _process_pending_fills(
+                candle, pending, pos, cash, config,
+            )
+            trades.extend(new_trades)
+
+        # 4b. Freeze ATR on the open position
+        if pos is not None and pos.atr_at_entry == 0.0 and atr_current > 0:
+            pos = dataclasses.replace(pos, atr_at_entry=atr_current, current_atr=atr_current)
+        elif pos is not None:
+            pos = dataclasses.replace(pos, current_atr=atr_current)
+
+        # 4c. Equity point + drawdown
+        if pos is not None:
+            if pos.side == Side.LONG:
+                unrealized = (candle.close - pos.entry_price) * pos.remaining_units
+            else:
+                unrealized = (pos.entry_price - candle.close) * pos.remaining_units
+        else:
+            unrealized = 0.0
+        equity = cash + unrealized
+        equity_curve.append((candle.timestamp, equity))
+        if equity > peak:
+            peak = equity
+        drawdown_curve.append((candle.timestamp, (equity - peak) / peak if peak > 0 else 0.0))
+
+        # 4d. Evaluate signal OR update open position
+        if pos is None:
+            risk_pct = config.risk_pct
+            if last_regime is not None and last_regime.state == "MIXED":
+                risk_pct *= 0.5
+            sig = evaluate_signal(
+                candle=candle, candle_history=list(candle_history),
+                regime=last_regime, upcoming_events=events, mode=config.mode,
+            )
+            if sig is not None:
+                signals.append(sig)
+                units = compute_position_size(
+                    account_equity=cash, atr=atr_current,
+                    regime=last_regime.state if last_regime else None,
+                    mode=config.mode, risk_pct=risk_pct,
+                )
+                if units == 0:
+                    signals.append(Signal(
+                        type=SignalType.ENTRY, side=Side.LONG,
+                        timestamp=candle.timestamp, price=candle.close,
+                        units=0, reason="sizing_rejected_hard_floor",
+                        context=sig.context,
+                    ))
+                else:
+                    pos_n += 1
+                    pending.append(PendingFill(
+                        type=SignalType.ENTRY, units=units,
+                        fill_price=candle.close, side=Side.LONG,
+                        sequence_in_position=0, position_n=pos_n,
+                    ))
+        else:
+            new_pos, sig = update_position(
+                position=pos, candle=candle, regime=last_regime,
+                mode=config.mode, atr_current=atr_current,
+            )
+            if sig is not None:
+                signals.append(sig)
+                if sig.type in (
+                    SignalType.TRIM_1, SignalType.TRIM_2,
+                    SignalType.STOP, SignalType.TIME_EXIT, SignalType.REGIME_EXIT,
+                ):
+                    seq += 1
+                    pending.append(PendingFill(
+                        type=sig.type, units=sig.units or new_pos.remaining_units,
+                        fill_price=sig.price, side=sig.side,
+                        sequence_in_position=seq, position_n=pos_n,
+                    ))
+            pos = new_pos
+
+    # 5. Force-close any open position at the end
+    if pos is not None and candles:
+        last_candle = candles[-1]
+        seq += 1
+        end_fill = PendingFill(
+            type=SignalType.TIME_EXIT, units=pos.remaining_units,
+            fill_price=last_candle.close - config.slippage_dollars,
+            side=pos.side, sequence_in_position=seq, position_n=pos_n,
+        )
+        pos, cash, end_trades, _ = _process_pending_fills(
+            last_candle, [end_fill], pos, cash, config,
+        )
+        trades.extend(end_trades)
+
+    # 6. Compute metrics
+    metrics = compute_metrics(trades, equity_curve)
+    monthly = monthly_returns(equity_curve)
+    by_regime = by_regime_breakdown(trades)
+    # TODO(Task 16): compute regime_coverage from daily_indicators (days per regime state).
+    coverage = {"BULL": 0, "BEAR": 0, "MIXED": 0}
+
+    return BacktestResult(
+        config=config,
+        run_id=str(uuid.uuid4()),
+        metrics=metrics,
+        equity_curve=equity_curve,
+        drawdown_curve=drawdown_curve,
+        trades=trades,
+        signals=signals,
+        monthly_returns=monthly,
+        regime_coverage=coverage,
+        by_regime_metrics=by_regime,
+    )

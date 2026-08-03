@@ -190,3 +190,35 @@ def test_process_pending_fills_full_close_to_zero_units() -> None:
     # cash should have been credited by exit_price * units = 2009.5 * 10 = 20095
     # starting cash 80000 + 20095 = 100095
     assert abs(cash - 100_095.0) < 1e-6
+
+
+def test_run_backtest_empty_candles_returns_empty_result() -> None:
+    from mrg.strategy.backtest import run_backtest
+
+    cfg = BacktestConfig(
+        start_date=date(2026, 1, 1), end_date=date(2026, 6, 1),
+    )
+    result = run_backtest(cfg, candles=[], daily_indicators=[], events=[])
+    assert result.metrics["num_trades"] == 0
+    assert result.equity_curve == []
+    assert result.run_id
+
+
+def test_run_backtest_same_data_same_metrics() -> None:
+    """Determinism gate: same config + data => identical metrics dict."""
+    from mrg.strategy.backtest import run_backtest
+
+    cfg = BacktestConfig(
+        start_date=date(2026, 1, 1), end_date=date(2026, 1, 3),
+    )
+    candles = []
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for i in range(20):
+        ts = base.replace(hour=(4 * i) % 24, day=1 + (4 * i) // 24)
+        candles.append(Candle(
+            timestamp=ts, open=100.0, high=101.0, low=99.0, close=100.5, volume=10,
+        ))
+    r1 = run_backtest(cfg, candles=candles, daily_indicators=[], events=[])
+    r2 = run_backtest(cfg, candles=candles, daily_indicators=[], events=[])
+    assert r1.metrics == r2.metrics
+    assert r1.run_id != r2.run_id
