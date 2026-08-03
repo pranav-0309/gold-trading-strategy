@@ -9,6 +9,13 @@ from collections import defaultdict
 from datetime import datetime
 
 
+_REGIME_COLORS: dict[str, str] = {
+    "BULL": "#22C55E",   # state.bull  per UI_DESIGN.md §1
+    "BEAR": "#EF4444",   # state.bear  per UI_DESIGN.md §1
+    "MIXED": "#F59E0B",  # state.mixed per UI_DESIGN.md §1
+}
+
+
 def compute_metrics(
     trades: list, equity_curve: list[tuple[datetime, float]]
 ) -> dict[str, float]:
@@ -166,6 +173,104 @@ def _daily_returns(equity_curve: list[tuple[datetime, float]]) -> list[float]:
             out.append((eq - prev) / prev)
         prev = eq
     return out
+
+
+
+
+def render_charts(
+    out_dir,
+    equity_curve: list[tuple[datetime, float]],
+    drawdown_curve: list[tuple[datetime, float]],
+    monthly_returns_: list[tuple[str, float]],
+    regime_coverage: dict[str, int],
+    by_regime_metrics: dict[str, dict[str, float]],
+    run_id: str,
+) -> list:
+    """Render the 5 PNG charts to `out_dir`. Returns list of paths."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from pathlib import Path
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plt.style.use("dark_background")
+    paths: list = []
+
+    if equity_curve:
+        fig, ax = plt.subplots(figsize=(10, 4))
+        xs = [t for t, _ in equity_curve]
+        ys = [v for _, v in equity_curve]
+        ax.plot(xs, ys, color="#d4af37", linewidth=1.2)
+        ax.set_title(f"Equity curve - {run_id}")
+        ax.set_ylabel("Equity ($)")
+        ax.grid(True, alpha=0.2)
+        p = out_dir / f"equity_{run_id}.png"
+        fig.tight_layout()
+        fig.savefig(p, dpi=100)
+        plt.close(fig)
+        paths.append(p)
+
+    if drawdown_curve:
+        fig, ax = plt.subplots(figsize=(10, 4))
+        xs = [t for t, _ in drawdown_curve]
+        ys = [v for _, v in drawdown_curve]
+        ax.fill_between(xs, ys, 0, color="#c0392b", alpha=0.6)
+        ax.set_title(f"Drawdown - {run_id}")
+        ax.set_ylabel("% below peak")
+        ax.grid(True, alpha=0.2)
+        p = out_dir / f"drawdown_{run_id}.png"
+        fig.tight_layout()
+        fig.savefig(p, dpi=100)
+        plt.close(fig)
+        paths.append(p)
+
+    if monthly_returns_:
+        fig, ax = plt.subplots(figsize=(10, 4))
+        keys = [k for k, _ in monthly_returns_]
+        vals = [v for _, v in monthly_returns_]
+        ax.bar(keys, vals, color="#27ae60")
+        ax.axhline(0, color="white", linewidth=0.5)
+        ax.set_title(f"Monthly returns - {run_id}")
+        ax.set_ylabel("Return")
+        ax.tick_params(axis="x", rotation=45)
+        p = out_dir / f"monthly_{run_id}.png"
+        fig.tight_layout()
+        fig.savefig(p, dpi=100)
+        plt.close(fig)
+        paths.append(p)
+
+    if regime_coverage:
+        fig, ax = plt.subplots(figsize=(6, 4))
+        states = list(regime_coverage.keys())
+        counts = [regime_coverage[s] for s in states]
+        colors_map = _REGIME_COLORS
+        ax.bar(states, counts, color=[colors_map.get(s, "#888") for s in states])
+        ax.set_title(f"Regime coverage - {run_id}")
+        ax.set_ylabel("Days")
+        p = out_dir / f"regime_coverage_{run_id}.png"
+        fig.tight_layout()
+        fig.savefig(p, dpi=100)
+        plt.close(fig)
+        paths.append(p)
+
+    if by_regime_metrics:
+        fig, ax = plt.subplots(figsize=(6, 4))
+        states = list(by_regime_metrics.keys())
+        pfs = [by_regime_metrics[s].get("profit_factor", 0.0) for s in states]
+        colors_map = _REGIME_COLORS
+        ax.bar(states, pfs, color=[colors_map.get(s, "#888") for s in states])
+        ax.axhline(1.0, color="white", linewidth=0.5, linestyle="--")
+        ax.set_title(f"PF by entry regime - {run_id}")
+        ax.set_ylabel("Profit factor")
+        p = out_dir / f"pf_by_regime_{run_id}.png"
+        fig.tight_layout()
+        fig.savefig(p, dpi=100)
+        plt.close(fig)
+        paths.append(p)
+
+    return paths
 
 
 def _stdev(xs: list[float]) -> float:

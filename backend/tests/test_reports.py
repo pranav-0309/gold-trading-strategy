@@ -78,3 +78,85 @@ def test_max_drawdown_pct_is_positive_magnitude() -> None:
               (datetime(2026, 1, 2, tzinfo=timezone.utc), 80_000.0)]
     m = compute_metrics([], equity)
     assert m["max_drawdown_pct"] == 0.2
+
+
+def test_render_charts_creates_pngs(tmp_path) -> None:
+    from mrg.strategy.reports import render_charts
+
+    equity = [(datetime(2026, 1, d, tzinfo=timezone.utc), 100_000.0 + d * 100.0)
+              for d in range(1, 32)]
+    drawdown = [(ts, -0.02) for ts, _ in equity]
+    monthly = [("2026-01", 0.05), ("2026-02", -0.02)]
+    coverage = {"BULL": 20, "BEAR": 5, "MIXED": 5}
+    by_regime = {"BULL": {"profit_factor": 1.5, "win_rate": 0.5, "num_trades": 10},
+                 "BEAR": {"profit_factor": 0.8, "win_rate": 0.3, "num_trades": 5},
+                 "MIXED": {"profit_factor": 1.1, "win_rate": 0.4, "num_trades": 7}}
+
+    out_dir = tmp_path / "charts"
+    paths = render_charts(
+        out_dir=out_dir, equity_curve=equity, drawdown_curve=drawdown,
+        monthly_returns_=monthly, regime_coverage=coverage,
+        by_regime_metrics=by_regime, run_id="test_run",
+    )
+    assert len(paths) == 5
+    for p in paths:
+        assert p.exists()
+        assert p.suffix == ".png"
+        assert p.stat().st_size > 0
+
+
+def test_render_charts_empty_inputs(tmp_path) -> None:
+    """All inputs empty → no charts, no exception."""
+    from mrg.strategy.reports import render_charts
+
+    paths = render_charts(
+        out_dir=tmp_path / "empty", equity_curve=[], drawdown_curve=[],
+        monthly_returns_=[], regime_coverage={}, by_regime_metrics={},
+        run_id="empty",
+    )
+    assert paths == []
+
+
+def test_render_charts_partial_inputs(tmp_path) -> None:
+    """Only equity_curve populated → exactly 1 PNG."""
+    from mrg.strategy.reports import render_charts
+
+    equity = [(datetime(2026, 1, d, tzinfo=timezone.utc), 100_000.0 + d * 100.0)
+              for d in range(1, 11)]
+    paths = render_charts(
+        out_dir=tmp_path / "partial", equity_curve=equity, drawdown_curve=[],
+        monthly_returns_=[], regime_coverage={}, by_regime_metrics={},
+        run_id="partial",
+    )
+    assert len(paths) == 1
+    assert paths[0].name == "equity_partial.png"
+
+
+def test_render_charts_unknown_regime_uses_fallback(tmp_path) -> None:
+    """Unknown regime key doesn't crash; uses fallback color."""
+    from mrg.strategy.reports import render_charts
+
+    coverage = {"BULL": 5, "WEIRD_STATE": 3}
+    paths = render_charts(
+        out_dir=tmp_path / "weird", equity_curve=[], drawdown_curve=[],
+        monthly_returns_=[], regime_coverage=coverage, by_regime_metrics={},
+        run_id="weird",
+    )
+    assert len(paths) == 1
+    assert paths[0].exists()
+
+
+def test_render_charts_inf_profit_factor(tmp_path) -> None:
+    """by_regime_metrics with profit_factor=inf renders without crashing."""
+    from mrg.strategy.reports import render_charts
+
+    by_regime = {"BULL": {"profit_factor": float("inf"), "win_rate": 1.0, "num_trades": 5},
+                 "BEAR": {"profit_factor": 0.5, "win_rate": 0.3, "num_trades": 3},
+                 "MIXED": {"profit_factor": 1.0, "win_rate": 0.4, "num_trades": 4}}
+    paths = render_charts(
+        out_dir=tmp_path / "inf", equity_curve=[], drawdown_curve=[],
+        monthly_returns_=[], regime_coverage={}, by_regime_metrics=by_regime,
+        run_id="inf",
+    )
+    assert len(paths) == 1
+    assert paths[0].stat().st_size > 0
