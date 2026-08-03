@@ -2,8 +2,23 @@
 
 from __future__ import annotations
 
+from sqlalchemy import inspect
+
+from mrg import db as db_module
 from mrg.audit import write as audit_write
 from mrg.models import AuditLog
+
+
+def test_position_run_id_column_exists(db_session) -> None:
+    cols = {c["name"]: c for c in inspect(db_module.engine).get_columns("positions")}
+    assert "run_id" in cols
+    assert cols["run_id"]["nullable"] is True
+
+
+def test_trade_run_id_column_exists(db_session) -> None:
+    cols = {c["name"]: c for c in inspect(db_module.engine).get_columns("trades")}
+    assert "run_id" in cols
+    assert cols["run_id"]["nullable"] is True
 
 
 def test_audit_writes_row(db_session) -> None:

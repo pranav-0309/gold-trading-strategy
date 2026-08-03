@@ -83,3 +83,23 @@ def date_change_over(series: Sequence[tuple[date, float]], lookback: int) -> flo
     if len(series) < lookback + 1:
         return None
     return series[-1][1] - series[-1 - lookback][1]
+
+
+def donchian_high(
+    candles: Sequence[OHLCCandle], period: int, include_current: bool = False
+) -> float | None:
+    """Return the highest high over the lookback window.
+
+    `include_current=False` (default) excludes the most recent candle so the
+    call is safe to use for "current close vs. previous N candles" — no
+    look-ahead. Returns None if there aren't enough candles in the window.
+    """
+    if period <= 0:
+        return None
+    if include_current:
+        window = candles[-period:]
+    else:
+        window = candles[-period - 1 : -1]
+    if len(window) < period:
+        return None
+    return max(c.high for c in window)

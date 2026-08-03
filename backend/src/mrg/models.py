@@ -93,6 +93,9 @@ class Position(Base):
     realized_pnl: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     regime_at_entry: Mapped[str] = mapped_column(Text, nullable=False)
     regime_at_exit: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    run_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (Index("idx_positions_run_id", "run_id"),)
 
 
 class Trade(Base):
@@ -112,8 +115,12 @@ class Trade(Base):
     regime_at_entry: Mapped[str] = mapped_column(Text, nullable=False)
     regime_at_exit: Mapped[str] = mapped_column(Text, nullable=False)
     exit_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    run_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
-    __table_args__ = (Index("idx_trades_closed_at", "closed_at"),)
+    __table_args__ = (
+        Index("idx_trades_closed_at", "closed_at"),
+        Index("idx_trades_run_id", "run_id"),
+    )
 
 
 class BacktestRun(Base):

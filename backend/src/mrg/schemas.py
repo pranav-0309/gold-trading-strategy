@@ -42,3 +42,53 @@ class OverviewResponse(BaseModel):
     system: dict  # mirrors health components; surfaced for the Overview page
     mode: Literal["paper", "live"]
     version: str
+
+
+class BacktestRunSummary(BaseModel):
+    id: str
+    started_at: str
+    completed_at: Optional[str] = None
+    status: str
+    mode: Optional[str] = None
+    segment: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    profit_factor: Optional[float] = None
+    win_rate: Optional[float] = None
+    max_drawdown_pct: Optional[float] = None
+    num_trades: Optional[int] = None
+
+
+class BacktestRunRequest(BaseModel):
+    mode: Literal["full", "small_account"] = "full"
+    start_date: str
+    end_date: str
+    initial_capital: float = 100_000.0
+    initial_capital_small: float = 1_000.0
+    risk_pct: float = 0.01
+    slippage_dollars: float = 0.50
+    commission_dollars: float = 0.0
+    rolling_oos_enabled: bool = False
+    segments: list[dict] | None = None
+
+
+class BacktestRunCreated(BaseModel):
+    id: str
+    status: Literal["RUNNING"]
+
+
+class BacktestRunDetail(BaseModel):
+    id: str
+    started_at: str
+    completed_at: Optional[str] = None
+    status: str
+    config: dict
+    metrics: dict
+    equity_curve: list[list]
+    drawdown_curve: list[list]
+    trades: list[dict]
+    signals: list[dict]
+    monthly_returns: list[list]
+    regime_coverage: dict
+    by_regime_metrics: dict
+    error_message: Optional[str] = None

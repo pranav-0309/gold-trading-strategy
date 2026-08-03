@@ -1,0 +1,180 @@
+"""Async OANDA v20 REST client.
+
+See module docstring in __init__.py for design notes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+import httpx
+from tenacity import (
+    AsyncRetrying,
+    RetryError,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
+
+from mrg.data.errors import (
+    OandaAuthError,
+    OandaError,
+    OandaRateLimitError,
+    OandaServerError,
+)
+
+
+@dataclass(frozen=True)
+class OandaCandle:
+    timestamp: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int
+
+
+@dataclass(frozen=True)
+class OandaAccount:
+    id: str
+    currency: str
+    balance: float
+    margin_used: float
+    margin_available: float
+    unrealized_pnl: float
+
+
+@dataclass(frozen=True)
+class OandaPosition:
+    instrument: str
+    units: float
+    avg_price: float
+    unrealized_pnl: float
+
+
+def _retry() -> AsyncRetrying:
+    return AsyncRetrying(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=8),
+        retry=retry_if_exception_type((OandaRateLimitError, OandaServerError, httpx.TransportError)),
+        reraise=True,
+    )
+
+
+def _classify(response: httpx.Response) -> None:
+    if response.status_code in (401, 403):
+        raise OandaAuthError(f"OANDA auth failed ({response.status_code}): {response.text[:200]}")
+    if response.status_code == 429:
+        raise OandaRateLimitError(f"OANDA rate limit: {response.text[:200]}")
+    if 500 <= response.status_code < 600:
+        raise OandaServerError(f"OANDA server error {response.status_code}: {response.text[:200]}")
+    if response.status_code >= 400:
+        raise OandaError(f"OANDA HTTP {response.status_code}: {response.text[:200]}")
+
+
+class OandaClient:
+    def __init__(self, api_key: str, account_id: str, base_url: str) -> None:
+        self._api_key = api_key
+        self._account_id = account_id
+        self._base_url = base_url.rstrip("/")
+        self._headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def _url(self, path: str) -> str:
+        return f"{self._base_url}{path}"
+
+    async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict:
+        async for attempt in _retry():
+            with attempt:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                    response = await client.get(self._url(path), headers=self._headers, params=params)
+                _classify(response)
+                return response.json()
+        raise OandaError("unreachable")  # pragma: no cover - retry exhausted path
+
+    async def get_candles(
+        self,
+        instrument: str,
+        granularity: str,
+        count: int | None = None,
+        to: str | None = None,
+    ) -> list[OandaCandle]:
+        """Fetch candles for an instrument.
+
+        Always sends alignmentTimezone=UTC, dailyAlignment=0, smooth=false so
+        boundaries are UTC-aligned and DST-stable.
+        """
+        params: dict[str, Any] = {
+            "granularity": granularity,
+            "alignmentTimezone": "UTC",
+            "dailyAlignment": 0,
+            "smooth": "false",
+        }
+        if count is not None:
+            params["count"] = count
+        if to is not None:
+            params["to"] = to
+        data = await self._get(f"/v3/instruments/{instrument}/candles", params=params)
+        return [_parse_candle(c) for c in data.get("candles", []) if not c.get("complete", True) or True]
+
+    async def get_account(self) -> OandaAccount:
+        data = await self._get(f"/v3/accounts/{self._account_id}")
+        a = data.get("account", {})
+        return OandaAccount(
+            id=str(a.get("id", self._account_id)),
+            currency=str(a.get("currency", "USD")),
+            balance=float(a.get("balance", 0.0)),
+            margin_used=float(a.get("marginUsed", 0.0)),
+            margin_available=float(a.get("marginAvailable", 0.0)),
+            unrealized_pnl=float(a.get("unrealizedPL", 0.0)),
+        )
+
+    async def get_positions(self) -> list[OandaPosition]:
+        data = await self._get(f"/v3/accounts/{self._account_id}/positions")
+        result: list[OandaPosition] = []
+        for p in data.get("positions", []):
+            instrument = str(p.get("instrument", ""))
+            long_units = float(p.get("long", {}).get("units", 0) or 0)
+            short_units = float(p.get("short", {}).get("units", 0) or 0)
+            units = long_units + short_units  # OANDA returns signed short units
+            if units == 0:
+                continue
+            avg_price = float(
+                (p.get("long") or {}).get("averagePrice", 0.0) or 0.0
+            ) or float((p.get("short") or {}).get("averagePrice", 0.0) or 0.0)
+            unrealized = float(
+                (p.get("long") or {}).get("unrealizedPL", 0.0) or 0.0
+            ) + float((p.get("short") or {}).get("unrealizedPL", 0.0) or 0.0)
+            result.append(
+                OandaPosition(
+                    instrument=instrument,
+                    units=units,
+                    avg_price=avg_price,
+                    unrealized_pnl=unrealized,
+                )
+            )
+        return result
+
+
+def _parse_candle(c: dict) -> OandaCandle:
+    mid = c.get("mid", {})
+    return OandaCandle(
+        timestamp=_parse_oanda_time(c["time"]),
+        open=float(mid.get("o", 0.0)),
+        high=float(mid.get("h", 0.0)),
+        low=float(mid.get("l", 0.0)),
+        close=float(mid.get("c", 0.0)),
+        volume=int(c.get("volume", 0)),
+    )
+
+
+def _parse_oanda_time(s: str) -> datetime:
+    # OANDA returns RFC3339 like "2026-08-01T20:00:00.000000000Z"
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    return datetime.fromisoformat(s)

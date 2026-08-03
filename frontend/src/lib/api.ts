@@ -87,3 +87,76 @@ export function fetchHealth(): Promise<HealthResponse> {
 export function fetchOverview(): Promise<OverviewResponse> {
   return getJson<OverviewResponse>("/api/overview", true);
 }
+
+export interface BacktestRunSummary {
+  id: string;
+  started_at: string;
+  completed_at: string | null;
+  status: string;
+  mode: "full" | "small_account" | null;
+  segment: string | null;
+  start_date: string | null;
+  end_date: string | null;
+  profit_factor: number | null;
+  win_rate: number | null;
+  max_drawdown_pct: number | null;
+  num_trades: number | null;
+}
+
+export interface BacktestRunRequest {
+  mode: "full" | "small_account";
+  start_date: string;
+  end_date: string;
+  initial_capital?: number;
+  initial_capital_small?: number;
+  risk_pct?: number;
+  slippage_dollars?: number;
+  commission_dollars?: number;
+  rolling_oos_enabled?: boolean;
+}
+
+export interface BacktestRunCreated {
+  id: string;
+  status: "RUNNING";
+}
+
+export interface BacktestRunDetail extends BacktestRunSummary {
+  config: Record<string, unknown>;
+  metrics: Record<string, number>;
+  equity_curve: Array<[string, number]>;
+  drawdown_curve: Array<[string, number]>;
+  trades: unknown[];
+  signals: unknown[];
+  monthly_returns: Array<[string, number]>;
+  regime_coverage: Record<string, number>;
+  by_regime_metrics: Record<string, Record<string, number>>;
+  error_message: string | null;
+}
+
+export function fetchBacktestRuns(): Promise<BacktestRunSummary[]> {
+  return getJson<BacktestRunSummary[]>("/api/backtest/runs", true);
+}
+
+export function createBacktestRun(
+  req: BacktestRunRequest,
+): Promise<BacktestRunCreated> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  Object.assign(headers, getAuthHeader());
+  return fetch(`${getApiUrl()}/api/backtest/runs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(req),
+  }).then((res) => {
+    if (res.status === 401) throw new AuthError();
+    if (!res.ok) throw new Error(`/api/backtest/runs failed: ${res.status}`);
+    return res.json() as Promise<BacktestRunCreated>;
+  });
+}
+
+export function fetchBacktestRun(id: string): Promise<BacktestRunDetail> {
+  return getJson<BacktestRunDetail>(`/api/backtest/runs/${id}`, true);
+}
+
+export function chartFileUrl(runId: string, name: string): string {
+  return `${getApiUrl()}/api/backtest/runs/${runId}/files/${name}.png`;
+}

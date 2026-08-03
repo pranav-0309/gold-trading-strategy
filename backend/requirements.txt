@@ -10,3 +10,5 @@ structlog>=24.4.0
 tenacity>=9.0.0
 yfinance>=0.2.40
 pandas>=2.2.0
+matplotlib>=3.8
+pyyaml>=6.0
