@@ -144,3 +144,24 @@ def test_trade_is_frozen() -> None:
     with pytest.raises(Exception):
         t.pnl = 999.0  # type: ignore[misc]
 
+
+def test_compute_position_size_uses_overridden_risk_pct() -> None:
+    from mrg.strategy.engine import compute_position_size
+
+    units = compute_position_size(
+        account_equity=100_000.0, atr=40.0, regime="BULL", mode="full", risk_pct=0.005
+    )
+    assert units == 8
+
+
+def test_compute_position_size_none_risk_uses_default() -> None:
+    from mrg.strategy.engine import compute_position_size
+    units = compute_position_size(100_000.0, 40.0, regime="BULL", mode="full", risk_pct=None)
+    assert units == 16
+
+
+def test_compute_position_size_rejects_non_positive_risk_pct() -> None:
+    from mrg.strategy.engine import compute_position_size
+    assert compute_position_size(100_000.0, 40.0, regime="BULL", mode="full", risk_pct=0.0) == 0
+    assert compute_position_size(100_000.0, 40.0, regime="BULL", mode="full", risk_pct=-0.005) == 0
+

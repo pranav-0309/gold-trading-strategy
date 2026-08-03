@@ -148,17 +148,24 @@ def compute_position_size(
     atr: float,
     regime: str | None = None,
     mode: Mode = "full",
+    risk_pct: float | None = None,
 ) -> int:
     """Compute position size in OANDA units (1 unit = 1 troy oz).
 
     Formula: units = risk_dollars / stop_distance, floored at 1, capped at
     max_units_cap. Rejects the trade if the resulting per-trade risk exceeds
     the hard floor (per_trade_risk_cap_pct).
+
+    `risk_pct=None` uses the mode's default. Pass an override
+    (e.g. 0.005 for MIXED regime) to halve sizing.
     """
     if atr <= 0 or account_equity <= 0:
         return 0
+    if risk_pct is not None and risk_pct <= 0:
+        return 0
     p = params_for_mode(mode, account_equity)
-    risk_dollars = account_equity * p.risk_pct
+    effective_risk_pct = p.risk_pct if risk_pct is None else risk_pct
+    risk_dollars = account_equity * effective_risk_pct
     stop_distance = atr * p.atr_mult_stop
     if stop_distance <= 0:
         return 0
