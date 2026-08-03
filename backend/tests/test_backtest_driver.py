@@ -1,9 +1,10 @@
 """Tests for the backtest driver (strategy/backtest.py)."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 
 from mrg.strategy.backtest import BacktestConfig
+from mrg.strategy.engine import Candle, Position, Side, SignalType
 
 
 def test_backtest_config_defaults() -> None:
@@ -31,3 +32,161 @@ def test_backtest_config_from_yaml(tmp_path) -> None:
     cfg = BacktestConfig.from_yaml(cfg_path.read_text())
     assert cfg.initial_capital == 50_000
     assert cfg.start_date == date(2026, 1, 1)
+
+
+def test_process_pending_fills_entry_opens_position() -> None:
+    from mrg.strategy.backtest import _process_pending_fills, PendingFill
+
+    candle = Candle(
+        timestamp=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        open=2000.0, high=2001.0, low=1999.0, close=2000.5, volume=10,
+    )
+    pending = [PendingFill(
+        type=SignalType.ENTRY, units=10, fill_price=2000.5,
+        side=Side.LONG, sequence_in_position=0, position_n=0,
+    )]
+    pos, cash, new_trades, new_pending = _process_pending_fills(
+        candle=candle, pending=pending, position=None, cash=100_000.0,
+        config=BacktestConfig(start_date=date(2026, 1, 1), end_date=date(2026, 12, 31)),
+    )
+    assert pos is not None
+    assert pos.remaining_units == 10
+    assert pos.entry_price == 2000.5
+    assert new_pending == []
+    assert new_trades == []
+
+
+def test_process_pending_fills_long_exit_uses_open_minus_slippage() -> None:
+    from mrg.strategy.backtest import _process_pending_fills, PendingFill
+
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2010.0, high=2011.0, low=2009.0, close=2010.5, volume=10,
+    )
+    pos = Position(
+        id="p1", side=Side.LONG, original_units=10, remaining_units=10,
+        entry_price=2000.0,
+        entry_time=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        initial_stop=1990.0, current_stop=1990.0, trim_count=0,
+        unrealized_pnl=0.0, atr_at_entry=5.0, current_atr=5.0, trailing_high=2000.0,
+    )
+    pending = [PendingFill(
+        type=SignalType.STOP, units=10, fill_price=2009.5,
+        side=Side.LONG, sequence_in_position=99, position_n=0,
+    )]
+    new_pos, cash, new_trades, new_pending = _process_pending_fills(
+        candle=candle, pending=pending, position=pos, cash=80_000.0,
+        config=BacktestConfig(start_date=date(2026, 1, 1), end_date=date(2026, 12, 31)),
+    )
+    assert new_pos is None
+    assert len(new_trades) == 1
+    assert abs(new_trades[0].pnl - 95.0) < 1e-6
+
+
+def test_is_window_boundary_first_candle_of_segment() -> None:
+    from mrg.strategy.backtest import _is_window_boundary
+
+    cfg = BacktestConfig(
+        start_date=date(2026, 1, 1), end_date=date(2026, 12, 31),
+        roll_months=1,
+    )
+    c = Candle(
+        timestamp=datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+        open=1, high=1, low=1, close=1, volume=1,
+    )
+    assert _is_window_boundary(c, cfg, current_window_start=date(2025, 12, 1)) is True
+    c2 = Candle(
+        timestamp=datetime(2026, 3, 1, 0, 0, 0, tzinfo=timezone.utc),
+        open=1, high=1, low=1, close=1, volume=1,
+    )
+    assert _is_window_boundary(c2, cfg, current_window_start=date(2026, 1, 1)) is True
+
+
+def test_process_pending_fills_short_exit_uses_open_plus_slippage() -> None:
+    """SHORT exit: fill at candle.open + slippage (unfavorable for shorts)."""
+    from mrg.strategy.backtest import _process_pending_fills, PendingFill
+
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=1990.0, high=1991.0, low=1989.0, close=1990.5, volume=10,
+    )
+    pos = Position(
+        id="p1", side=Side.SHORT, original_units=10, remaining_units=10,
+        entry_price=2000.0,
+        entry_time=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        initial_stop=2010.0, current_stop=2010.0, trim_count=0,
+        unrealized_pnl=0.0, atr_at_entry=5.0, current_atr=5.0, trailing_high=2000.0,
+    )
+    pending = [PendingFill(
+        type=SignalType.STOP, units=10, fill_price=1990.5,
+        side=Side.SHORT, sequence_in_position=99, position_n=0,
+    )]
+    new_pos, cash, new_trades, new_pending = _process_pending_fills(
+        candle=candle, pending=pending, position=pos, cash=80_000.0,
+        config=BacktestConfig(start_date=date(2026, 1, 1), end_date=date(2026, 12, 31)),
+    )
+    assert new_pos is None
+    assert len(new_trades) == 1
+    # SHORT exit: pnl = (entry - exit) * units
+    # exit_price = candle.open + slippage = 1990.0 + 0.5 = 1990.5
+    # pnl = (2000.0 - 1990.5) * 10 = 95.0
+    assert abs(new_trades[0].pnl - 95.0) < 1e-6
+
+
+def test_process_pending_fills_partial_exit_leaves_remaining_units() -> None:
+    """A trim fill of 5 units on a 10-unit position leaves 5 remaining."""
+    from mrg.strategy.backtest import _process_pending_fills, PendingFill
+
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2010.0, high=2011.0, low=2009.0, close=2010.5, volume=10,
+    )
+    pos = Position(
+        id="p1", side=Side.LONG, original_units=10, remaining_units=10,
+        entry_price=2000.0,
+        entry_time=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        initial_stop=1990.0, current_stop=1990.0, trim_count=0,
+        unrealized_pnl=0.0, atr_at_entry=5.0, current_atr=5.0, trailing_high=2000.0,
+    )
+    pending = [PendingFill(
+        type=SignalType.TRIM_1, units=5, fill_price=2010.0,
+        side=Side.LONG, sequence_in_position=1, position_n=0,
+    )]
+    new_pos, cash, new_trades, new_pending = _process_pending_fills(
+        candle=candle, pending=pending, position=pos, cash=80_000.0,
+        config=BacktestConfig(start_date=date(2026, 1, 1), end_date=date(2026, 12, 31)),
+    )
+    assert new_pos is not None
+    assert new_pos.remaining_units == 5
+    assert len(new_trades) == 1
+    assert new_trades[0].units == 5
+
+
+def test_process_pending_fills_full_close_to_zero_units() -> None:
+    """An exit that exhausts remaining_units returns position=None and credits cash."""
+    from mrg.strategy.backtest import _process_pending_fills, PendingFill
+
+    candle = Candle(
+        timestamp=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        open=2010.0, high=2011.0, low=2009.0, close=2010.5, volume=10,
+    )
+    pos = Position(
+        id="p1", side=Side.LONG, original_units=10, remaining_units=10,
+        entry_price=2000.0,
+        entry_time=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        initial_stop=1990.0, current_stop=1990.0, trim_count=0,
+        unrealized_pnl=0.0, atr_at_entry=5.0, current_atr=5.0, trailing_high=2000.0,
+    )
+    pending = [PendingFill(
+        type=SignalType.TIME_EXIT, units=10, fill_price=2010.0,
+        side=Side.LONG, sequence_in_position=2, position_n=0,
+    )]
+    new_pos, cash, new_trades, new_pending = _process_pending_fills(
+        candle=candle, pending=pending, position=pos, cash=80_000.0,
+        config=BacktestConfig(start_date=date(2026, 1, 1), end_date=date(2026, 12, 31)),
+    )
+    assert new_pos is None
+    assert len(new_trades) == 1
+    # cash should have been credited by exit_price * units = 2009.5 * 10 = 20095
+    # starting cash 80000 + 20095 = 100095
+    assert abs(cash - 100_095.0) < 1e-6

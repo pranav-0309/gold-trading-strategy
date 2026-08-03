@@ -4,13 +4,14 @@ Per docs/superpowers/specs/2026-08-02-phase-1-backtest-design.md §4.
 """
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Literal
 
 import yaml
 
-from mrg.strategy.engine import Side, Signal, SignalType, Trade
+from mrg.strategy.engine import Candle, Position, Side, Signal, SignalType, Trade
 
 
 @dataclass(frozen=True)
@@ -88,3 +89,93 @@ class BacktestResult:
     monthly_returns: list[tuple[str, float]]
     regime_coverage: dict[str, int]
     by_regime_metrics: dict[str, dict[str, float]]
+
+
+def _process_pending_fills(
+    candle: Candle,
+    pending: list[PendingFill],
+    position: Position | None,
+    cash: float,
+    config: "BacktestConfig",
+) -> tuple[Position | None, float, list[Trade], list[PendingFill]]:
+    """Execute fills scheduled at THIS candle's open (from signals at
+    PREVIOUS candle's close).
+
+    ENTRY fill: open new Position, debit cash by entry_price * units.
+    TRIM/STOP/TIME_EXIT/REGIME_EXIT fill: reduce remaining_units, realize
+    P&L as a Trade row, return (new_position, updated_cash, [trade], []).
+
+    Slippage applied unfavorably:
+    - Long entry: fill at candle.open + slippage
+    - Long exit:  fill at candle.open - slippage
+    """
+    remaining_pending = list(pending)
+    new_trades: list[Trade] = []
+    pos = position
+    cur_cash = cash
+
+    for fill in pending:
+        if pos is None and fill.type == SignalType.ENTRY:
+            entry_price = candle.open + config.slippage_dollars
+            pos = Position(
+                id=f"pos_{fill.position_n}",
+                side=fill.side,
+                original_units=fill.units,
+                remaining_units=fill.units,
+                entry_price=entry_price,
+                entry_time=candle.timestamp,
+                initial_stop=entry_price,
+                current_stop=entry_price,
+                trim_count=0,
+                unrealized_pnl=0.0,
+                atr_at_entry=0.0,
+                current_atr=0.0,
+                trailing_high=entry_price,
+            )
+            cur_cash -= entry_price * fill.units
+            remaining_pending.remove(fill)
+        elif pos is not None and fill.type != SignalType.ENTRY:
+            if pos.side == Side.LONG:
+                exit_price = candle.open - config.slippage_dollars
+            else:
+                exit_price = candle.open + config.slippage_dollars
+            units = min(fill.units, pos.remaining_units)
+            if pos.side == Side.LONG:
+                pnl = (exit_price - pos.entry_price) * units - config.commission_dollars
+            else:
+                pnl = (pos.entry_price - exit_price) * units - config.commission_dollars
+            cur_cash += exit_price * units
+            trade = Trade(
+                id=f"trade_{fill.position_n}_{fill.sequence_in_position}",
+                position_id=pos.id,
+                opened_at=pos.entry_time,
+                closed_at=candle.timestamp,
+                side=pos.side,
+                units=units,
+                entry_price=pos.entry_price,
+                exit_price=exit_price,
+                pnl=pnl,
+                fees=config.commission_dollars,
+                r_multiple=0.0,
+                regime_at_entry="",
+                regime_at_exit="",
+                exit_reason=fill.type,
+            )
+            new_trades.append(trade)
+            pos = dataclasses.replace(
+                pos, remaining_units=pos.remaining_units - units, unrealized_pnl=0.0
+            )
+            if pos.remaining_units == 0:
+                pos = None
+            remaining_pending.remove(fill)
+
+    return pos, cur_cash, new_trades, remaining_pending
+
+
+def _is_window_boundary(
+    candle: Candle, config: BacktestConfig, current_window_start: date
+) -> bool:
+    """True if `candle` is the first 4H candle of a new roll-month window."""
+    d = candle.timestamp.date()
+    months_diff = (d.year - current_window_start.year) * 12 + (d.month - current_window_start.month)
+    return months_diff >= config.roll_months
