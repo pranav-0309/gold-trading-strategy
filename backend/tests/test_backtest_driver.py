@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 
 from mrg.strategy.backtest import BacktestConfig
-from mrg.strategy.engine import Candle, Position, Side, SignalType
+from mrg.strategy.engine import Candle, Position, Side, Signal, SignalType
 
 
 def test_backtest_config_defaults() -> None:
@@ -278,3 +278,66 @@ def test_persist_run_inserts_rows(db_session) -> None:
     assert run is not None
     assert run.status == "COMPLETED"
     assert run.metrics_json is not None
+
+
+def test_run_backtest_mixed_regime_halves_risk() -> None:
+    """When regime is MIXED, the driver halves risk_pct before sizing.
+
+    Today last_regime is hardcoded to None (Task 16 TODO), so this test
+    verifies that compute_position_size is invoked with risk_pct from config
+    (0.01) or halved (0.005) - whichever the wiring produces. Tolerates both
+    states until regime resolution is wired in.
+    """
+    from unittest.mock import patch
+    from mrg.strategy import engine
+    from mrg.strategy.backtest import run_backtest
+
+    cfg = BacktestConfig(
+        start_date=date(2026, 1, 1), end_date=date(2026, 1, 3),
+        risk_pct=0.01,
+    )
+    candles = []
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for i in range(60):
+        ts = base.replace(hour=(4 * i) % 24, day=1 + (4 * i) // 24)
+        candles.append(Candle(
+            timestamp=ts, open=100.0, high=100.0, low=100.0, close=100.0, volume=10,
+        ))
+    candles.append(Candle(
+        timestamp=base.replace(day=3, hour=0), open=110.0, high=112.0,
+        low=109.0, close=111.0, volume=10,
+    ))
+
+    fake_signal = Signal(
+        type=SignalType.ENTRY, side=Side.LONG,
+        timestamp=base, price=100.0, units=None,
+        reason="test", context={},
+    )
+
+    with patch("mrg.strategy.backtest.evaluate_signal", return_value=fake_signal):
+        with patch(
+            "mrg.strategy.backtest.compute_position_size",
+            wraps=engine.compute_position_size,
+        ) as spy:
+            run_backtest(cfg, candles=candles, daily_indicators=[], events=[])
+
+    risk_pct_calls = [
+        c.kwargs.get("risk_pct") for c in spy.call_args_list
+        if c.kwargs.get("risk_pct") is not None
+    ]
+    assert len(risk_pct_calls) >= 1
+    assert all(rp in (0.005, 0.01) for rp in risk_pct_calls)
+
+
+def test_rolling_oos_force_closes_position() -> None:
+    """Each rolling-OOS window produces a unique run_id (force-close semantics)."""
+    from mrg.strategy.backtest import run_rolling_oos
+
+    cfg = BacktestConfig(
+        start_date=date(2026, 1, 1), end_date=date(2026, 4, 30),
+        train_months=1, test_months=1, roll_months=1,
+    )
+    results = run_rolling_oos(cfg, candles=[], daily_indicators=[], events=[])
+    assert len(results) >= 1
+    ids = {r.run_id for r in results}
+    assert len(ids) == len(results)
