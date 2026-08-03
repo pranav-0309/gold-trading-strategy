@@ -165,3 +165,23 @@ def test_compute_position_size_rejects_non_positive_risk_pct() -> None:
     assert compute_position_size(100_000.0, 40.0, regime="BULL", mode="full", risk_pct=0.0) == 0
     assert compute_position_size(100_000.0, 40.0, regime="BULL", mode="full", risk_pct=-0.005) == 0
 
+
+def test_donchian_high_excludes_current_candle() -> None:
+    from mrg.strategy.indicators import OHLCCandle, donchian_high
+
+    candles = [
+        OHLCCandle(timestamp=i, open=100 + i, high=100 + i, low=100 + i, close=100 + i)
+        for i in range(10)
+    ]
+    assert donchian_high(candles, period=5, include_current=False) == 108
+
+
+def test_donchian_high_include_current() -> None:
+    from mrg.strategy.indicators import OHLCCandle, donchian_high
+
+    candles = [
+        OHLCCandle(timestamp=i, open=100 + i, high=100 + i, low=100 + i, close=100 + i)
+        for i in range(10)
+    ]
+    assert donchian_high(candles, period=5, include_current=True) == 109
+
