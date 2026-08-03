@@ -1,0 +1,146 @@
+"""Tests for the strategy engine: signals, position updates, dataclass shapes."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+
+from mrg.strategy.engine import (
+    Candle,
+    Event,
+    Position,
+    Side,
+    Signal,
+    SignalType,
+    PositionState,
+    Trade,
+)
+
+
+def test_side_enum_values() -> None:
+    assert Side.LONG.value == "LONG"
+    assert Side.SHORT.value == "SHORT"
+
+
+def test_signal_type_enum_values() -> None:
+    expected = {"ENTRY", "TRIM_1", "TRIM_2", "STOP", "TIME_EXIT", "REGIME_EXIT"}
+    assert {s.name for s in SignalType} == expected
+
+
+def test_position_state_enum_values() -> None:
+    expected = {"FLAT", "LONG_TRIM_0", "LONG_TRIM_1", "LONG_TRIM_2", "LONG_TRAILING"}
+    assert {s.name for s in PositionState} == expected
+
+
+def test_signal_type_string_values() -> None:
+    assert SignalType.ENTRY.value == "ENTRY"
+    assert SignalType.TRIM_1.value == "TRIM_1"
+    assert SignalType.TRIM_2.value == "TRIM_2"
+    assert SignalType.STOP.value == "STOP"
+    assert SignalType.TIME_EXIT.value == "TIME_EXIT"
+    assert SignalType.REGIME_EXIT.value == "REGIME_EXIT"
+
+
+def test_position_state_string_values() -> None:
+    assert PositionState.FLAT.value == "FLAT"
+    assert PositionState.LONG_TRIM_0.value == "LONG_TRIM_0"
+    assert PositionState.LONG_TRIM_1.value == "LONG_TRIM_1"
+    assert PositionState.LONG_TRIM_2.value == "LONG_TRIM_2"
+    assert PositionState.LONG_TRAILING.value == "LONG_TRAILING"
+
+
+def test_candle_is_frozen() -> None:
+    c = Candle(
+        timestamp=datetime(2026, 8, 1, 0, 0, 0, tzinfo=timezone.utc),
+        open=1.0, high=2.0, low=0.5, close=1.5, volume=10,
+    )
+    with pytest.raises(Exception):
+        c.close = 99.0  # type: ignore[misc]
+
+
+def test_event_shape() -> None:
+    e = Event(timestamp=datetime(2026, 8, 1, 0, 0, 0, tzinfo=timezone.utc),
+              type="FOMC", name="FOMC Statement")
+    assert e.type == "FOMC"
+
+
+def test_position_required_fields() -> None:
+    p = Position(
+        id="p1", side=Side.LONG, original_units=10, remaining_units=10,
+        entry_price=100.0, entry_time=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        initial_stop=95.0, current_stop=95.0, trim_count=0,
+        unrealized_pnl=0.0, atr_at_entry=2.0, current_atr=2.0, trailing_high=100.0,
+    )
+    assert p.remaining_units == 10
+    assert p.trim_count == 0
+
+
+def test_trade_required_fields() -> None:
+    t = Trade(
+        id="t1", position_id="p1",
+        opened_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        closed_at=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        side=Side.LONG, units=3, entry_price=100.0, exit_price=103.0,
+        pnl=9.0, fees=0.0, r_multiple=1.5,
+        regime_at_entry="BULL", regime_at_exit="BULL",
+        exit_reason=SignalType.TRIM_1,
+    )
+    assert t.pnl == 9.0
+    assert t.exit_reason is SignalType.TRIM_1
+
+
+def test_position_is_mutable() -> None:
+    p = Position(
+        id="p1", side=Side.LONG, original_units=10, remaining_units=10,
+        entry_price=100.0, entry_time=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        initial_stop=95.0, current_stop=95.0, trim_count=0,
+        unrealized_pnl=0.0, atr_at_entry=2.0, current_atr=2.0, trailing_high=100.0,
+    )
+    p.current_stop = 96.0
+    p.remaining_units = 7
+    assert p.current_stop == 96.0
+    assert p.remaining_units == 7
+
+
+def test_event_is_frozen() -> None:
+    e = Event(timestamp=datetime(2026, 8, 1, tzinfo=timezone.utc),
+              type="FOMC", name="FOMC Statement")
+    with pytest.raises(Exception):
+        e.name = "Changed"  # type: ignore[misc]
+
+
+def test_signal_is_frozen() -> None:
+    s = Signal(
+        type=SignalType.ENTRY, side=Side.LONG,
+        timestamp=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        price=100.0, units=10, reason="breakout",
+        context={"atr": 2.0},
+    )
+    with pytest.raises(Exception):
+        s.reason = "changed"  # type: ignore[misc]
+
+
+def test_signal_can_be_constructed_with_context() -> None:
+    s = Signal(
+        type=SignalType.ENTRY, side=Side.LONG,
+        timestamp=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        price=100.0, units=10, reason="breakout",
+        context={"atr": 2.0, "donchian": 102.0},
+    )
+    assert s.context["atr"] == 2.0
+    assert s.context["donchian"] == 102.0
+
+
+def test_trade_is_frozen() -> None:
+    t = Trade(
+        id="t1", position_id="p1",
+        opened_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        closed_at=datetime(2026, 8, 2, tzinfo=timezone.utc),
+        side=Side.LONG, units=3, entry_price=100.0, exit_price=103.0,
+        pnl=9.0, fees=0.0, r_multiple=1.5,
+        regime_at_entry="BULL", regime_at_exit="BULL",
+        exit_reason=SignalType.TRIM_1,
+    )
+    with pytest.raises(Exception):
+        t.pnl = 999.0  # type: ignore[misc]
+

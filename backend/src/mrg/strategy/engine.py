@@ -13,7 +13,95 @@ mode alternative path (FLAT -> LONG -> TP at +1xATR -> FLAT).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
 from typing import Literal
+
+
+class Side(StrEnum):
+    LONG = "LONG"
+    SHORT = "SHORT"
+
+
+class SignalType(StrEnum):
+    ENTRY = "ENTRY"
+    TRIM_1 = "TRIM_1"
+    TRIM_2 = "TRIM_2"
+    STOP = "STOP"
+    TIME_EXIT = "TIME_EXIT"
+    REGIME_EXIT = "REGIME_EXIT"
+
+
+class PositionState(StrEnum):
+    FLAT = "FLAT"
+    LONG_TRIM_0 = "LONG_TRIM_0"
+    LONG_TRIM_1 = "LONG_TRIM_1"
+    LONG_TRIM_2 = "LONG_TRIM_2"
+    LONG_TRAILING = "LONG_TRAILING"
+
+
+@dataclass(frozen=True)
+class Candle:
+    timestamp: datetime  # UTC
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int
+
+
+@dataclass(frozen=True)
+class Event:
+    timestamp: datetime  # UTC
+    type: str
+    name: str
+
+
+@dataclass
+class Position:
+    id: str
+    side: Side
+    original_units: int
+    remaining_units: int
+    entry_price: float
+    entry_time: datetime
+    initial_stop: float
+    current_stop: float
+    trim_count: int
+    unrealized_pnl: float
+    atr_at_entry: float
+    current_atr: float
+    trailing_high: float
+
+
+@dataclass(frozen=True)
+class Signal:
+    type: SignalType
+    side: Side
+    timestamp: datetime
+    price: float
+    units: int | None
+    reason: str
+    context: dict[str, object]
+
+
+@dataclass(frozen=True)
+class Trade:
+    id: str
+    position_id: str
+    opened_at: datetime
+    closed_at: datetime
+    side: Side
+    units: int
+    entry_price: float
+    exit_price: float
+    pnl: float
+    fees: float
+    r_multiple: float
+    regime_at_entry: str
+    regime_at_exit: str
+    exit_reason: SignalType
+
 
 Mode = Literal["full", "small_account"]
 
