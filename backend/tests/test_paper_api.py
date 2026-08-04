@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 from mrg.api.auth import router as auth_router
+from mrg.api.regime import router as regime_router
 from mrg.api.signals import router as signals_router
 from mrg.api.trades import router as trades_router
 from mrg.config import get_settings
@@ -24,6 +25,7 @@ def _make_app():
     app.include_router(auth_router)
     app.include_router(trades_router)
     app.include_router(signals_router)
+    app.include_router(regime_router)
     return app
 
 
@@ -125,3 +127,28 @@ def test_signals_filter_by_fired(client):
                    auth=(settings.dashboard_username, settings.dashboard_password))
     assert r.status_code == 200
     assert r.json()["total_count"] == 1
+
+
+def test_regime_returns_timeline_and_indicators(client):
+    from mrg.models import DailyIndicator, RegimeState
+    Session = sessionmaker(bind=db_module.engine)
+    session = Session()
+    session.add(RegimeState(
+        date="2026-08-04", state="BULL",
+        tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
+        tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
+        vix_value=15.0, vix_5d_change=-0.5, tips_20d_change=-0.1,
+    ))
+    session.add(DailyIndicator(
+        indicator="TIPS10Y", date="2026-08-04", value=0.5,
+        extra_json='{"20d_change": -0.1}', stale_since=None,
+    ))
+    session.commit()
+
+    r = client.get("/api/regime",
+                   auth=(settings.dashboard_username, settings.dashboard_password))
+    assert r.status_code == 200
+    data = r.json()
+    assert len(data["timeline"]) == 1
+    assert data["timeline"][0]["state"] == "BULL"
+    assert "TIPS10Y" in data["indicators"]
