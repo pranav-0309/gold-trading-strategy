@@ -5,6 +5,7 @@ Schedule (per docs/ARCHITECTURE.md §7 and docs/STRATEGY.md §4):
 - ingest_daily:     01:00 UAE
 - ingest_events:    01:30 UAE
 - eval_regime:      01:15 UAE (15 min after ingest_daily)
+- eval_signal:      00:10, 04:10, 08:10, 12:10, 16:10, 20:10 UAE (Phase 2)
 
 Uses AsyncIOScheduler so jobs can `await` OANDA / FMP / FRED calls directly.
 A per-job lock prevents re-entrancy (a slow run is skipped if the previous
@@ -75,6 +76,13 @@ def build_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
         max_instances=1,
     )
+    sched.add_job(
+        _guarded("eval_signal", _run_eval_signal),
+        CronTrigger(hour="0,4,8,12,16,20", minute=10, timezone=UAE),
+        id="eval_signal",
+        replace_existing=True,
+        max_instances=1,
+    )
 
     return sched
 
@@ -104,6 +112,24 @@ async def _run_eval_regime() -> None:
     run()
 
 
+async def _run_eval_signal() -> None:
+    from mrg.jobs.eval_signal import run_eval_signal
+
+    run_eval_signal(bus=None)
+
+
+def replay_on_startup() -> int:
+    """Replay any candles missed since the last eval (bounded to 24h)."""
+    from mrg.db import SessionLocal
+    from mrg.paper.replay import replay_missed_candles
+
+    db = SessionLocal()
+    try:
+        return replay_missed_candles(db)
+    finally:
+        db.close()
+
+
 # Eager-mode runners used by tests and one-shot triggers.
 async def trigger_ingest_candles() -> None:
     await _run_ingest_candles()
@@ -119,3 +145,7 @@ async def trigger_ingest_events() -> None:
 
 def trigger_eval_regime() -> None:
     _run_eval_regime()
+
+
+async def trigger_eval_signal() -> None:
+    await _run_eval_signal()

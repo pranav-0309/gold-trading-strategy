@@ -1,12 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
-import { login } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 
 export default function LoginPage() {
@@ -18,20 +17,42 @@ export default function LoginPage() {
   const setCreds = useAuthStore((s) => s.setCredentials);
   const router = useRouter();
 
+  useEffect(() => {
+    fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/auth/me`, {
+      credentials: "include",
+    }).then((res) => {
+      if (res.ok) router.push("/");
+    });
+  }, [router]);
+
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
     setBusy(true);
     try {
-      const ok = await login(username, password);
-      if (!ok) {
+      const formData = new FormData();
+      formData.append("username", username);
+      formData.append("password", password);
+      const res = await fetch(
+        `${process.env.NEXT_PUBLIC_API_URL}/api/auth/login`,
+        {
+          method: "POST",
+          credentials: "include",
+          body: formData,
+        },
+      );
+      if (res.status === 204) {
+        if (remember) setCreds(username, password);
+        router.push("/");
+      } else if (res.status === 401) {
         setError("Invalid credentials");
-        return;
+      } else {
+        setError("Login failed. Please try again.");
       }
-      if (remember) setCreds(username, password);
-      router.push("/");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Login failed");
+      setError(
+        "Backend unavailable. Check that the API is reachable and try again.",
+      );
     } finally {
       setBusy(false);
     }

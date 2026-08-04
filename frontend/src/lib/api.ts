@@ -42,12 +42,41 @@ export interface LastClose {
   volume: number;
 }
 
+export interface OverviewOpenPosition {
+  id: string;
+  side: string;
+  remaining_units: number;
+  entry_price: number;
+  current_stop: number;
+  unrealized_pnl: number;
+}
+
+export interface OverviewRecentSignal {
+  id: string;
+  timestamp: string;
+  type: string;
+  side: string;
+  fired: boolean;
+  reason: string;
+}
+
+export interface OverviewSystemHealth {
+  last_eval_at: string | null;
+  mode: string;
+}
+
 export interface OverviewResponse {
   regime: RegimeInfo | null;
   last_close: LastClose | null;
   system: HealthResponse["components"];
   mode: "paper" | "live";
   version: string;
+  pnl_today: number;
+  pnl_week: number;
+  pnl_month: number;
+  open_positions: OverviewOpenPosition[];
+  recent_signals: OverviewRecentSignal[];
+  system_health: OverviewSystemHealth;
 }
 
 export class AuthError extends Error {
@@ -159,4 +188,137 @@ export function fetchBacktestRun(id: string): Promise<BacktestRunDetail> {
 
 export function chartFileUrl(runId: string, name: string): string {
   return `${getApiUrl()}/api/backtest/runs/${runId}/files/${name}.png`;
+}
+
+export interface Trade {
+  id: string;
+  position_id: string;
+  opened_at: string;
+  closed_at: string;
+  side: string;
+  units: number;
+  entry_price: number;
+  exit_price: number;
+  pnl: number;
+  r_multiple: number | null;
+  regime_at_entry: string;
+  regime_at_exit: string;
+  exit_reason: string;
+}
+
+export interface TradesResponse {
+  trades: Trade[];
+  total_count: number;
+  pnl_summary: { total_pnl: number; wins: number; losses: number };
+}
+
+export async function fetchTrades(filters: {
+  date_from?: string;
+  date_to?: string;
+  side?: string;
+  regime?: string;
+  exit_reason?: string;
+  limit?: number;
+}): Promise<TradesResponse> {
+  const params = new URLSearchParams();
+  if (filters.date_from) params.set("date_from", filters.date_from);
+  if (filters.date_to) params.set("date_to", filters.date_to);
+  if (filters.side) params.set("side", filters.side);
+  if (filters.regime) params.set("regime", filters.regime);
+  if (filters.exit_reason) params.set("exit_reason", filters.exit_reason);
+  params.set("limit", String(filters.limit ?? 200));
+  const res = await fetch(`${getApiUrl()}/api/trades?${params}`, {
+    credentials: "include",
+  });
+  if (!res.ok) throw new Error(`trades fetch failed: ${res.status}`);
+  return res.json() as Promise<TradesResponse>;
+}
+
+export interface Signal {
+  id: string;
+  timestamp: string;
+  type: string;
+  side: string;
+  fired: boolean;
+  reason: string;
+  context_json: Record<string, any>;
+  position_id: string | null;
+}
+
+export interface SignalsResponse {
+  signals: Signal[];
+  total_count: number;
+  by_type: Record<string, number>;
+}
+
+export async function fetchSignals(filters: {
+  date_from?: string;
+  date_to?: string;
+  type?: string;
+  side?: string;
+  fired?: number;
+  limit?: number;
+}): Promise<SignalsResponse> {
+  const params = new URLSearchParams();
+  if (filters.date_from) params.set("date_from", filters.date_from);
+  if (filters.date_to) params.set("date_to", filters.date_to);
+  if (filters.type) params.set("type", filters.type);
+  if (filters.side) params.set("side", filters.side);
+  if (filters.fired !== undefined) params.set("fired", String(filters.fired));
+  params.set("limit", String(filters.limit ?? 200));
+  const res = await fetch(`${getApiUrl()}/api/signals?${params}`, {
+    credentials: "include",
+  });
+  if (!res.ok) throw new Error(`signals fetch failed: ${res.status}`);
+  return res.json() as Promise<SignalsResponse>;
+}
+
+export interface RegimeDay {
+  date: string;
+  state: string;
+  tips_bullish: boolean;
+  dxy_bullish: boolean;
+  vix_bullish: boolean;
+  persistent_days: number;
+}
+
+export interface IndicatorPoint {
+  date: string;
+  value: number;
+  extra: Record<string, any>;
+}
+
+export interface RegimeResponse {
+  timeline: RegimeDay[];
+  indicators: Record<string, IndicatorPoint[]>;
+  stats: { days_bull: number; days_bear: number; days_mixed: number };
+}
+
+export async function fetchRegime(filters: {
+  date_from?: string;
+  date_to?: string;
+}): Promise<RegimeResponse> {
+  const params = new URLSearchParams();
+  if (filters.date_from) params.set("date_from", filters.date_from);
+  if (filters.date_to) params.set("date_to", filters.date_to);
+  const res = await fetch(`${getApiUrl()}/api/regime?${params}`, {
+    credentials: "include",
+  });
+  if (!res.ok) throw new Error(`regime fetch failed: ${res.status}`);
+  return res.json() as Promise<RegimeResponse>;
+}
+
+export interface EquityResponse {
+  equity_curve: Array<[string, number]>;
+  drawdown_curve: Array<[string, number]>;
+  monthly_returns: Array<[string, number]>;
+  metrics: Record<string, number>;
+}
+
+export async function fetchEquity(mode: 'paper' | 'live', date_from?: string): Promise<EquityResponse> {
+  const params = new URLSearchParams({ mode });
+  if (date_from) params.set('date_from', date_from);
+  const res = await fetch(`${getApiUrl()}/api/equity?${params}`, { credentials: 'include' });
+  if (!res.ok) throw new Error(`equity fetch failed: ${res.status}`);
+  return res.json();
 }

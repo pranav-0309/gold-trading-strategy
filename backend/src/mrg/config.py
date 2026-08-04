@@ -34,6 +34,9 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite:///./data/mrg.db"
 
+    frontend_url: str = ""
+    paper_initial_capital: float = 100_000.0
+
     log_level: str = "INFO"
     log_json: bool = False
 

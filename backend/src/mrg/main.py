@@ -7,14 +7,20 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from mrg.api.auth_router import router as auth_router
+from mrg.api.auth import router as auth_router
+from mrg.api.events import router as events_router
 from mrg.api.health import router as health_router
 from mrg.api.backtest import router as backtest_router
+from mrg.api.equity import router as equity_router
 from mrg.api.overview import router as overview_router
+from mrg.api.regime import router as regime_router
+from mrg.api.signals import router as signals_router
+from mrg.api.trades import router as trades_router
 from mrg.config import get_settings
 from mrg import db as db_module
 from mrg.db import Base
-from mrg.jobs.scheduler import build_scheduler
+from mrg.events.bus import EventBus
+from mrg.jobs.scheduler import build_scheduler, replay_on_startup
 from mrg.utils.logging import configure_logging, get_logger
 
 log = get_logger("mrg.main")
@@ -37,6 +43,7 @@ async def lifespan(_app: FastAPI):
     Base.metadata.create_all(db_module.engine)
     scheduler = build_scheduler()
     scheduler.start()
+    replay_on_startup()
     try:
         yield
     finally:
@@ -61,13 +68,20 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
+    allow_origins=[get_settings().frontend_url] if get_settings().frontend_url else [],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-app.include_router(auth_router, prefix="/api/auth", tags=["auth"])
+app.state.bus = EventBus()
+
+app.include_router(events_router)
+app.include_router(auth_router, tags=["auth"])
 app.include_router(health_router, prefix="/api", tags=["health"])
 app.include_router(overview_router, prefix="/api", tags=["overview"])
 app.include_router(backtest_router)
+app.include_router(trades_router)
+app.include_router(signals_router)
+app.include_router(regime_router)
+app.include_router(equity_router)

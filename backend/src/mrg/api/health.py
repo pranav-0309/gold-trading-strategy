@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from mrg import __version__
 from mrg.config import get_settings
 from mrg.db import get_db
-from mrg.models import AuditLog, Candle, RegimeState
+from mrg.models import AuditLog, Candle, PaperState, RegimeState, Signal, Trade
 from mrg.schemas import HealthComponentStatus, HealthResponse
 
 router = APIRouter()
@@ -74,6 +74,20 @@ def health(
         else None
     )
 
+    # NEW: last eval/signal/trade timestamps for the dashboard's activity feed.
+    paper_state = db.query(PaperState).filter_by(id=1).first() if db_ok else None
+    last_signal_row = (
+        db.query(Signal).order_by(Signal.timestamp.desc()).first() if db_ok else None
+    )
+    last_trade_row = (
+        db.query(Trade)
+        .filter(Trade.run_id.is_(None))
+        .order_by(Trade.closed_at.desc())
+        .first()
+        if db_ok
+        else None
+    )
+
     components = HealthComponentStatus(
         database="ok" if db_ok else "error",
         oanda_api="unknown",  # Phase 0 doesn't poll OANDA continuously
@@ -93,4 +107,7 @@ def health(
         components=components,
         version=__version__,
         mode=settings.mode,
+        last_eval_at=paper_state.last_eval_at if paper_state else None,
+        last_signal_at=last_signal_row.timestamp if last_signal_row else None,
+        last_trade_at=last_trade_row.closed_at if last_trade_row else None,
     )
