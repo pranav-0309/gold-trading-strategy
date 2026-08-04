@@ -10,6 +10,49 @@
 
 ---
 
+## Plan Corrections — Existing Codebase Mapping
+
+The plan was written without referencing the existing Phase 1 code. Subagents MUST apply these mappings before writing tests:
+
+**Backend ORM model names** (`backend/src/mrg/models.py`):
+- The ORM model for the regime row is **`RegimeState`** (singular, the table is `regime_state`). The strategy dataclass `RegimeEvaluation` lives in `mrg.strategy.regime` and is a different thing — used by `engine.evaluate_signal` and `engine.update_position`. The runner code in this plan references `state.last_regime` (an ORM `RegimeState`) — Python duck-typing handles the conversion since attribute names overlap (`state`, `tips_bullish`, etc.).
+- The ORM model for daily indicator rows is **`DailyIndicator`** (singular).
+- New tables in this phase: `PendingFill`, `PaperState`, `UserSession` (do not yet exist — added by Tasks 1, 2).
+
+**Backend settings access** (`backend/src/mrg/config.py`):
+- Use `from mrg.config import get_settings` and **`settings = get_settings()`**, then lowercase attributes: `settings.dashboard_username`, `settings.dashboard_password`, `settings.mode`. Never `settings.DASHBOARD_USERNAME` (uppercase) — those don't exist on the Pydantic model.
+- New settings: add `frontend_url: str = ""` and `paper_initial_capital: float = 100_000.0` to the existing `Settings` class. They will be read from `FRONTEND_URL` and `PAPER_INITIAL_CAPITAL` env vars (Pydantic settings handles case-insensitive mapping).
+
+**Backend engine dataclasses** (`backend/src/mrg/strategy/engine.py`):
+- `engine.Candle` is a frozen dataclass with `timestamp: datetime` (UTC). ORM `models.Candle` has `timestamp: str` (ISO8601). The runner bridges: load ORM candle, convert `timestamp` str → `datetime` via `mrg.utils.parse_iso`, pass engine `Candle` to engine functions.
+- `engine.Position` dataclass uses `Side` (StrEnum), `entry_time: datetime`, `atr_at_entry: float`. ORM `models.Position` uses string `side`, `opened_at: str`, plus `initial_stop`/`current_stop`/`trim_count` from which `atr_at_entry = entry_price - initial_stop`.
+
+**Existing `backend/src/mrg/auth.py`**: Has `require_basic_auth`, `_creds_match`, `encode_basic`. Do NOT replace the file. **Add** new functions `validate_session_cookie`, `require_auth` (cookie + Basic fallback) alongside the existing helpers. Update existing callers (`api/overview.py`, `api/backtest.py`) to use `require_auth` instead of `require_basic_auth` in Task 5. The Basic fallback path inside `require_auth` reuses `_creds_match`.
+
+**Existing `backend/src/mrg/api/auth_router.py`**: Has `POST /login` accepting JSON `{username, password}`. The new cookie-based login (Task 5) lives in `api/auth.py` and **replaces** the JSON login at the same `/api/auth` path. The old `api/auth_router.py` is deleted. Existing tests that POST JSON to `/api/auth/login` (notably `test_jobs_and_api.py` around line 256) must be updated to use Basic auth via httpx `auth=(user, pass)` parameter, OR form-encoded login.
+
+**Existing `backend/src/mrg/api/overview.py`**: Returns `OverviewResponse` shape `{regime, last_close, system, mode, version}`. Frontend's existing `page.tsx` consumes this shape. Task 18 **adds** new fields to `OverviewResponse` in `schemas.py` and **updates** the route handler in-place, rather than replacing it. New fields: `pnl_today`, `pnl_week`, `pnl_month`, `open_positions`, `recent_signals`, `system_health: {last_eval_at, mode}`. The existing `regime`, `last_close`, `system`, `mode`, `version` fields stay.
+
+**Existing `backend/src/mrg/api/health.py`**: Returns `HealthResponse`. Task 18 **adds** `last_eval_at`, `last_signal_at`, `last_trade_at` fields to the existing `HealthComponentStatus` (or to the response root) — extend, don't replace.
+
+**Existing `backend/tests/conftest.py`**: Already has autouse `_clean_db` (wipes tables before each test) and a `db_session` fixture. The plan's new conftest content **must not** redefine `_clean_db` or `db_session`. Add only new fixtures (`app_with_db`) and import the existing `db_session` from this same conftest.
+
+**Frontend paths**:
+- The Overview page lives at **`frontend/src/app/page.tsx`** (the `/` route), NOT at `frontend/src/app/overview/page.tsx` (that file does not exist). Task 25 modifies `page.tsx`.
+- The `/equity` page lives at **`frontend/src/app/equity/page.tsx`** (exists). Task 26 adds a Live-mode tab here.
+
+**Frontend `lib/api.ts`**: Already exports `fetchOverview`, `fetchHealth`, `fetchBacktestRuns`, `createBacktestRun`, `fetchBacktestRun`, `chartFileUrl`, types `HealthResponse`, `RegimeInfo`, `LastClose`, `OverviewResponse`, `BacktestRunSummary`, etc. Task 22–26 **append** new exports (`fetchTrades`, `fetchSignals`, `fetchRegime`, `fetchEquity`) — do not replace existing exports. The existing `OverviewResponse` type stays; the new fields needed by the updated Overview page can be expressed as a separate `OverviewResponseEx` or by extending the existing type in `lib/api.ts` in lockstep with the backend `OverviewResponse` schema update.
+
+**Frontend `lib/store.ts`**: Already provides zustand `useAuthStore`, `getApiUrl`, `getAuthHeader`. Task 21 does NOT replace these — it adapts the `/login` page to additionally call `/api/auth/me` for cookie validation while keeping the existing zustand flow for the username display.
+
+**CORS**: Existing `main.py` mounts `CORSMiddleware(allow_origins=["*"], allow_credentials=False)`. Task 19 **replaces** this with `allow_origins=[settings.frontend_url] if settings.frontend_url else []`, `allow_credentials=True`, `allow_methods=["*"]`, `allow_headers=["*"]`. Add `frontend_url` field to `Settings` (already in corrections above).
+
+**Existing `mrg.config.Settings`** uses `extra="ignore"`, so unknown env vars don't error. Adding `FRONTEND_URL` and `PAPER_INITIAL_CAPITAL` works without further changes.
+
+**Test naming**: The existing `mrg.config.Settings` uses `mode: Literal["paper", "live"]`. Tests that compare on mode should use `settings.mode == "paper"` (lowercase).
+
+---
+
 ## File Structure
 
 **New backend files**
@@ -80,7 +123,7 @@
 | Path | Change |
 |---|---|
 | `frontend/src/app/login/page.tsx` | POST `/api/auth/login`; cookie; `/api/auth/me` validation |
-| `frontend/src/app/overview/page.tsx` | P&L cards, open positions card, recent signals |
+| `frontend/src/app/page.tsx` | P&L cards, open positions card, recent signals |
 | `frontend/src/app/equity/page.tsx` | Add Live mode querying `/api/equity?mode=paper` |
 | `frontend/src/app/api/_lib/queryClient.ts` | TanStack Query config (60s stale, 5min GC, focus refetch) |
 | `frontend/src/lib/api.ts` | Add `fetchTrades`, `fetchSignals`, `fetchRegime`, `fetchEquity`, `login`, `logout`, `me` |
@@ -499,51 +542,31 @@ git commit -m "feat(events): add in-process EventBus for SSE"
 
 - [ ] **Step 1: Add config fields**
 
-Edit `backend/src/mrg/config.py` — add to the `Settings` class:
+Edit `backend/src/mrg/config.py` — add to the `Settings` class (lowercase attrs per existing convention):
 
 ```python
-    FRONTEND_URL: str = ""                # Required for CORS in production
-    PAPER_INITIAL_CAPITAL: float = 100_000.0
+    frontend_url: str = ""                    # Required for CORS in production
+    paper_initial_capital: float = 100_000.0
 ```
 
 - [ ] **Step 2: Write the failing test**
 
-Create `backend/tests/conftest.py`:
+The existing `backend/tests/conftest.py` already provides `_clean_db` (autouse) and `db_session`. **Do NOT redefine them.** Add only new fixtures needed by the auth tests:
+
+Append to `backend/tests/conftest.py`:
 
 ```python
-"""Shared pytest fixtures."""
-from __future__ import annotations
-
-import pytest
-from fastapi import FastAPI
-
-from mrg import db as db_module
-from mrg.models import Base
-
-
 @pytest.fixture
-def _clean_db():
-    Base.metadata.create_all(db_module.engine)
-    yield
-    Base.metadata.drop_all(db_module.engine)
-
-
-@pytest.fixture
-def db_session(_clean_db):
-    from sqlalchemy.orm import sessionmaker
-    Session = sessionmaker(bind=db_module.engine)
-    session = Session()
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def app_with_db(_clean_db):
+def app_with_db():
+    """A bare FastAPI app for unit-testing dependencies without the full app."""
+    from fastapi import FastAPI
     app = FastAPI()
     yield app
 ```
 
-Create `backend/tests/test_auth.py`:
+> **NOTE**: When a test needs a fresh DB outside the autouse `_clean_db` lifecycle (rare), it can directly call `Base.metadata.drop_all(...)` / `create_all(...)` against `db_module.engine`. Most tests should just rely on the autouse wipe.
+
+Create `backend/tests/test_auth.py` (new file — append to the existing test_auth.py which has different tests for `require_basic_auth`):
 
 ```python
 """Tests for the require_auth middleware."""
@@ -555,7 +578,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mrg.auth import require_auth
-from mrg.config import settings
+from mrg.config import get_settings
 from mrg.models import UserSession
 
 
@@ -564,7 +587,12 @@ def _basic(u: str, p: str) -> str:
     return "Basic " + base64.b64encode(raw).decode()
 
 
-def test_basic_auth_valid(app_with_db) -> None:
+@pytest.fixture
+def settings():
+    return get_settings()
+
+
+def test_basic_auth_valid(app_with_db, settings) -> None:
     app = app_with_db
 
     @app.get("/_test")
@@ -572,9 +600,9 @@ def test_basic_auth_valid(app_with_db) -> None:
         return {"user": user}
 
     client = TestClient(app)
-    r = client.get("/_test", headers={"Authorization": _basic(settings.DASHBOARD_USERNAME, settings.DASHBOARD_PASSWORD)})
+    r = client.get("/_test", headers={"Authorization": _basic(settings.dashboard_username, settings.dashboard_password)})
     assert r.status_code == 200
-    assert r.json() == {"user": settings.DASHBOARD_USERNAME}
+    assert r.json() == {"user": settings.dashboard_username}
 
 
 def test_basic_auth_invalid(app_with_db) -> None:
@@ -589,9 +617,9 @@ def test_basic_auth_invalid(app_with_db) -> None:
     assert r.status_code == 401
 
 
-def test_cookie_auth_valid(app_with_db, db_session) -> None:
+def test_cookie_auth_valid(app_with_db, db_session, settings) -> None:
     db_session.add(UserSession(
-        id="abc123", username=settings.DASHBOARD_USERNAME,
+        id="abc123", username=settings.dashboard_username,
         expires_at="2099-01-01T00:00:00Z",
         created_at="2026-01-01T00:00:00Z",
         last_seen_at="2026-01-01T00:00:00Z",
@@ -609,9 +637,9 @@ def test_cookie_auth_valid(app_with_db, db_session) -> None:
     assert r.status_code == 200
 
 
-def test_cookie_expired(app_with_db, db_session) -> None:
+def test_cookie_expired(app_with_db, db_session, settings) -> None:
     db_session.add(UserSession(
-        id="expired", username=settings.DASHBOARD_USERNAME,
+        id="expired", username=settings.dashboard_username,
         expires_at="2020-01-01T00:00:00Z",
         created_at="2020-01-01T00:00:00Z",
         last_seen_at="2020-01-01T00:00:00Z",
@@ -646,25 +674,15 @@ def test_no_auth_returns_401(app_with_db) -> None:
 Run: `cd backend && python -m pytest tests/test_auth.py -v`
 Expected: FAIL with `ImportError: cannot import name 'require_auth'`.
 
-- [ ] **Step 4: Implement require_auth**
+- [ ] **Step 4: Add require_auth to existing auth.py**
 
-Replace `backend/src/mrg/auth.py`:
+**Do NOT replace** `backend/src/mrg/auth.py` — other modules import `require_basic_auth` and `_creds_match` (see Plan Corrections). Append these new helpers at the END of the existing file:
 
 ```python
-"""Authentication: HTTP Basic + cookie session middleware."""
-from __future__ import annotations
-
-import base64
-from datetime import datetime, timezone
-
-from fastapi import HTTPException, Request
-from sqlalchemy.orm import Session
-
-from mrg.config import settings
-from mrg.models import UserSession
+# --- Phase 2 cookie auth additions (appended; existing helpers preserved) ---
 
 
-def validate_session_cookie(session_id: str, db: Session) -> str | None:
+def validate_session_cookie(session_id: str, db) -> str | None:
     """Return username if session_id is valid and not expired, else None."""
     sess = db.query(UserSession).filter_by(id=session_id).first()
     if not sess:
@@ -679,10 +697,9 @@ async def require_auth(request: Request) -> str:
 
     Order: cookie first, Basic second. Cookie wins if both are present.
     """
-    from mrg import db as db_module
-    Session = db_module.Session
-    db = Session()
+    from mrg.db import SessionLocal
 
+    db = SessionLocal()
     try:
         # 1. Cookie
         session_id = request.cookies.get("mrg_session")
@@ -691,25 +708,27 @@ async def require_auth(request: Request) -> str:
             if username:
                 return username
 
-        # 2. HTTP Basic
+        # 2. HTTP Basic (reuse existing _creds_match)
         auth = request.headers.get("Authorization", "")
         if auth.startswith("Basic "):
             try:
                 creds = base64.b64decode(auth[6:]).decode("utf-8", "ignore")
                 if ":" in creds:
                     u, p = creds.split(":", 1)
-                    if (u == settings.DASHBOARD_USERNAME and p == settings.DASHBOARD_PASSWORD):
+                    if _creds_match(u, p):
                         return u
             except Exception:
                 pass
 
         raise HTTPException(
-            401, "Authentication required",
+            status_code=401, detail="Authentication required",
             headers={"WWW-Authenticate": 'Basic realm="MRG"'},
         )
     finally:
         db.close()
 ```
+
+The required imports (`base64`, `datetime`, `timezone`, `HTTPException`, `Request`, `get_settings`, `UserSession`) must already be present at the top of the file or be added by the implementer. Add `from mrg.config import get_settings` if missing.
 
 - [ ] **Step 5: Run tests to verify they pass**
 
@@ -734,16 +753,16 @@ git commit -m "feat(auth): add require_auth middleware (cookie + Basic fallback)
 
 - [ ] **Step 1: Write the failing test**
 
-Add to `backend/tests/test_auth.py`:
+Add to `backend/tests/test_auth.py` (uses the `settings` fixture defined in Task 4):
 
 ```python
-def test_login_returns_204_and_sets_cookie(app_with_db) -> None:
+def test_login_returns_204_and_sets_cookie(app_with_db, settings) -> None:
     from mrg.api.auth import router as auth_router
     app = app_with_db
     app.include_router(auth_router)
     client = TestClient(app)
     r = client.post("/api/auth/login",
-                    data={"username": settings.DASHBOARD_USERNAME, "password": settings.DASHBOARD_PASSWORD})
+                    data={"username": settings.dashboard_username, "password": settings.dashboard_password})
     assert r.status_code == 204
     assert "mrg_session" in r.cookies
 
@@ -774,9 +793,9 @@ def test_logout_clears_session(app_with_db, db_session) -> None:
     assert r.status_code == 204
 
 
-def test_me_returns_200(app_with_db, db_session) -> None:
+def test_me_returns_200(app_with_db, db_session, settings) -> None:
     db_session.add(UserSession(
-        id="me_test", username=settings.DASHBOARD_USERNAME,
+        id="me_test", username=settings.dashboard_username,
         expires_at="2099-01-01T00:00:00Z",
         created_at="2026-01-01T00:00:00Z",
         last_seen_at="2026-01-01T00:00:00Z",
@@ -789,7 +808,7 @@ def test_me_returns_200(app_with_db, db_session) -> None:
     client = TestClient(app)
     r = client.get("/api/auth/me", cookies={"mrg_session": "me_test"})
     assert r.status_code == 200
-    assert r.json()["username"] == settings.DASHBOARD_USERNAME
+    assert r.json()["username"] == settings.dashboard_username
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -812,7 +831,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
-from mrg.config import settings
+from mrg.config import get_settings
+settings = get_settings()
 from mrg.db import get_db
 from mrg.models import UserSession
 
@@ -825,8 +845,8 @@ async def login(
     form: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ) -> Response:
-    if not (form.username == settings.DASHBOARD_USERNAME
-            and form.password == settings.DASHBOARD_PASSWORD):
+    if not (form.username == settings.dashboard_username
+            and form.password == settings.dashboard_password):
         raise HTTPException(401, "Invalid credentials")
     session_id = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
@@ -876,17 +896,21 @@ async def me(
     sess = db.query(UserSession).filter_by(id=session_id).first()
     if not sess or sess.expires_at < datetime.now(timezone.utc).isoformat():
         raise HTTPException(401)
-    return {"username": sess.username, "mode": settings.MODE}
+    return {"username": sess.username, "mode": settings.mode}
 ```
 
 - [ ] **Step 4: Mount in main.py**
 
-Edit `backend/src/mrg/main.py`:
+The new cookie-based login REPLACES the old JSON-based login at the same `/api/auth` path. Edit `backend/src/mrg/main.py` to swap the import:
 
 ```python
+# BEFORE:
+from mrg.api.auth_router import router as auth_router
+# AFTER:
 from mrg.api.auth import router as auth_router
-app.include_router(auth_router)
 ```
+
+Leave the existing `app.include_router(auth_router, prefix="/api/auth", tags=["auth"])` line untouched. The subagent MUST also delete `backend/src/mrg/api/auth_router.py` (and any existing tests that POST JSON to `/api/auth/login` should be updated to use form-encoded, or routed through Basic auth instead — see Plan Corrections about coexisting auth paths).
 
 - [ ] **Step 5: Run tests to verify they pass**
 
@@ -923,7 +947,8 @@ from fastapi.testclient import TestClient
 
 from mrg.api.auth import router as auth_router
 from mrg.api.events import router as events_router
-from mrg.config import settings
+from mrg.config import get_settings
+settings = get_settings()
 from mrg.events.bus import EventBus
 from mrg.models import UserSession
 
@@ -947,7 +972,7 @@ def test_sse_requires_auth(sse_app) -> None:
 
 def test_sse_with_cookie_returns_200(sse_app, db_session) -> None:
     db_session.add(UserSession(
-        id="sse_session", username=settings.DASHBOARD_USERNAME,
+        id="sse_session", username=settings.dashboard_username,
         expires_at="2099-01-01T00:00:00Z",
         created_at="2026-01-01T00:00:00Z",
         last_seen_at="2026-01-01T00:00:00Z",
@@ -1117,8 +1142,8 @@ from sqlalchemy.orm import sessionmaker
 
 from mrg import db as db_module
 from mrg.models import (
-    Base, Candle, DailyIndicators, PendingFill, PaperState, Position,
-    RegimeEvaluation, Signal,
+    Base, Candle, DailyIndicator, PendingFill, PaperState, Position,
+    RegimeState, Signal,
 )
 from mrg.paper import runner
 
@@ -1214,7 +1239,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from mrg.models import (
-    Candle, DailyIndicators, PaperState, PendingFill, Position, RegimeEvaluation,
+    Candle, DailyIndicator, PaperState, PendingFill, Position, RegimeState,
 )
 
 
@@ -1223,9 +1248,9 @@ class HydratedState:
     position: Position | None
     pending_fills: list[PendingFill]
     cash_balance: float
-    last_regime: RegimeEvaluation | None
+    last_regime: RegimeState | None
     candle_history: list[Candle]
-    indicator_history: list[DailyIndicators]
+    indicator_history: list[DailyIndicator]
 
 
 def _now_iso() -> str:
@@ -1239,11 +1264,12 @@ def _hydrate_state(db: Session) -> HydratedState:
 
     state = db.query(PaperState).filter_by(id=1).first()
     if state is None:
-        from mrg.config import settings
+        from mrg.config import get_settings
+settings = get_settings()
         now = _now_iso()
         state = PaperState(
-            id=1, cash_balance=settings.PAPER_INITIAL_CAPITAL,
-            initial_capital=settings.PAPER_INITIAL_CAPITAL,
+            id=1, cash_balance=settings.paper_initial_capital,
+            initial_capital=settings.paper_initial_capital,
             start_date=datetime.now(timezone.utc).date().isoformat(),
             last_eval_at=now, last_updated_at=now,
         )
@@ -1260,12 +1286,12 @@ def _hydrate_state(db: Session) -> HydratedState:
     candle_history.reverse()
 
     indicator_history = (
-        db.query(DailyIndicators).order_by(DailyIndicators.date.desc()).limit(60).all()
+        db.query(DailyIndicator).order_by(DailyIndicator.date.desc()).limit(60).all()
     )
     indicator_history.reverse()
 
     last_regime = (
-        db.query(RegimeEvaluation).order_by(RegimeEvaluation.date.desc()).first()
+        db.query(RegimeState).order_by(RegimeState.date.desc()).first()
     )
 
     return HydratedState(
@@ -1470,7 +1496,7 @@ Add to `backend/tests/test_paper_runner.py`:
 def test_evaluate_entry_signal_creates_pending_fill(session) -> None:
     """No open position + entry signal → schedule pending fill."""
     _seed_paper_state(session, cash=100_000.0)
-    session.add(RegimeEvaluation(
+    session.add(RegimeState(
         date="2026-08-04", state="BULL",
         tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
         tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
@@ -1506,7 +1532,7 @@ def test_evaluate_entry_signal_creates_pending_fill(session) -> None:
 
 def test_update_position_trim_creates_pending_fill(session) -> None:
     _seed_paper_state(session)
-    session.add(RegimeEvaluation(
+    session.add(RegimeState(
         date="2026-08-04", state="BULL",
         tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
         tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
@@ -1703,7 +1729,7 @@ Add to `backend/tests/test_paper_runner.py`:
 ```python
 def test_evaluate_latest_candle_persists_in_transaction(session) -> None:
     _seed_paper_state(session, cash=100_000.0)
-    session.add(RegimeEvaluation(
+    session.add(RegimeState(
         date="2026-08-04", state="BULL",
         tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
         tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
@@ -1724,7 +1750,7 @@ def test_evaluate_latest_candle_persists_in_transaction(session) -> None:
 def test_evaluate_latest_candle_publishes_events(session) -> None:
     from mrg.events.bus import EventBus
     _seed_paper_state(session, cash=100_000.0)
-    session.add(RegimeEvaluation(
+    session.add(RegimeState(
         date="2026-08-04", state="BULL",
         tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
         tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
@@ -2389,7 +2415,8 @@ from mrg.api.trades import router as trades_router
 from mrg.api.signals import router as signals_router
 from mrg.api.regime import router as regime_router
 from mrg.api.equity import router as equity_router
-from mrg.config import settings
+from mrg.config import get_settings
+settings = get_settings()
 from mrg import db as db_module
 from mrg.models import Base, Candle, PaperState, Position, Signal, Trade
 
@@ -2440,7 +2467,7 @@ def test_trades_returns_list(client):
     session = Session()
     _seed_trade(session)
 
-    r = client.get("/api/trades", auth=(settings.DASHBOARD_USERNAME, settings.DASHBOARD_PASSWORD))
+    r = client.get("/api/trades", auth=(settings.dashboard_username, settings.dashboard_password))
     assert r.status_code == 200
     data = r.json()
     assert data["total_count"] == 1
@@ -2453,7 +2480,7 @@ def test_trades_filter_by_regime(client):
     _seed_trade(session, regime_at_entry="BEAR")
 
     r = client.get("/api/trades?regime=BULL",
-                   auth=(settings.DASHBOARD_USERNAME, settings.DASHBOARD_PASSWORD))
+                   auth=(settings.dashboard_username, settings.dashboard_password))
     assert r.status_code == 200
     assert r.json()["total_count"] == 1
 
@@ -2464,7 +2491,7 @@ def test_trades_csv_export(client):
     _seed_trade(session)
 
     r = client.get("/api/trades?format=csv",
-                   auth=(settings.DASHBOARD_USERNAME, settings.DASHBOARD_PASSWORD))
+                   auth=(settings.dashboard_username, settings.dashboard_password))
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/csv")
     reader = csv.reader(io.StringIO(r.text))
@@ -2625,7 +2652,7 @@ def test_signals_returns_list(client):
     session.commit()
 
     r = client.get("/api/signals",
-                   auth=(settings.DASHBOARD_USERNAME, settings.DASHBOARD_PASSWORD))
+                   auth=(settings.dashboard_username, settings.dashboard_password))
     assert r.status_code == 200
     assert r.json()["total_count"] == 1
 
@@ -2646,7 +2673,7 @@ def test_signals_filter_by_fired(client):
     session.commit()
 
     r = client.get("/api/signals?fired=0",
-                   auth=(settings.DASHBOARD_USERNAME, settings.DASHBOARD_PASSWORD))
+                   auth=(settings.dashboard_username, settings.dashboard_password))
     assert r.status_code == 200
     assert r.json()["total_count"] == 1
 ```
@@ -2768,23 +2795,23 @@ Add to `backend/tests/test_paper_api.py`:
 
 ```python
 def test_regime_returns_timeline_and_indicators(client):
-    from mrg.models import DailyIndicators, RegimeEvaluation
+    from mrg.models import DailyIndicator, RegimeState
     Session = sessionmaker(bind=db_module.engine)
     session = Session()
-    session.add(RegimeEvaluation(
+    session.add(RegimeState(
         date="2026-08-04", state="BULL",
         tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
         tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
         vix_value=15.0, vix_5d_change=-0.5, tips_20d_change=-0.1,
     ))
-    session.add(DailyIndicators(
+    session.add(DailyIndicator(
         indicator="TIPS10Y", date="2026-08-04", value=0.5,
         extra_json='{"20d_change": -0.1}', stale_since=None,
     ))
     session.commit()
 
     r = client.get("/api/regime",
-                   auth=(settings.DASHBOARD_USERNAME, settings.DASHBOARD_PASSWORD))
+                   auth=(settings.dashboard_username, settings.dashboard_password))
     assert r.status_code == 200
     data = r.json()
     assert len(data["timeline"]) == 1
@@ -2810,7 +2837,7 @@ from sqlalchemy.orm import Session
 
 from mrg.auth import require_auth
 from mrg.db import get_db
-from mrg.models import DailyIndicators, RegimeEvaluation
+from mrg.models import DailyIndicator, RegimeState
 
 
 router = APIRouter(prefix="/api", tags=["regime"])
@@ -2850,16 +2877,16 @@ async def get_regime(
         date_to = datetime.now().date().isoformat()
 
     timeline_rows = (
-        db.query(RegimeEvaluation)
-        .filter(RegimeEvaluation.date >= date_from, RegimeEvaluation.date <= date_to)
-        .order_by(RegimeEvaluation.date.asc())
+        db.query(RegimeState)
+        .filter(RegimeState.date >= date_from, RegimeState.date <= date_to)
+        .order_by(RegimeState.date.asc())
         .all()
     )
 
     indicator_rows = (
-        db.query(DailyIndicators)
-        .filter(DailyIndicators.date >= date_from, DailyIndicators.date <= date_to)
-        .order_by(DailyIndicators.date.asc())
+        db.query(DailyIndicator)
+        .filter(DailyIndicator.date >= date_from, DailyIndicator.date <= date_to)
+        .order_by(DailyIndicator.date.asc())
         .all()
     )
 
@@ -2938,7 +2965,7 @@ def test_equity_returns_curve_and_metrics(client):
     session.commit()
 
     r = client.get("/api/equity?mode=paper",
-                   auth=(settings.DASHBOARD_USERNAME, settings.DASHBOARD_PASSWORD))
+                   auth=(settings.dashboard_username, settings.dashboard_password))
     assert r.status_code == 200
     data = r.json()
     assert "equity_curve" in data
@@ -3065,7 +3092,7 @@ def test_overview_returns_pnl_and_open_positions(client):
         current_stop=2380.0, trim_count=0, realized_pnl=None,
         regime_at_entry="BULL", regime_at_exit=None, run_id=None,
     ))
-    session.add(RegimeEvaluation(
+    session.add(RegimeState(
         date="2026-08-04", state="BULL",
         tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
         tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
@@ -3074,7 +3101,7 @@ def test_overview_returns_pnl_and_open_positions(client):
     session.commit()
 
     r = client.get("/api/overview",
-                   auth=(settings.DASHBOARD_USERNAME, settings.DASHBOARD_PASSWORD))
+                   auth=(settings.dashboard_username, settings.dashboard_password))
     assert r.status_code == 200
     data = r.json()
     assert "pnl_today" in data
@@ -3104,9 +3131,10 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from mrg.auth import require_auth
-from mrg.config import settings
+from mrg.config import get_settings
+settings = get_settings()
 from mrg.db import get_db
-from mrg.models import Candle, PaperState, Position, RegimeEvaluation, Signal, Trade
+from mrg.models import Candle, PaperState, Position, RegimeState, Signal, Trade
 
 
 router = APIRouter(prefix="/api", tags=["overview"])
@@ -3165,7 +3193,7 @@ async def get_overview(
     user: str = Depends(require_auth),
     db: Session = Depends(get_db),
 ):
-    regime_row = db.query(RegimeEvaluation).order_by(RegimeEvaluation.date.desc()).first()
+    regime_row = db.query(RegimeState).order_by(RegimeState.date.desc()).first()
     regime = regime_row.state if regime_row else None
 
     now = datetime.now()
@@ -3187,7 +3215,7 @@ async def get_overview(
     paper_state = db.query(PaperState).filter_by(id=1).first()
     system_health = {
         "last_eval_at": paper_state.last_eval_at if paper_state else None,
-        "mode": settings.MODE,
+        "mode": settings.mode,
     }
 
     last_candle = (
@@ -3240,7 +3268,7 @@ async def health() -> dict:
             "last_eval_at": paper_state.last_eval_at if paper_state else None,
             "last_signal_at": last_signal.timestamp if last_signal else None,
             "last_trade_at": last_trade.closed_at if last_trade else None,
-            "mode": settings.MODE,
+            "mode": settings.mode,
         }
     finally:
         db.close()
@@ -3275,7 +3303,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[settings.FRONTEND_URL] if settings.FRONTEND_URL else [],
+    allow_origins=[settings.frontend_url] if settings.frontend_url else [],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -4040,11 +4068,11 @@ git commit -m "feat(regime): /regime page with timeline + indicator tabs"
 ## Task 25: Frontend — `/overview` page update
 
 **Files:**
-- Modify: `frontend/src/app/overview/page.tsx`
+- Modify: `frontend/src/app/page.tsx`
 
 - [ ] **Step 1: Update Overview page**
 
-Replace `frontend/src/app/overview/page.tsx`:
+Replace `frontend/src/app/page.tsx`:
 
 ```tsx
 'use client';
@@ -4186,7 +4214,7 @@ Run: `cd frontend && npm run dev`, navigate to `/`:
 - [ ] **Step 4: Commit**
 
 ```bash
-git add frontend/src/app/overview/page.tsx frontend/src/lib/api.ts
+git add frontend/src/app/page.tsx frontend/src/lib/api.ts
 git commit -m "feat(overview): add P&L, open positions, recent signals cards"
 ```
 
