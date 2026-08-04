@@ -68,8 +68,8 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
+    allow_origins=[get_settings().frontend_url] if get_settings().frontend_url else [],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
