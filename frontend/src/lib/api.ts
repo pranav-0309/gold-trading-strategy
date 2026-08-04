@@ -160,3 +160,47 @@ export function fetchBacktestRun(id: string): Promise<BacktestRunDetail> {
 export function chartFileUrl(runId: string, name: string): string {
   return `${getApiUrl()}/api/backtest/runs/${runId}/files/${name}.png`;
 }
+
+export interface Trade {
+  id: string;
+  position_id: string;
+  opened_at: string;
+  closed_at: string;
+  side: string;
+  units: number;
+  entry_price: number;
+  exit_price: number;
+  pnl: number;
+  r_multiple: number | null;
+  regime_at_entry: string;
+  regime_at_exit: string;
+  exit_reason: string;
+}
+
+export interface TradesResponse {
+  trades: Trade[];
+  total_count: number;
+  pnl_summary: { total_pnl: number; wins: number; losses: number };
+}
+
+export async function fetchTrades(filters: {
+  date_from?: string;
+  date_to?: string;
+  side?: string;
+  regime?: string;
+  exit_reason?: string;
+  limit?: number;
+}): Promise<TradesResponse> {
+  const params = new URLSearchParams();
+  if (filters.date_from) params.set("date_from", filters.date_from);
+  if (filters.date_to) params.set("date_to", filters.date_to);
+  if (filters.side) params.set("side", filters.side);
+  if (filters.regime) params.set("regime", filters.regime);
+  if (filters.exit_reason) params.set("exit_reason", filters.exit_reason);
+  params.set("limit", String(filters.limit ?? 200));
+  const res = await fetch(`${getApiUrl()}/api/trades?${params}`, {
+    credentials: "include",
+  });
+  if (!res.ok) throw new Error(`trades fetch failed: ${res.status}`);
+  return res.json() as Promise<TradesResponse>;
+}
