@@ -154,3 +154,34 @@ class Setting(Base):
     key: Mapped[str] = mapped_column(Text, primary_key=True)
     value: Mapped[str] = mapped_column(Text, nullable=False)
     updated_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class PendingFill(Base):
+    """A pending fill scheduled to fire at the next 4H candle's open."""
+    __tablename__ = "pending_fills"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    schedule_ts: Mapped[str] = mapped_column(Text, nullable=False)
+    candle_id: Mapped[str] = mapped_column(Text, nullable=False)
+    side: Mapped[str] = mapped_column(Text, nullable=False)
+    type: Mapped[str] = mapped_column(Text, nullable=False)
+    units: Mapped[int] = mapped_column(Integer, nullable=False)
+    expected_fill_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    parent_position_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    parent_signal_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(Text, nullable=False)
+    fired_at: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (Index("idx_pending_fills_schedule", "schedule_ts", "fired_at"),)
+
+
+class PaperState(Base):
+    """Singleton row tracking paper-trading cash balance and lifecycle."""
+    __tablename__ = "paper_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    cash_balance: Mapped[float] = mapped_column(Float, nullable=False)
+    initial_capital: Mapped[float] = mapped_column(Float, nullable=False)
+    start_date: Mapped[str] = mapped_column(Text, nullable=False)
+    last_eval_at: Mapped[str] = mapped_column(Text, nullable=False)
+    last_updated_at: Mapped[str] = mapped_column(Text, nullable=False)
