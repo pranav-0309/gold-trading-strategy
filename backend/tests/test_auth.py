@@ -38,3 +38,133 @@ def test_encode_basic_format() -> None:
     header = encode_basic("u", "p")
     expected = base64.b64encode(b"u:p").decode()
     assert header == f"Basic {expected}"
+
+
+# --- Phase 2: require_auth middleware tests (cookie + Basic fallback) ---
+
+
+def _basic(u: str, p: str) -> str:
+    raw = f"{u}:{p}".encode()
+    return "Basic " + base64.b64encode(raw).decode()
+
+
+@pytest.fixture
+def settings():
+    from mrg.config import get_settings
+
+    return get_settings()
+
+
+def test_basic_auth_valid(app_with_db, settings) -> None:
+    from fastapi import Depends
+    from fastapi.testclient import TestClient
+
+    from mrg.auth import require_auth
+
+    app = app_with_db
+
+    @app.get("/_test")
+    async def _t(user: str = Depends(require_auth)):
+        return {"user": user}
+
+    client = TestClient(app)
+    r = client.get(
+        "/_test",
+        headers={
+            "Authorization": _basic(settings.dashboard_username, settings.dashboard_password)
+        },
+    )
+    assert r.status_code == 200
+    assert r.json() == {"user": settings.dashboard_username}
+
+
+def test_basic_auth_invalid(app_with_db) -> None:
+    from fastapi import Depends
+    from fastapi.testclient import TestClient
+
+    from mrg.auth import require_auth
+
+    app = app_with_db
+
+    @app.get("/_test")
+    async def _t(user: str = Depends(require_auth)):
+        return {"user": user}
+
+    client = TestClient(app)
+    r = client.get("/_test", headers={"Authorization": _basic("wrong", "wrong")})
+    assert r.status_code == 401
+
+
+def test_cookie_auth_valid(app_with_db, db_session, settings) -> None:
+    from fastapi import Depends
+    from fastapi.testclient import TestClient
+
+    from mrg.auth import require_auth
+    from mrg.models import UserSession
+
+    db_session.add(
+        UserSession(
+            id="abc123",
+            username=settings.dashboard_username,
+            expires_at="2099-01-01T00:00:00Z",
+            created_at="2026-01-01T00:00:00Z",
+            last_seen_at="2026-01-01T00:00:00Z",
+        )
+    )
+    db_session.commit()
+
+    app = app_with_db
+
+    @app.get("/_test")
+    async def _t(user: str = Depends(require_auth)):
+        return {"user": user}
+
+    client = TestClient(app)
+    r = client.get("/_test", cookies={"mrg_session": "abc123"})
+    assert r.status_code == 200
+
+
+def test_cookie_expired(app_with_db, db_session, settings) -> None:
+    from fastapi import Depends
+    from fastapi.testclient import TestClient
+
+    from mrg.auth import require_auth
+    from mrg.models import UserSession
+
+    db_session.add(
+        UserSession(
+            id="expired",
+            username=settings.dashboard_username,
+            expires_at="2020-01-01T00:00:00Z",
+            created_at="2020-01-01T00:00:00Z",
+            last_seen_at="2020-01-01T00:00:00Z",
+        )
+    )
+    db_session.commit()
+
+    app = app_with_db
+
+    @app.get("/_test")
+    async def _t(user: str = Depends(require_auth)):
+        return {"user": user}
+
+    client = TestClient(app)
+    r = client.get("/_test", cookies={"mrg_session": "expired"})
+    assert r.status_code == 401
+
+
+def test_no_auth_returns_401(app_with_db) -> None:
+    from fastapi import Depends
+    from fastapi.testclient import TestClient
+
+    from mrg.auth import require_auth
+
+    app = app_with_db
+
+    @app.get("/_test")
+    async def _t(user: str = Depends(require_auth)):
+        return {"user": user}
+
+    client = TestClient(app)
+    r = client.get("/_test")
+    assert r.status_code == 401

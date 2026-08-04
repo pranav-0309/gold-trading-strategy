@@ -59,3 +59,12 @@ def db_session() -> Iterator[Session]:
         yield session
     finally:
         session.close()
+
+
+@pytest.fixture
+def app_with_db():
+    """A bare FastAPI app for unit-testing dependencies without the full app."""
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    yield app

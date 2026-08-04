@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import base64
 import secrets
+from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from mrg.config import get_settings
+from mrg.models import UserSession
 
 _security = HTTPBasic(auto_error=False)
 
@@ -54,3 +56,51 @@ def encode_basic(username: str, password: str) -> str:
     """Helper for the frontend to build the Authorization header value."""
     token = base64.b64encode(f"{username}:{password}".encode()).decode()
     return f"Basic {token}"
+
+
+# --- Phase 2 cookie auth additions (appended; existing helpers preserved) ---
+
+
+def validate_session_cookie(session_id: str, db) -> str | None:
+    """Return username if session_id is valid and not expired, else None."""
+    sess = db.query(UserSession).filter_by(id=session_id).first()
+    if not sess:
+        return None
+    if sess.expires_at < datetime.now(timezone.utc).isoformat():
+        return None
+    return sess.username
+
+
+async def require_auth(request: Request) -> str:
+    """Returns username. Raises 401 if no valid auth.
+
+    Order: cookie first, Basic second. Cookie wins if both are present.
+    """
+    from mrg.db import SessionLocal
+
+    db = SessionLocal()
+    try:
+        session_id = request.cookies.get("mrg_session")
+        if session_id:
+            username = validate_session_cookie(session_id, db)
+            if username:
+                return username
+
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Basic "):
+            try:
+                creds = base64.b64decode(auth[6:]).decode("utf-8", "ignore")
+                if ":" in creds:
+                    u, p = creds.split(":", 1)
+                    if _creds_match(u, p):
+                        return u
+            except Exception:
+                pass
+
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": 'Basic realm="MRG"'},
+        )
+    finally:
+        db.close()
