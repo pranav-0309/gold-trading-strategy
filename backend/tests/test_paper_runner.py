@@ -241,3 +241,18 @@ def test_evaluate_latest_candle_publishes_events(session) -> None:
     assert "signals" in types
     assert "position" in types
     assert "overview" in types
+
+
+def test_eval_signal_job_invokes_runner(monkeypatch, session) -> None:
+    from mrg.jobs import eval_signal
+    called = []
+
+    def fake_runner(*args, **kwargs):
+        called.append("yes")
+        return None
+
+    monkeypatch.setattr(eval_signal, "evaluate_latest_candle", fake_runner)
+
+    bus = None
+    eval_signal.run_eval_signal(bus=bus, db_session_factory=lambda: session)
+    assert called == ["yes"]

@@ -16,7 +16,7 @@ from mrg.config import get_settings
 from mrg import db as db_module
 from mrg.db import Base
 from mrg.events.bus import EventBus
-from mrg.jobs.scheduler import build_scheduler
+from mrg.jobs.scheduler import build_scheduler, replay_on_startup
 from mrg.utils.logging import configure_logging, get_logger
 
 log = get_logger("mrg.main")
@@ -39,6 +39,7 @@ async def lifespan(_app: FastAPI):
     Base.metadata.create_all(db_module.engine)
     scheduler = build_scheduler()
     scheduler.start()
+    replay_on_startup()
     try:
         yield
     finally:
