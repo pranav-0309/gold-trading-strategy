@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { RegimePill } from "@/components/regime-pill";
 import { AuthError, fetchOverview, type OverviewResponse } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
+import { createSSE } from "@/app/api/_lib/sse";
 
 function formatPrice(n: number | undefined | null): string {
   if (n == null) return "—";
@@ -18,6 +19,12 @@ function formatPct(n: number | undefined | null): string {
   if (n == null) return "—";
   const sign = n > 0 ? "+" : "";
   return `${sign}${n.toFixed(2)}%`;
+}
+
+function formatPnl(n: number | undefined | null): string {
+  if (n == null) return "—";
+  const sign = n > 0 ? "+" : n < 0 ? "-" : "";
+  return `${sign}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 function ageLabel(seconds: number | null): string {
@@ -60,6 +67,22 @@ export default function OverviewPage() {
       cancelled = true;
     };
   }, [clear, router]);
+
+  useEffect(() => {
+    const cleanup = createSSE({
+      types: ["overview"],
+      onEvent: (type) => {
+        if (type === "overview") {
+          fetchOverview()
+            .then((res) => setData(res))
+            .catch(() => {
+              /* swallow — initial load handles auth errors */
+            });
+        }
+      },
+    });
+    return cleanup;
+  }, []);
 
   if (loading) {
     return (
@@ -166,6 +189,106 @@ export default function OverviewPage() {
             <Row label="Last signal eval" value={data.system.last_signal_eval_at ?? "—"} />
             <Row label="Open positions" value={String(data.system.open_positions)} />
           </div>
+        </CardContent>
+      </Card>
+
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+        <Card>
+          <CardHeader>
+            <CardTitle>P&L Today</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div
+              className={`font-mono text-3xl ${data.pnl_today >= 0 ? "text-[var(--color-state-bull)]" : "text-[var(--color-state-bear)]"}`}
+            >
+              {formatPnl(data.pnl_today)}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>P&L Week</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="font-mono text-2xl">{formatPnl(data.pnl_week)}</div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>P&L Month</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="font-mono text-2xl">{formatPnl(data.pnl_month)}</div>
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Open Positions</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {data.open_positions.length === 0 ? (
+            <div className="text-sm text-[var(--color-text-muted)]">No open positions</div>
+          ) : (
+            <table className="w-full font-mono text-sm">
+              <thead>
+                <tr className="text-left text-[var(--color-text-muted)]">
+                  <th className="py-1">Side</th>
+                  <th className="py-1">Units</th>
+                  <th className="py-1">Entry</th>
+                  <th className="py-1">Stop</th>
+                  <th className="py-1 text-right">Unrealized</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.open_positions.map((p) => (
+                  <tr key={p.id} className="border-t border-[var(--color-border)]">
+                    <td className="py-1">{p.side}</td>
+                    <td className="py-1">{p.remaining_units.toLocaleString()}</td>
+                    <td className="py-1">{formatPrice(p.entry_price)}</td>
+                    <td className="py-1">{formatPrice(p.current_stop)}</td>
+                    <td
+                      className={`py-1 text-right ${p.unrealized_pnl >= 0 ? "text-[var(--color-state-bull)]" : "text-[var(--color-state-bear)]"}`}
+                    >
+                      {formatPnl(p.unrealized_pnl)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Recent Signals</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {data.recent_signals.length === 0 ? (
+            <div className="text-sm text-[var(--color-text-muted)]">No signals yet</div>
+          ) : (
+            <ul className="divide-y divide-[var(--color-border)] text-sm">
+              {data.recent_signals.map((s) => (
+                <li key={s.id} className="flex items-center gap-3 py-1">
+                  <span className="font-mono text-xs text-[var(--color-text-muted)]">
+                    {s.timestamp}
+                  </span>
+                  <span
+                    className={s.fired ? "text-[var(--color-state-bull)]" : "text-[var(--color-state-bear)]"}
+                  >
+                    {s.fired ? "✓" : "✗"}
+                  </span>
+                  <span className="font-mono">{s.type}</span>
+                  <span className="font-mono text-[var(--color-text-muted)]">{s.side}</span>
+                  <span className="truncate">{s.reason}</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </CardContent>
       </Card>
 

@@ -42,12 +42,41 @@ export interface LastClose {
   volume: number;
 }
 
+export interface OverviewOpenPosition {
+  id: string;
+  side: string;
+  remaining_units: number;
+  entry_price: number;
+  current_stop: number;
+  unrealized_pnl: number;
+}
+
+export interface OverviewRecentSignal {
+  id: string;
+  timestamp: string;
+  type: string;
+  side: string;
+  fired: boolean;
+  reason: string;
+}
+
+export interface OverviewSystemHealth {
+  last_eval_at: string | null;
+  mode: string;
+}
+
 export interface OverviewResponse {
   regime: RegimeInfo | null;
   last_close: LastClose | null;
   system: HealthResponse["components"];
   mode: "paper" | "live";
   version: string;
+  pnl_today: number;
+  pnl_week: number;
+  pnl_month: number;
+  open_positions: OverviewOpenPosition[];
+  recent_signals: OverviewRecentSignal[];
+  system_health: OverviewSystemHealth;
 }
 
 export class AuthError extends Error {
