@@ -307,3 +307,18 @@ export async function fetchRegime(filters: {
   if (!res.ok) throw new Error(`regime fetch failed: ${res.status}`);
   return res.json() as Promise<RegimeResponse>;
 }
+
+export interface EquityResponse {
+  equity_curve: Array<[string, number]>;
+  drawdown_curve: Array<[string, number]>;
+  monthly_returns: Array<[string, number]>;
+  metrics: Record<string, number>;
+}
+
+export async function fetchEquity(mode: 'paper' | 'live', date_from?: string): Promise<EquityResponse> {
+  const params = new URLSearchParams({ mode });
+  if (date_from) params.set('date_from', date_from);
+  const res = await fetch(`${getApiUrl()}/api/equity?${params}`, { credentials: 'include' });
+  if (!res.ok) throw new Error(`equity fetch failed: ${res.status}`);
+  return res.json();
+}
