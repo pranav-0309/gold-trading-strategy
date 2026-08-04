@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 from mrg.api.auth import router as auth_router
+from mrg.api.equity import router as equity_router
 from mrg.api.regime import router as regime_router
 from mrg.api.signals import router as signals_router
 from mrg.api.trades import router as trades_router
@@ -26,6 +27,7 @@ def _make_app():
     app.include_router(trades_router)
     app.include_router(signals_router)
     app.include_router(regime_router)
+    app.include_router(equity_router)
     return app
 
 
@@ -152,3 +154,27 @@ def test_regime_returns_timeline_and_indicators(client):
     assert len(data["timeline"]) == 1
     assert data["timeline"][0]["state"] == "BULL"
     assert "TIPS10Y" in data["indicators"]
+
+
+def test_equity_returns_curve_and_metrics(client):
+    from mrg.models import Candle, PaperState
+    Session = sessionmaker(bind=db_module.engine)
+    session = Session()
+    session.add(PaperState(
+        id=1, cash_balance=100_000.0, initial_capital=100_000.0,
+        start_date="2026-08-01",
+        last_eval_at="2026-08-04T00:00:00Z",
+        last_updated_at="2026-08-04T00:00:00Z",
+    ))
+    session.add(Candle(
+        instrument="XAU_USD", granularity="H4", timestamp="2026-08-04T12:00:00Z",
+        open=2400.0, high=2402.0, low=2398.0, close=2401.0, volume=1000,
+    ))
+    session.commit()
+
+    r = client.get("/api/equity?mode=paper",
+                   auth=(settings.dashboard_username, settings.dashboard_password))
+    assert r.status_code == 200
+    data = r.json()
+    assert "equity_curve" in data
+    assert "metrics" in data
