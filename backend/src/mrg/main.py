@@ -8,12 +8,14 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from mrg.api.auth import router as auth_router
+from mrg.api.events import router as events_router
 from mrg.api.health import router as health_router
 from mrg.api.backtest import router as backtest_router
 from mrg.api.overview import router as overview_router
 from mrg.config import get_settings
 from mrg import db as db_module
 from mrg.db import Base
+from mrg.events.bus import EventBus
 from mrg.jobs.scheduler import build_scheduler
 from mrg.utils.logging import configure_logging, get_logger
 
@@ -67,6 +69,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.state.bus = EventBus()
+
+app.include_router(events_router)
 app.include_router(auth_router, tags=["auth"])
 app.include_router(health_router, prefix="/api", tags=["health"])
 app.include_router(overview_router, prefix="/api", tags=["overview"])
