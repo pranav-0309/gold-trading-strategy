@@ -192,3 +192,52 @@ def test_update_position_trim_creates_pending_fill(session) -> None:
     if signal is not None:
         assert fill is not None
         assert fill.type in ("TRIM_1", "TIME_EXIT", "STOP")
+
+
+def test_evaluate_latest_candle_persists_in_transaction(session) -> None:
+    _seed_paper_state(session, cash=100_000.0)
+    session.add(RegimeState(
+        date="2026-08-04", state="BULL",
+        tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
+        tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
+        vix_value=15.0, vix_5d_change=-0.5, tips_20d_change=-0.1,
+    ))
+    candle = Candle(
+        instrument="XAU_USD", granularity="H4", timestamp="2026-08-04T12:00:00Z",
+        open=2400.0, high=2402.0, low=2395.0, close=2401.0, volume=1000,
+    )
+    session.add(candle)
+    session.commit()
+
+    result = runner.evaluate_latest_candle(session, bus=None, forced_candle=candle)
+    assert result is not None
+    assert result.events_published == ["trades", "signals", "position", "overview"]
+
+
+def test_evaluate_latest_candle_publishes_events(session) -> None:
+    from mrg.events.bus import EventBus
+    _seed_paper_state(session, cash=100_000.0)
+    session.add(RegimeState(
+        date="2026-08-04", state="BULL",
+        tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
+        tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
+        vix_value=15.0, vix_5d_change=-0.5, tips_20d_change=-0.1,
+    ))
+    candle = Candle(
+        instrument="XAU_USD", granularity="H4", timestamp="2026-08-04T12:00:00Z",
+        open=2400.0, high=2402.0, low=2395.0, close=2401.0, volume=1000,
+    )
+    session.add(candle)
+    session.commit()
+
+    bus = EventBus()
+    queue = bus.subscribe()
+    runner.evaluate_latest_candle(session, bus=bus, forced_candle=candle)
+    events = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+    types = [e[0] for e in events]
+    assert "trades" in types
+    assert "signals" in types
+    assert "position" in types
+    assert "overview" in types

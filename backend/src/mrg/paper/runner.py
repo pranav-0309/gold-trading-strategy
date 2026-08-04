@@ -11,10 +11,11 @@ The function is idempotent given the same DB state and candle.
 """
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Optional, cast
 
 from sqlalchemy.orm import Session
 
@@ -349,3 +350,130 @@ def _update_position(
         "units": fill_units,
         "fired": True,
     }, fill
+
+
+@dataclass
+class EvalResult:
+    signals: list
+    trades: list
+    position_after: Position | None
+    pending_fills_after: list
+    candle_evaluated: Candle
+    events_published: list[str]
+    latest_equity: float
+
+
+def _latest_candle(db: Session) -> Candle:
+    return (
+        db.query(Candle)
+        .filter(Candle.instrument == "XAU_USD", Candle.granularity == "H4")
+        .order_by(Candle.timestamp.desc())
+        .first()
+    )
+
+
+def _serialize_trade_dict(t) -> dict:
+    return {
+        "id": t.id, "position_id": t.position_id, "closed_at": t.closed_at,
+        "side": t.side, "units": t.units, "entry_price": t.entry_price,
+        "exit_price": t.exit_price, "pnl": t.pnl, "r_multiple": t.r_multiple,
+    }
+
+
+def _serialize_position_dict(p: Position) -> dict:
+    return {
+        "id": p.id, "side": p.side,
+        "remaining_units": p.remaining_units, "current_stop": p.current_stop,
+        "entry_price": p.entry_price,
+    }
+
+
+def evaluate_latest_candle(
+    db: Session,
+    *,
+    bus: Optional["EventBus"] = None,
+    forced_candle: Optional[Candle] = None,
+    slippage_dollars: float = 0.50,
+    mode: str = "full",
+    risk_pct: float = 0.01,
+) -> EvalResult:
+    """Process the latest 4H candle through the full pipeline."""
+    from mrg.models import Signal
+    from mrg.events.bus import EventBus
+
+    state = _hydrate_state(db)
+    candle = forced_candle or _latest_candle(db)
+
+    state.position, new_trades, state = _process_pending_fills(
+        db, state, candle, slippage_dollars,
+    )
+
+    signals_produced: list = []
+    pending_fills_produced: list = []
+    if state.position is None:
+        signal, fill = _evaluate_entry(db, state, candle, mode=mode, risk_pct=risk_pct)
+        if signal is not None:
+            signals_produced.append(signal)
+        if fill is not None:
+            pending_fills_produced.append(fill)
+    else:
+        state.position, signal, fill = _update_position(db, state, candle, mode=mode)
+        if signal is not None:
+            signals_produced.append(signal)
+        if fill is not None:
+            pending_fills_produced.append(fill)
+
+    state_row = db.query(PaperState).filter_by(id=1).first()
+    state_row.cash_balance = state.cash_balance
+    state_row.last_eval_at = _now_iso()
+    state_row.last_updated_at = _now_iso()
+
+    for sig in signals_produced:
+        db.add(Signal(
+            id=str(uuid.uuid4()),
+            timestamp=sig["timestamp"],
+            type=sig["type"],
+            side=sig["side"],
+            fired=1 if sig["fired"] else 0,
+            reason=sig["reason"],
+            context_json=json.dumps(sig),
+            position_id=state.position.id if state.position else None,
+        ))
+    db.commit()
+
+    if state.position is not None:
+        unrealized = (candle.close - state.position.entry_price) * state.position.remaining_units
+        latest_equity = state.cash_balance + unrealized
+    else:
+        latest_equity = state.cash_balance
+
+    events_published: list[str] = []
+    if bus is not None:
+        bus.publish("trades", {"trades": [_serialize_trade_dict(t) for t in new_trades]})
+    events_published.append("trades")
+    if bus is not None:
+        bus.publish("signals", {"signals": signals_produced})
+    events_published.append("signals")
+    if bus is not None:
+        if state.position is not None:
+            bus.publish("position", {"position": _serialize_position_dict(state.position)})
+        else:
+            bus.publish("position", {"position": None})
+    events_published.append("position")
+    if bus is not None:
+        bus.publish("overview", {
+            "pnl_today": 0.0, "pnl_week": 0.0, "pnl_month": 0.0,
+            "open_positions": 1 if state.position else 0,
+            "candle_ts": candle.timestamp,
+        })
+    events_published.append("overview")
+
+    return EvalResult(
+        signals=signals_produced,
+        trades=new_trades,
+        position_after=state.position,
+        pending_fills_after=pending_fills_produced,
+        candle_evaluated=candle,
+        events_published=events_published,
+        latest_equity=latest_equity,
+    )
