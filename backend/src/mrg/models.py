@@ -185,3 +185,16 @@ class PaperState(Base):
     start_date: Mapped[str] = mapped_column(Text, nullable=False)
     last_eval_at: Mapped[str] = mapped_column(Text, nullable=False)
     last_updated_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class UserSession(Base):
+    """HTTP cookie session for the dashboard."""
+    __tablename__ = "user_sessions"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    username: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_at: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[str] = mapped_column(Text, nullable=False)
+    last_seen_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+    __table_args__ = (Index("idx_user_sessions_expires", "expires_at"),)
