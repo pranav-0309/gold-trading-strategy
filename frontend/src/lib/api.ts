@@ -204,3 +204,42 @@ export async function fetchTrades(filters: {
   if (!res.ok) throw new Error(`trades fetch failed: ${res.status}`);
   return res.json() as Promise<TradesResponse>;
 }
+
+export interface Signal {
+  id: string;
+  timestamp: string;
+  type: string;
+  side: string;
+  fired: boolean;
+  reason: string;
+  context_json: Record<string, any>;
+  position_id: string | null;
+}
+
+export interface SignalsResponse {
+  signals: Signal[];
+  total_count: number;
+  by_type: Record<string, number>;
+}
+
+export async function fetchSignals(filters: {
+  date_from?: string;
+  date_to?: string;
+  type?: string;
+  side?: string;
+  fired?: number;
+  limit?: number;
+}): Promise<SignalsResponse> {
+  const params = new URLSearchParams();
+  if (filters.date_from) params.set("date_from", filters.date_from);
+  if (filters.date_to) params.set("date_to", filters.date_to);
+  if (filters.type) params.set("type", filters.type);
+  if (filters.side) params.set("side", filters.side);
+  if (filters.fired !== undefined) params.set("fired", String(filters.fired));
+  params.set("limit", String(filters.limit ?? 200));
+  const res = await fetch(`${getApiUrl()}/api/signals?${params}`, {
+    credentials: "include",
+  });
+  if (!res.ok) throw new Error(`signals fetch failed: ${res.status}`);
+  return res.json() as Promise<SignalsResponse>;
+}
