@@ -1,4 +1,4 @@
-"""API tests for /api/trades, /api/signals, /api/regime, /api/equity."""
+"""API tests for /api/trades, /api/signals, /api/regime, /api/equity, /api/overview, /api/health."""
 from __future__ import annotations
 
 import csv
@@ -12,6 +12,8 @@ from sqlalchemy.orm import sessionmaker
 
 from mrg.api.auth import router as auth_router
 from mrg.api.equity import router as equity_router
+from mrg.api.health import router as health_router
+from mrg.api.overview import router as overview_router
 from mrg.api.regime import router as regime_router
 from mrg.api.signals import router as signals_router
 from mrg.api.trades import router as trades_router
@@ -28,6 +30,8 @@ def _make_app():
     app.include_router(signals_router)
     app.include_router(regime_router)
     app.include_router(equity_router)
+    app.include_router(health_router, prefix="/api")
+    app.include_router(overview_router, prefix="/api")
     return app
 
 
@@ -178,3 +182,48 @@ def test_equity_returns_curve_and_metrics(client):
     data = r.json()
     assert "equity_curve" in data
     assert "metrics" in data
+
+
+def test_overview_returns_pnl_and_open_positions(client):
+    from mrg.models import Candle, PaperState, Position, RegimeState
+
+    Session = sessionmaker(bind=db_module.engine)
+    session = Session()
+    session.add(PaperState(
+        id=1, cash_balance=100_000.0, initial_capital=100_000.0,
+        start_date="2026-08-01",
+        last_eval_at="2026-08-04T00:00:00Z",
+        last_updated_at="2026-08-04T00:00:00Z",
+    ))
+    session.add(Position(
+        id=str(uuid.uuid4()), opened_at="2026-08-04T00:00:00Z",
+        closed_at=None, side="LONG", original_units=10, remaining_units=10,
+        entry_price=2400.0, exit_price=None, initial_stop=2380.0,
+        current_stop=2380.0, trim_count=0, realized_pnl=None,
+        regime_at_entry="BULL", regime_at_exit=None, run_id=None,
+    ))
+    session.add(RegimeState(
+        date="2026-08-04", state="BULL",
+        tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
+        tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
+        vix_value=15.0, vix_5d_change=-0.5, tips_20d_change=-0.1,
+    ))
+    session.add(Candle(
+        instrument="XAU_USD", granularity="H4", timestamp="2026-08-04T12:00:00Z",
+        open=2400.0, high=2402.0, low=2398.0, close=2410.0, volume=1000,
+    ))
+    session.commit()
+
+    r = client.get("/api/overview",
+                   auth=(settings.dashboard_username, settings.dashboard_password))
+    assert r.status_code == 200
+    data = r.json()
+    assert "pnl_today" in data
+    assert "open_positions" in data
+    assert len(data["open_positions"]) == 1
+
+
+def test_health_includes_last_eval_at(client):
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert "last_eval_at" in r.json()

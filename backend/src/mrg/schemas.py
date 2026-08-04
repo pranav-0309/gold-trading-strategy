@@ -31,6 +31,9 @@ class HealthResponse(BaseModel):
     components: HealthComponentStatus
     version: str
     mode: Literal["paper", "live"]
+    last_eval_at: Optional[str] = None
+    last_signal_at: Optional[str] = None
+    last_trade_at: Optional[str] = None
 
 
 RegimeState = Literal["BULL", "BEAR", "MIXED"]
@@ -42,6 +45,12 @@ class OverviewResponse(BaseModel):
     system: dict  # mirrors health components; surfaced for the Overview page
     mode: Literal["paper", "live"]
     version: str
+    pnl_today: float = 0.0
+    pnl_week: float = 0.0
+    pnl_month: float = 0.0
+    open_positions: list[dict] = []
+    recent_signals: list[dict] = []
+    system_health: dict = {}
 
 
 class BacktestRunSummary(BaseModel):
