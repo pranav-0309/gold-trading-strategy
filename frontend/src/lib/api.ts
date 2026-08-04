@@ -243,3 +243,38 @@ export async function fetchSignals(filters: {
   if (!res.ok) throw new Error(`signals fetch failed: ${res.status}`);
   return res.json() as Promise<SignalsResponse>;
 }
+
+export interface RegimeDay {
+  date: string;
+  state: string;
+  tips_bullish: boolean;
+  dxy_bullish: boolean;
+  vix_bullish: boolean;
+  persistent_days: number;
+}
+
+export interface IndicatorPoint {
+  date: string;
+  value: number;
+  extra: Record<string, any>;
+}
+
+export interface RegimeResponse {
+  timeline: RegimeDay[];
+  indicators: Record<string, IndicatorPoint[]>;
+  stats: { days_bull: number; days_bear: number; days_mixed: number };
+}
+
+export async function fetchRegime(filters: {
+  date_from?: string;
+  date_to?: string;
+}): Promise<RegimeResponse> {
+  const params = new URLSearchParams();
+  if (filters.date_from) params.set("date_from", filters.date_from);
+  if (filters.date_to) params.set("date_to", filters.date_to);
+  const res = await fetch(`${getApiUrl()}/api/regime?${params}`, {
+    credentials: "include",
+  });
+  if (!res.ok) throw new Error(`regime fetch failed: ${res.status}`);
+  return res.json() as Promise<RegimeResponse>;
+}
