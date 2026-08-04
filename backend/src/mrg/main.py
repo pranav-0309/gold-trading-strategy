@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from mrg.api.auth_router import router as auth_router
+from mrg.api.auth import router as auth_router
 from mrg.api.health import router as health_router
 from mrg.api.backtest import router as backtest_router
 from mrg.api.overview import router as overview_router
@@ -67,7 +67,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(auth_router, prefix="/api/auth", tags=["auth"])
+app.include_router(auth_router, tags=["auth"])
 app.include_router(health_router, prefix="/api", tags=["health"])
 app.include_router(overview_router, prefix="/api", tags=["overview"])
 app.include_router(backtest_router)

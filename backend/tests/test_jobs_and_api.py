@@ -253,10 +253,11 @@ def test_login_succeeds_with_correct_creds() -> None:
 
     client = TestClient(app)
     response = client.post(
-        "/api/auth/login", json={"username": "tester", "password": "secret123"}
+        "/api/auth/login",
+        data={"username": "tester", "password": "secret123"},
     )
-    assert response.status_code == 200
-    assert response.json()["ok"] is True
+    assert response.status_code == 204
+    assert "mrg_session" in response.cookies
 
 
 def test_login_fails_with_wrong_creds() -> None:
@@ -266,6 +267,7 @@ def test_login_fails_with_wrong_creds() -> None:
 
     client = TestClient(app)
     response = client.post(
-        "/api/auth/login", json={"username": "tester", "password": "WRONG"}
+        "/api/auth/login",
+        data={"username": "tester", "password": "WRONG"},
     )
     assert response.status_code == 401

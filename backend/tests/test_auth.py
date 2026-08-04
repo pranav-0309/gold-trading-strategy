@@ -168,3 +168,88 @@ def test_no_auth_returns_401(app_with_db) -> None:
     client = TestClient(app)
     r = client.get("/_test")
     assert r.status_code == 401
+
+
+# --- Phase 2 Task 5: cookie session auth endpoints ---
+
+
+def test_login_returns_204_and_sets_cookie(app_with_db, settings) -> None:
+    from fastapi.testclient import TestClient
+
+    from mrg.api.auth import router as auth_router
+
+    app = app_with_db
+    app.include_router(auth_router)
+    client = TestClient(app)
+    r = client.post(
+        "/api/auth/login",
+        data={"username": settings.dashboard_username, "password": settings.dashboard_password},
+    )
+    assert r.status_code == 204
+    assert "mrg_session" in r.cookies
+
+
+def test_login_invalid(app_with_db) -> None:
+    from fastapi.testclient import TestClient
+
+    from mrg.api.auth import router as auth_router
+
+    app = app_with_db
+    app.include_router(auth_router)
+    client = TestClient(app)
+    r = client.post(
+        "/api/auth/login", data={"username": "wrong", "password": "wrong"}
+    )
+    assert r.status_code == 401
+
+
+def test_logout_clears_session(app_with_db, db_session) -> None:
+    from fastapi.testclient import TestClient
+
+    from mrg.api.auth import router as auth_router
+    from mrg.models import UserSession
+
+    db_session.add(
+        UserSession(
+            id="to_delete",
+            username="u",
+            expires_at="2099-01-01T00:00:00Z",
+            created_at="2026-01-01T00:00:00Z",
+            last_seen_at="2026-01-01T00:00:00Z",
+        )
+    )
+    db_session.commit()
+
+    app = app_with_db
+    app.include_router(auth_router)
+    client = TestClient(app)
+    r = client.post("/api/auth/logout", cookies={"mrg_session": "to_delete"})
+    assert r.status_code == 204
+
+    remaining = db_session.query(UserSession).filter_by(id="to_delete").first()
+    assert remaining is None
+
+
+def test_me_returns_200(app_with_db, db_session, settings) -> None:
+    from fastapi.testclient import TestClient
+
+    from mrg.api.auth import router as auth_router
+    from mrg.models import UserSession
+
+    db_session.add(
+        UserSession(
+            id="me_test",
+            username=settings.dashboard_username,
+            expires_at="2099-01-01T00:00:00Z",
+            created_at="2026-01-01T00:00:00Z",
+            last_seen_at="2026-01-01T00:00:00Z",
+        )
+    )
+    db_session.commit()
+
+    app = app_with_db
+    app.include_router(auth_router)
+    client = TestClient(app)
+    r = client.get("/api/auth/me", cookies={"mrg_session": "me_test"})
+    assert r.status_code == 200
+    assert r.json()["username"] == settings.dashboard_username
