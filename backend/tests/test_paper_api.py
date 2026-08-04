@@ -11,17 +11,19 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 from mrg.api.auth import router as auth_router
+from mrg.api.signals import router as signals_router
 from mrg.api.trades import router as trades_router
 from mrg.config import get_settings
 settings = get_settings()
 from mrg import db as db_module
-from mrg.models import Base, Trade
+from mrg.models import Base, Signal, Trade
 
 
 def _make_app():
     app = FastAPI()
     app.include_router(auth_router)
     app.include_router(trades_router)
+    app.include_router(signals_router)
     return app
 
 
@@ -86,3 +88,40 @@ def test_trades_csv_export(client):
     reader = csv.reader(io.StringIO(r.text))
     rows = list(reader)
     assert len(rows) == 2  # header + 1 data row
+
+
+def test_signals_returns_list(client):
+    Session = sessionmaker(bind=db_module.engine)
+    session = Session()
+    session.add(Signal(
+        id=str(uuid.uuid4()), timestamp="2026-08-04T12:00:00Z",
+        type="ENTRY", side="LONG", fired=1, reason="donchian_breakout",
+        context_json='{"units": 10}', position_id=None,
+    ))
+    session.commit()
+
+    r = client.get("/api/signals",
+                   auth=(settings.dashboard_username, settings.dashboard_password))
+    assert r.status_code == 200
+    assert r.json()["total_count"] == 1
+
+
+def test_signals_filter_by_fired(client):
+    Session = sessionmaker(bind=db_module.engine)
+    session = Session()
+    session.add(Signal(
+        id=str(uuid.uuid4()), timestamp="2026-08-04T12:00:00Z",
+        type="ENTRY", side="LONG", fired=1, reason="donchian_breakout",
+        context_json="{}", position_id=None,
+    ))
+    session.add(Signal(
+        id=str(uuid.uuid4()), timestamp="2026-08-04T12:00:00Z",
+        type="ENTRY", side="LONG", fired=0, reason="sizing_rejected_hard_floor",
+        context_json="{}", position_id=None,
+    ))
+    session.commit()
+
+    r = client.get("/api/signals?fired=0",
+                   auth=(settings.dashboard_username, settings.dashboard_password))
+    assert r.status_code == 200
+    assert r.json()["total_count"] == 1
