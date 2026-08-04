@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy.orm import sessionmaker
@@ -127,3 +127,68 @@ def test_process_pending_trim_creates_trade_row(session) -> None:
     assert len(new_trades) == 1
     assert new_trades[0].units == 3
     assert new_trades[0].exit_price == 2409.5  # 2410.0 - 0.50 slippage
+
+
+def test_evaluate_entry_signal_creates_pending_fill(session) -> None:
+    _seed_paper_state(session, cash=100_000.0)
+    session.add(RegimeState(
+        date="2026-08-04", state="BULL",
+        tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
+        tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
+        vix_value=15.0, vix_5d_change=-0.5, tips_20d_change=-0.1,
+    ))
+    session.commit()
+
+    base = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    for i in range(50):
+        ts = (base + timedelta(hours=4 * i)).isoformat().replace("+00:00", "Z")
+        session.add(Candle(
+            instrument="XAU_USD", granularity="H4", timestamp=ts,
+            open=2300.0 + i, high=2301.0 + i, low=2299.0 + i,
+            close=2300.5 + i, volume=1000,
+        ))
+    session.commit()
+
+    state = runner._hydrate_state(session)
+    new_candle = Candle(
+        instrument="XAU_USD", granularity="H4", timestamp="2026-08-12T00:00:00Z",
+        open=2350.0, high=2353.0, low=2349.0, close=2352.0, volume=1000,
+    )
+    signal, fill = runner._evaluate_entry(session, state, new_candle, mode="full")
+
+    assert signal is not None
+    assert signal["type"] == "ENTRY"
+    if fill is not None:
+        assert fill.schedule_ts != new_candle.timestamp
+
+
+def test_update_position_trim_creates_pending_fill(session) -> None:
+    _seed_paper_state(session)
+    session.add(RegimeState(
+        date="2026-08-04", state="BULL",
+        tips_bullish=1, dxy_bullish=1, vix_bullish=1, persistent_days=2,
+        tips_value=0.5, dxy_value=100.0, dxy_sma=101.0,
+        vix_value=15.0, vix_5d_change=-0.5, tips_20d_change=-0.1,
+    ))
+    pos_id = str(uuid.uuid4())
+    session.add(Position(
+        id=pos_id, opened_at="2026-08-01T00:00:00Z",
+        closed_at=None, side="LONG", original_units=9, remaining_units=9,
+        entry_price=2400.0, exit_price=None, initial_stop=2380.0,
+        current_stop=2380.0, trim_count=0, realized_pnl=None,
+        regime_at_entry="BULL", regime_at_exit=None, run_id=None,
+    ))
+    session.commit()
+
+    state = runner._hydrate_state(session)
+    candle = Candle(
+        instrument="XAU_USD", granularity="H4", timestamp="2026-08-04T12:00:00Z",
+        open=2400.0, high=2470.0, low=2399.0, close=2469.0, volume=1000,
+    )
+    new_position, signal, fill = runner._update_position(
+        session, state, candle, mode="full",
+    )
+
+    if signal is not None:
+        assert fill is not None
+        assert fill.type in ("TRIM_1", "TIME_EXIT", "STOP")

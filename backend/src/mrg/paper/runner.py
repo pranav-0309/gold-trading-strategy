@@ -13,14 +13,23 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta
+from typing import cast
 
 from sqlalchemy.orm import Session
 
 from mrg.models import (
-    Candle, DailyIndicator, PaperState, PendingFill, Position, RegimeState,
+    Candle,
+    DailyIndicator,
+    PaperState,
+    PendingFill,
+    Position,
+    RegimeState,
     Trade,
 )
+from mrg.strategy import engine
+from mrg.strategy.indicators import OHLCCandle, atr
+from mrg.strategy.regime import RegimeEvaluation
 
 
 @dataclass
@@ -34,7 +43,7 @@ class HydratedState:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _hydrate_state(db: Session) -> HydratedState:
@@ -51,7 +60,7 @@ def _hydrate_state(db: Session) -> HydratedState:
         state = PaperState(
             id=1, cash_balance=settings.paper_initial_capital,
             initial_capital=settings.paper_initial_capital,
-            start_date=datetime.now(timezone.utc).date().isoformat(),
+            start_date=datetime.now(UTC).date().isoformat(),
             last_eval_at=now, last_updated_at=now,
         )
         db.add(state)
@@ -160,3 +169,183 @@ def _process_pending_fills(
 
     db.commit()
     return state.position, new_trades, state
+
+
+def _next_candle_timestamp(candle: Candle) -> str:
+    dt = datetime.fromisoformat(candle.timestamp.replace("Z", "+00:00"))
+    return (dt + timedelta(hours=4)).isoformat().replace("+00:00", "Z")
+
+
+def _evaluate_entry(
+    db: Session,
+    state: HydratedState,
+    candle: Candle,
+    mode: engine.Mode = "full",
+    risk_pct: float = 0.01,
+) -> tuple[dict | None, PendingFill | None]:
+    if state.position is not None:
+        return None, None
+
+    regime_state = state.last_regime.state if state.last_regime else "MIXED"
+    if regime_state == "BEAR":
+        return None, None
+
+    effective_risk_pct = risk_pct * (0.5 if regime_state == "MIXED" else 1.0)
+    atr_value = atr(cast(list[OHLCCandle], state.candle_history)) if state.candle_history else 40.0
+    if atr_value is None:
+        atr_value = 40.0
+
+    engine_regime = cast(RegimeEvaluation | None, state.last_regime)
+    sizing_regime = cast(str | None, state.last_regime)
+    engine_candle = engine.Candle(
+        timestamp=datetime.fromisoformat(candle.timestamp.replace("Z", "+00:00")),
+        open=candle.open,
+        high=candle.high,
+        low=candle.low,
+        close=candle.close,
+        volume=candle.volume,
+    )
+    engine_history = [
+        engine.Candle(
+            timestamp=datetime.fromisoformat(item.timestamp.replace("Z", "+00:00")),
+            open=item.open,
+            high=item.high,
+            low=item.low,
+            close=item.close,
+            volume=item.volume,
+        )
+        for item in state.candle_history
+    ]
+    if not engine_history or engine_history[-1].timestamp != engine_candle.timestamp:
+        engine_history.append(engine_candle)
+
+    signal = engine.evaluate_signal(
+        candle=engine_candle,
+        candle_history=engine_history,
+        regime=engine_regime,
+        upcoming_events=[],
+        mode=mode,
+    )
+    if signal is None:
+        return None, None
+
+    units = engine.compute_position_size(
+        account_equity=state.cash_balance,
+        atr=atr_value,
+        regime=sizing_regime,
+        mode=mode,
+        risk_pct=effective_risk_pct,
+    )
+    if units == 0:
+        return {
+            "type": "ENTRY",
+            "side": "LONG",
+            "timestamp": candle.timestamp,
+            "price": candle.close,
+            "units": 0,
+            "fired": False,
+            "reason": "sizing_rejected_hard_floor",
+        }, None
+
+    next_ts = _next_candle_timestamp(candle)
+    fill = PendingFill(
+        id=str(uuid.uuid4()),
+        schedule_ts=next_ts,
+        candle_id=next_ts,
+        side="LONG",
+        type="ENTRY",
+        units=units,
+        expected_fill_price=None,
+        parent_position_id=None,
+        parent_signal_id=None,
+        created_at=_now_iso(),
+        fired_at=None,
+    )
+    db.add(fill)
+    db.commit()
+
+    return {
+        "type": "ENTRY",
+        "side": "LONG",
+        "timestamp": candle.timestamp,
+        "price": candle.close,
+        "units": units,
+        "fired": True,
+        "reason": "donchian_breakout",
+    }, fill
+
+
+def _update_position(
+    db: Session,
+    state: HydratedState,
+    candle: Candle,
+    mode: engine.Mode = "full",
+) -> tuple[Position | None, dict | None, PendingFill | None]:
+    if state.position is None:
+        return None, None, None
+
+    atr_value = atr(cast(list[OHLCCandle], state.candle_history)) if state.candle_history else 40.0
+    if atr_value is None:
+        atr_value = 40.0
+
+    engine_regime = cast(RegimeEvaluation | None, state.last_regime)
+    engine_candle = engine.Candle(
+        timestamp=datetime.fromisoformat(candle.timestamp.replace("Z", "+00:00")),
+        open=candle.open,
+        high=candle.high,
+        low=candle.low,
+        close=candle.close,
+        volume=candle.volume,
+    )
+    engine_pos = engine.Position(
+        id=state.position.id,
+        side=engine.Side(state.position.side),
+        original_units=state.position.original_units,
+        remaining_units=state.position.remaining_units,
+        entry_price=state.position.entry_price,
+        entry_time=datetime.fromisoformat(state.position.opened_at.replace("Z", "+00:00")),
+        initial_stop=state.position.initial_stop,
+        current_stop=state.position.current_stop,
+        trim_count=state.position.trim_count,
+        unrealized_pnl=0.0,
+        atr_at_entry=state.position.entry_price - state.position.initial_stop,
+        current_atr=atr_value,
+        trailing_high=max(state.position.entry_price, candle.high),
+    )
+
+    _, engine_signal = engine.update_position(
+        engine_pos,
+        engine_candle,
+        engine_regime,
+        mode=mode,
+        atr_current=atr_value,
+    )
+    if engine_signal is None:
+        return state.position, None, None
+
+    fill_units = engine_signal.units or engine_pos.remaining_units
+    next_ts = _next_candle_timestamp(candle)
+    fill = PendingFill(
+        id=str(uuid.uuid4()),
+        schedule_ts=next_ts,
+        candle_id=next_ts,
+        side=engine_signal.side.value,
+        type=engine_signal.type.value,
+        units=fill_units,
+        expected_fill_price=None,
+        parent_position_id=state.position.id,
+        parent_signal_id=None,
+        created_at=_now_iso(),
+        fired_at=None,
+    )
+    db.add(fill)
+    db.commit()
+
+    return state.position, {
+        "type": engine_signal.type.value,
+        "side": engine_signal.side.value,
+        "timestamp": candle.timestamp,
+        "price": candle.close,
+        "units": fill_units,
+        "fired": True,
+    }, fill
