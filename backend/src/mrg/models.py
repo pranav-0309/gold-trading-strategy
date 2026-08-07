@@ -91,6 +91,7 @@ class Position(Base):
     current_stop: Mapped[float] = mapped_column(Float, nullable=False)
     trim_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     realized_pnl: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    oanda_order_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     regime_at_entry: Mapped[str] = mapped_column(Text, nullable=False)
     regime_at_exit: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     run_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -198,3 +199,29 @@ class UserSession(Base):
     last_seen_at: Mapped[str] = mapped_column(Text, nullable=False)
 
     __table_args__ = (Index("idx_user_sessions_expires", "expires_at"),)
+
+
+class LiveOrder(Base):
+    """A real OANDA order placed in live mode. id is the idempotency key."""
+    __tablename__ = "live_orders"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # UUIDv4 = idempotency
+    pending_fill_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    instrument: Mapped[str] = mapped_column(Text, nullable=False)
+    side: Mapped[str] = mapped_column(Text, nullable=False)
+    type: Mapped[str] = mapped_column(Text, nullable=False)
+    units: Mapped[int] = mapped_column(Integer, nullable=False)
+    expected_fill_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    actual_fill_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    oanda_order_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    oanda_trade_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="PENDING")
+    placed_at: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    fill_ts: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+    __table_args__ = (
+        Index("idx_live_orders_status", "status", "created_at"),
+        Index("idx_live_orders_oanda_order_id", "oanda_order_id"),
+    )
