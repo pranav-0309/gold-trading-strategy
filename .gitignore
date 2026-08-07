@@ -56,6 +56,12 @@ reports/
 .tox/
 .nox/
 
+# uv lock (project uses requirements.txt)
+backend/uv.lock
+
+# graphify skill output
+graphify-out/
+
 # Docker
 .docker/
 
