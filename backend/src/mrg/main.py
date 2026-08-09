@@ -8,6 +8,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from mrg.api.alerts import router as alerts_router
+from mrg.api.audit import router as audit_router
 from mrg.api.auth import router as auth_router
 from mrg.api.events import router as events_router
 from mrg.api.health import router as health_router
@@ -120,3 +122,5 @@ app.include_router(regime_router)
 app.include_router(equity_router)
 app.include_router(live_router)
 app.include_router(settings_router)
+app.include_router(alerts_router)
+app.include_router(audit_router)
