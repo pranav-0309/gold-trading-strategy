@@ -101,3 +101,121 @@ class BacktestRunDetail(BaseModel):
     regime_coverage: dict
     by_regime_metrics: dict
     error_message: Optional[str] = None
+
+
+class LiveAccountResponse(BaseModel):
+    account_id: str
+    balance: float
+    currency: str
+    margin_used: float
+    margin_available: float
+    unrealized_pnl: float
+    tradeable: bool
+    last_updated_at: Optional[str]
+
+
+class LivePositionItem(BaseModel):
+    id: str
+    instrument: str
+    side: str
+    units: int
+    avg_price: float
+    unrealized_pnl: float
+    current_stop: Optional[float]
+    opened_at: str
+
+
+class LivePositionsResponse(BaseModel):
+    positions: list[LivePositionItem]
+
+
+class LiveOrderItem(BaseModel):
+    id: str
+    pending_fill_id: Optional[str]
+    instrument: str
+    side: str
+    type: str
+    units: int
+    expected_fill_price: Optional[float]
+    actual_fill_price: Optional[float]
+    oanda_order_id: Optional[str]
+    oanda_trade_id: Optional[str]
+    status: str
+    placed_at: Optional[str]
+    fill_ts: Optional[str]
+    error_message: Optional[str]
+    created_at: str
+
+
+class RecentOrdersResponse(BaseModel):
+    orders: list[LiveOrderItem]
+
+
+class KillSwitchInitResponse(BaseModel):
+    token: str
+    expires_at: str
+
+
+class KillSwitchConfirm(BaseModel):
+    token: str
+    typed: str
+
+
+class KillSwitchConfirmResponse(BaseModel):
+    closed_positions: int
+    kill_switch_state: Literal["ON"]
+
+
+class ClosePositionConfirm(BaseModel):
+    token: str
+
+
+class ClosePositionResponse(BaseModel):
+    close_result: dict
+    position_id: str
+
+
+class ReconcileMismatch(BaseModel):
+    type: str
+    instrument: str
+
+
+class ReconcileResponse(BaseModel):
+    status: Literal["OK", "WARN", "CRITICAL"]
+    mismatches: list[ReconcileMismatch]
+    checked_at: str
+
+
+class ShadowCapStatus(BaseModel):
+    enabled: bool
+    total_pnl: float
+    cap: float
+
+
+class DailyPnlResponse(BaseModel):
+    today: float
+    week: float
+    month: float
+    trailing_30d_dd: float
+    shadow_cap_status: ShadowCapStatus
+
+
+class SettingsResponse(BaseModel):
+    mode: Literal["paper", "live"]
+    kill_switch_state: str
+    shadow_mode: bool
+    shadow_daily_loss_cap_usd: float
+    max_units_cap: int
+    last_reconcile_at: Optional[str]
+    last_reconcile_status: Optional[str]
+
+
+class SettingsUpdate(BaseModel):
+    kill_switch_state: Optional[str] = None
+    shadow_mode: Optional[bool] = None
+    shadow_daily_loss_cap_usd: Optional[float] = None
+    max_units_cap: Optional[int] = None
+
+
+class RunNowRequest(BaseModel):
+    forced_candle: Optional[str] = None
