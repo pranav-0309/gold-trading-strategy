@@ -18,6 +18,7 @@ from typing import Awaitable, Callable
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from mrg.utils import UAE
 from mrg.utils.logging import get_logger
@@ -83,6 +84,20 @@ def build_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
         max_instances=1,
     )
+    sched.add_job(
+        _guarded("reconcile", _run_reconcile),
+        IntervalTrigger(minutes=5, timezone=UAE),
+        id="reconcile",
+        replace_existing=True,
+        max_instances=1,
+    )
+    sched.add_job(
+        _guarded("live_poll", _run_live_poll),
+        IntervalTrigger(seconds=60, timezone=UAE),
+        id="live_poll",
+        replace_existing=True,
+        max_instances=1,
+    )
 
     return sched
 
@@ -116,6 +131,16 @@ async def _run_eval_signal() -> None:
     from mrg.jobs.eval_signal import run_eval_signal
 
     run_eval_signal(bus=None)
+
+
+async def _run_reconcile() -> None:
+    from mrg.jobs.reconcile import run_reconcile
+    run_reconcile()
+
+
+async def _run_live_poll() -> None:
+    from mrg.jobs.live_poll import run_live_poll
+    run_live_poll()
 
 
 def replay_on_startup() -> int:
