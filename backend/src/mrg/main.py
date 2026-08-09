@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -23,11 +24,36 @@ from mrg import db as db_module
 from mrg.db import Base
 from mrg.events.bus import EventBus
 from mrg.jobs.scheduler import build_scheduler, replay_on_startup
+from mrg.models import Setting
 from mrg.utils.logging import configure_logging, get_logger
 
 log = get_logger("mrg.main")
 
 __version__ = "0.1.0"
+
+
+def _sync_telegram_chat_id_from_env(db) -> None:
+    """Copy TELEGRAM_CHAT_ID env var into the settings table on startup.
+
+    Used by the CLI bootstrap path: `python -m mrg.cli.telegram_discover`
+    writes to .env, then the next backend startup picks up the value. The
+    dashboard path (`/api/alerts/discover`) writes directly to the settings
+    table and skips this sync.
+    """
+    from mrg.settings import set_setting_no_audit
+    from mrg.utils import iso_utc, now_utc
+
+    env_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not env_chat_id:
+        return
+
+    existing = db.query(Setting).filter(Setting.key == "telegram_chat_id").one_or_none()
+    if existing is not None:
+        return  # settings table wins; env var is just a bootstrap seed
+
+    set_setting_no_audit(db, "telegram_chat_id", env_chat_id)
+    set_setting_no_audit(db, "telegram_chat_id_discovered_at", iso_utc(now_utc()))
+    db.commit()
 
 
 @asynccontextmanager
@@ -46,6 +72,11 @@ async def lifespan(_app: FastAPI):
     scheduler = build_scheduler()
     scheduler.start()
     replay_on_startup()
+    sync_db = db_module.SessionLocal()
+    try:
+        _sync_telegram_chat_id_from_env(sync_db)
+    finally:
+        sync_db.close()
     try:
         yield
     finally:
