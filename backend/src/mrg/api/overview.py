@@ -21,6 +21,7 @@ from mrg.config import get_settings
 from mrg.db import get_db
 from mrg.models import Candle, PaperState, Position, RegimeState, Signal, Trade
 from mrg.schemas import HealthComponentStatus, OverviewResponse
+from mrg.settings import get_setting
 
 
 router = APIRouter()
@@ -153,4 +154,11 @@ def overview(
         system_health=system_health,
         mode=settings.mode,
         version=__version__,
+        kill_switch_state=get_setting(db, "kill_switch_state", default="OFF") or "OFF",
+        last_reconcile_at=get_setting(db, "last_reconcile_at"),
+        last_reconcile_status=get_setting(db, "last_reconcile_status"),
+        shadow_mode=get_setting(db, "shadow_mode", default="false") == "true",
+        live_position_count=db.query(Position).filter(
+            Position.closed_at.is_(None), Position.mode == "live"
+        ).count(),
     )

@@ -34,6 +34,10 @@ class HealthResponse(BaseModel):
     last_eval_at: Optional[str] = None
     last_signal_at: Optional[str] = None
     last_trade_at: Optional[str] = None
+    last_reconcile_at: Optional[str] = None
+    last_order_at: Optional[str] = None
+    kill_switch_state: str = "OFF"
+    live_poll_at: Optional[str] = None
 
 
 RegimeState = Literal["BULL", "BEAR", "MIXED"]
@@ -51,6 +55,11 @@ class OverviewResponse(BaseModel):
     open_positions: list[dict] = []
     recent_signals: list[dict] = []
     system_health: dict = {}
+    kill_switch_state: str = "OFF"
+    last_reconcile_at: Optional[str] = None
+    last_reconcile_status: Optional[str] = None
+    shadow_mode: bool = False
+    live_position_count: int = 0
 
 
 class BacktestRunSummary(BaseModel):

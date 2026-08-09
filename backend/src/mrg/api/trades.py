@@ -43,6 +43,7 @@ class TradesResponse(BaseModel):
 async def list_trades(
     user: str = Depends(require_auth),
     db: Session = Depends(get_db),
+    mode: Optional[str] = Query(None, pattern="^(paper|live)$"),
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     side: Optional[str] = None,
@@ -52,7 +53,9 @@ async def list_trades(
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
 ):
-    q = db.query(Trade).filter(Trade.run_id.is_(None))  # paper trades only
+    q = db.query(Trade).filter(Trade.run_id.is_(None))  # default: paper trades (excludes backtests)
+    if mode:
+        q = q.filter(Trade.mode == mode)
     if date_from:
         q = q.filter(Trade.closed_at >= date_from)
     if date_to:

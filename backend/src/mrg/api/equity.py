@@ -1,9 +1,9 @@
-"""GET /api/equity — live (paper) or backtest equity curve."""
+"""GET /api/equity — live (paper), backtest, or live-trading equity curve."""
 from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -26,14 +26,11 @@ class EquityResponse(BaseModel):
 async def get_equity(
     user: str = Depends(require_auth),
     db: Session = Depends(get_db),
-    mode: str = Query("paper", pattern="^(paper|live)$"),
+    mode: str = Query("paper", pattern="^(paper|live|backtest)$"),
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
 ):
-    if mode != "paper":
-        raise HTTPException(501, "Live mode not yet implemented (Phase 3)")
-
-    curve = compute_equity_curve(db, start_date=date_from, end_date=date_to)
+    curve = compute_equity_curve(db, start_date=date_from, end_date=date_to, mode=mode)
 
     drawdown_curve: list[list] = []
     peak = -float("inf")
@@ -54,7 +51,7 @@ async def get_equity(
         ret = (last - first) / first if first > 0 else 0.0
         monthly.append([ym, ret])
 
-    metrics = compute_live_metrics(db)
+    metrics = compute_live_metrics(db, mode=mode)
 
     return EquityResponse(
         equity_curve=[list(pair) for pair in curve],

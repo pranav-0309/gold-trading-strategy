@@ -15,8 +15,9 @@ from sqlalchemy.orm import Session
 from mrg import __version__
 from mrg.config import get_settings
 from mrg.db import get_db
-from mrg.models import AuditLog, Candle, PaperState, RegimeState, Signal, Trade
+from mrg.models import AuditLog, Candle, LiveOrder, PaperState, RegimeState, Signal, Trade
 from mrg.schemas import HealthComponentStatus, HealthResponse
+from mrg.settings import get_setting
 
 router = APIRouter()
 
@@ -87,6 +88,14 @@ def health(
         if db_ok
         else None
     )
+    last_order_row = (
+        db.query(LiveOrder).order_by(LiveOrder.created_at.desc()).first() if db_ok else None
+    )
+
+    last_reconcile_at = get_setting(db, "last_reconcile_at") if db_ok else None
+    last_order_at = last_order_row.created_at if last_order_row else None
+    kill_switch_state = get_setting(db, "kill_switch_state", default="OFF") or "OFF"
+    live_poll_at = get_setting(db, "live_poll_at") if db_ok else None
 
     components = HealthComponentStatus(
         database="ok" if db_ok else "error",
@@ -110,4 +119,8 @@ def health(
         last_eval_at=paper_state.last_eval_at if paper_state else None,
         last_signal_at=last_signal_row.timestamp if last_signal_row else None,
         last_trade_at=last_trade_row.closed_at if last_trade_row else None,
+        last_reconcile_at=last_reconcile_at,
+        last_order_at=last_order_at,
+        kill_switch_state=kill_switch_state,
+        live_poll_at=live_poll_at,
     )

@@ -1,17 +1,34 @@
 """Live equity curve and metrics for paper trading."""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from sqlalchemy.orm import Session
 
 from mrg.models import Candle, PaperState, Position, Trade
+
+EquityMode = Literal["paper", "live", "backtest"]
+
+
+def _trade_filter(mode: EquityMode):
+    """Return a SQLAlchemy filter clause matching the requested equity mode."""
+    if mode == "backtest":
+        return Trade.run_id.isnot(None)
+    return Trade.mode == mode
+
+
+def _position_filter(mode: EquityMode):
+    """Return a SQLAlchemy filter clause matching positions for the requested mode."""
+    if mode == "backtest":
+        return Position.run_id.isnot(None)
+    return Position.mode == mode
 
 
 def compute_equity_curve(
     db: Session,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    mode: EquityMode = "paper",
 ) -> list[tuple[str, float]]:
     """Walk candles from start_date to end_date, computing equity at each step."""
     state = db.query(PaperState).filter_by(id=1).first()
@@ -27,9 +44,11 @@ def compute_equity_curve(
         q = q.filter(Candle.timestamp <= end_date)
     candles = q.order_by(Candle.timestamp.asc()).all()
 
+    pos_filter = _position_filter(mode)
     curve: list[tuple[str, float]] = []
     for candle in candles:
         position = db.query(Position).filter(
+            pos_filter,
             Position.opened_at <= candle.timestamp,
             (Position.closed_at.is_(None)) | (Position.closed_at >= candle.timestamp),
         ).first()
@@ -42,9 +61,9 @@ def compute_equity_curve(
     return curve
 
 
-def compute_live_metrics(db: Session) -> dict[str, float]:
-    """Compute PF, win rate, etc. for live paper trading (run_id IS NULL)."""
-    trades = db.query(Trade).filter(Trade.run_id.is_(None)).all()
+def compute_live_metrics(db: Session, mode: EquityMode = "paper") -> dict[str, float]:
+    """Compute PF, win rate, etc. for trades matching the requested equity mode."""
+    trades = db.query(Trade).filter(_trade_filter(mode)).all()
     if not trades:
         return {
             "profit_factor": 0.0, "win_rate": 0.0, "num_trades": 0,
