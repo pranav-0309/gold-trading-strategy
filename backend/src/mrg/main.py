@@ -12,6 +12,7 @@ from mrg.api.events import router as events_router
 from mrg.api.health import router as health_router
 from mrg.api.backtest import router as backtest_router
 from mrg.api.equity import router as equity_router
+from mrg.api.live import router as live_router
 from mrg.api.overview import router as overview_router
 from mrg.api.regime import router as regime_router
 from mrg.api.signals import router as signals_router
@@ -85,3 +86,4 @@ app.include_router(trades_router)
 app.include_router(signals_router)
 app.include_router(regime_router)
 app.include_router(equity_router)
+app.include_router(live_router)
