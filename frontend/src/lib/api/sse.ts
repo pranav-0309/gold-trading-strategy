@@ -1,7 +1,8 @@
 export type EventType =
   | 'trades' | 'signals' | 'regime' | 'overview' | 'position'
   | 'snapshot' | 'dropped'
-  | 'orders' | 'kill_switch' | 'reconciliation';
+  | 'orders' | 'kill_switch' | 'reconciliation'
+  | 'alerts';
 
 export interface SSEOptions {
   types: EventType[];
