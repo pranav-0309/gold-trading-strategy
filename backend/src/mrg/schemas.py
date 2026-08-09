@@ -228,3 +228,46 @@ class SettingsUpdate(BaseModel):
 
 class RunNowRequest(BaseModel):
     forced_candle: Optional[str] = None
+
+
+class AlertsStatusResponse(BaseModel):
+    enabled: bool
+    bot_token_configured: bool
+    chat_id: str = ""
+    chat_id_discovered_at: Optional[str] = None
+    last_alert_at: Optional[str] = None
+    last_alert_event_type: Optional[str] = None
+    last_alert_status: Optional[str] = None
+
+
+class AlertsTestResponse(BaseModel):
+    status: str  # OK | CHAT_NOT_FOUND | AUTH_ERROR | NO_CHAT_ID | SERVER_ERROR | INTERNAL_ERROR
+    message_id: Optional[int] = None
+    error: Optional[str] = None
+
+
+class AlertsDiscoverResponse(BaseModel):
+    chat_id: str
+    sent_test: bool
+    error: Optional[str] = None
+
+
+class AuditEntry(BaseModel):
+    ts: str
+    component: str
+    level: str
+    message: str
+    context: Optional[dict] = None
+
+
+class AuditResponse(BaseModel):
+    rows: list[AuditEntry]
+    total: int
+
+
+class AlertsHealthCard(BaseModel):
+    enabled: bool
+    configured: bool
+    last_alert_at: Optional[str] = None
+    last_alert_event_type: Optional[str] = None
+    last_alert_status: Optional[str] = None
