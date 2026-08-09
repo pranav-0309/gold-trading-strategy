@@ -9,11 +9,17 @@ import { createSSE } from "@/lib/api/sse";
 
 export default function TradesPage() {
   const [days, setDays] = useState(30);
+  const [mode, setMode] = useState<"" | "paper" | "live">("");
   const dateFrom = new Date(Date.now() - days * 86400_000).toISOString();
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ["trades", days],
-    queryFn: () => fetchTrades({ date_from: dateFrom, limit: 200 }),
+    queryKey: ["trades", days, mode],
+    queryFn: () =>
+      fetchTrades({
+        date_from: dateFrom,
+        limit: 200,
+        ...(mode ? { mode } : {}),
+      }),
   });
 
   useEffect(() => {
@@ -36,6 +42,15 @@ export default function TradesPage() {
         <h1 className="text-2xl font-bold">Trades</h1>
         <div className="flex gap-2">
           <select
+            value={mode}
+            onChange={(e) => setMode(e.target.value as "" | "paper" | "live")}
+            className="bg-bg-elevated border border-border rounded px-2 py-1"
+          >
+            <option value="">All modes</option>
+            <option value="paper">Paper</option>
+            <option value="live">Live</option>
+          </select>
+          <select
             value={days}
             onChange={(e) => setDays(Number(e.target.value))}
             className="bg-bg-elevated border border-border rounded px-2 py-1"
@@ -45,7 +60,7 @@ export default function TradesPage() {
             <option value={90}>Last 90 days</option>
           </select>
           <a
-            href={`${process.env.NEXT_PUBLIC_API_URL}/api/trades?format=csv&date_from=${dateFrom}`}
+            href={`${process.env.NEXT_PUBLIC_API_URL}/api/trades?format=csv&date_from=${dateFrom}${mode ? `&mode=${mode}` : ""}`}
             className="bg-accent-gold text-bg-base rounded px-3 py-1"
           >
             Export CSV

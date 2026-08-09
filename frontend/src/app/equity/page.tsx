@@ -69,7 +69,7 @@ export default function EquityPage() {
     let cancelled = false;
     setLiveLoading(true);
     setLiveError(null);
-    fetchEquity("paper")
+    fetchEquity("live")
       .then((d) => {
         if (!cancelled) setLiveData(d);
       })

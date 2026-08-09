@@ -2,11 +2,15 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import { useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { RegimePill } from "@/components/regime-pill";
+import { ModeBadge } from "@/components/live/ModeBadge";
+import { ReconciliationStatus } from "@/components/live/ReconciliationStatus";
 import { AuthError, fetchOverview, type OverviewResponse } from "@/lib/api";
+import { getSettings } from "@/lib/api/settings";
 import { useAuthStore } from "@/lib/store";
 import { createSSE } from "@/lib/api/sse";
 
@@ -40,6 +44,8 @@ export default function OverviewPage() {
   const [data, setData] = useState<OverviewResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+
+  const settings = useQuery({ queryKey: ["settings"], queryFn: getSettings });
 
   useEffect(() => {
     let cancelled = false;
@@ -191,6 +197,32 @@ export default function OverviewPage() {
           </div>
         </CardContent>
       </Card>
+
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <Card>
+          <CardHeader>
+            <CardTitle>Mode</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <ModeBadge
+              mode={settings.data?.mode ?? data.mode}
+              shadowMode={settings.data?.shadow_mode}
+            />
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Reconciliation</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <ReconciliationStatus
+              lastReconcileAt={settings.data?.last_reconcile_at ?? null}
+              lastReconcileStatus={settings.data?.last_reconcile_status ?? null}
+            />
+          </CardContent>
+        </Card>
+      </div>
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <Card>

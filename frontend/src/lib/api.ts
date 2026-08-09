@@ -213,6 +213,7 @@ export interface TradesResponse {
 }
 
 export async function fetchTrades(filters: {
+  mode?: "paper" | "live";
   date_from?: string;
   date_to?: string;
   side?: string;
@@ -221,6 +222,7 @@ export async function fetchTrades(filters: {
   limit?: number;
 }): Promise<TradesResponse> {
   const params = new URLSearchParams();
+  if (filters.mode) params.set("mode", filters.mode);
   if (filters.date_from) params.set("date_from", filters.date_from);
   if (filters.date_to) params.set("date_to", filters.date_to);
   if (filters.side) params.set("side", filters.side);
