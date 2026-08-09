@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { RegimePill } from "@/components/regime-pill";
 import { AuthError, fetchOverview, type OverviewResponse } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
-import { createSSE } from "@/app/api/_lib/sse";
+import { createSSE } from "@/lib/api/sse";
 
 function formatPrice(n: number | undefined | null): string {
   if (n == null) return "—";

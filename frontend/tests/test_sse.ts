@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { createSSE } from '../src/app/api/_lib/sse';
+import { createSSE } from '../src/lib/api/sse';
 
 describe('createSSE', () => {
   beforeEach(() => {

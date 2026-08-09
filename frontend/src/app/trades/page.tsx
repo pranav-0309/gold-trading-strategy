@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 
 import { fetchTrades } from "@/lib/api";
 import { TradesTable } from "@/components/tables/TradesTable";
-import { createSSE } from "@/app/api/_lib/sse";
+import { createSSE } from "@/lib/api/sse";
 
 export default function TradesPage() {
   const [days, setDays] = useState(30);
