@@ -20,6 +20,7 @@ from mrg.live.daily_pnl import (
     compute_week_pnl,
 )
 from mrg.live.killswitch import pull_kill_switch
+from mrg.live.reconcile import reconcile_positions
 from mrg.models import Candle, Position
 from mrg.schemas import (
     DailyPnlResponse,
@@ -29,10 +30,11 @@ from mrg.schemas import (
     LiveAccountResponse,
     LivePositionItem,
     LivePositionsResponse,
+    ReconcileMismatch,
+    ReconcileResponse,
     ShadowCapStatus,
 )
 from mrg.settings import get_setting, set_setting
-
 
 router = APIRouter(prefix="/api/live", tags=["live"])
 
@@ -154,3 +156,41 @@ def confirm_close_all(
     return KillSwitchConfirmResponse(
         closed_positions=result.closed_positions, kill_switch_state="ON",
     )
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _do_reconcile(
+    db: Annotated[Session, Depends(get_db)],
+) -> ReconcileResponse:
+    settings = get_settings()
+    from mrg.data.oanda_client import OandaClient
+    oanda = OandaClient(
+        api_key=settings.oanda_api_key,
+        account_id=settings.oanda_account_id,
+        base_url=settings.oanda_base_url,
+    )
+    result = asyncio.run(reconcile_positions(db, oanda))
+    return ReconcileResponse(
+        status=result.status,
+        checked_at=get_setting(db, "last_reconcile_at") or _now_iso(),
+        mismatches=[ReconcileMismatch(**m) for m in result.mismatches],
+    )
+
+
+@router.post("/reconcile", response_model=ReconcileResponse)
+def trigger_reconcile_post(
+    _user: Annotated[str, Depends(require_auth)],
+    db: Annotated[Session, Depends(get_db)],
+) -> ReconcileResponse:
+    return _do_reconcile(db)
+
+
+@router.get("/reconcile", response_model=ReconcileResponse)
+def trigger_reconcile_get(
+    _user: Annotated[str, Depends(require_auth)],
+    db: Annotated[Session, Depends(get_db)],
+) -> ReconcileResponse:
+    return _do_reconcile(db)

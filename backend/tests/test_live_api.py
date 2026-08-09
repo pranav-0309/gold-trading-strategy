@@ -101,6 +101,7 @@ def test_close_all_confirm_with_wrong_typed_returns_400(db_session) -> None:
 def test_close_all_confirm_with_valid_token_pulls_switch(db_session, monkeypatch) -> None:
     import httpx
     import respx
+
     from mrg.config import Settings
     set_setting(db_session, "shadow_mode", "false")
     db_session.commit()
@@ -131,3 +132,24 @@ def test_close_all_confirm_with_valid_token_pulls_switch(db_session, monkeypatch
     assert resp.status_code == 200
     body = resp.json()
     assert body["kill_switch_state"] == "ON"
+
+
+def test_reconcile_endpoint_runs_immediately(db_session, monkeypatch) -> None:
+    import httpx
+    import respx
+
+    from mrg.config import Settings
+    set_setting(db_session, "shadow_mode", "false")
+    db_session.commit()
+    monkeypatch.setattr(Settings, "oanda_base_url", "https://example.test/v20")
+
+    client = TestClient(app)
+    with respx.mock(base_url="https://example.test", assert_all_called=False) as mock:
+        mock.get("/v20/v3/accounts/101-001-1234567-001/positions").mock(
+            return_value=httpx.Response(200, json={"positions": []})
+        )
+        resp = client.post("/api/live/reconcile", auth=_auth())
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "OK"
