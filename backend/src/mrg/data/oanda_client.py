@@ -238,6 +238,59 @@ class OandaClient:
                 return await _do()
         raise OandaError("unreachable")  # pragma: no cover - retry exhausted path
 
+    async def cancel_order(self, *, order_id: str) -> OandaOrderResult:
+        """PUT /v20/accounts/{id}/orders/{order_id}/cancel."""
+        async def _do() -> OandaOrderResult:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                response = await client.put(
+                    self._url(f"/accounts/{self._account_id}/orders/{order_id}/cancel"),
+                    headers=self._headers,
+                )
+            _classify(response)
+            data = response.json()
+            cancel_tx = data.get("orderCancelTransaction", {})
+            return OandaOrderResult(
+                order_id=str(cancel_tx.get("orderID", order_id)),
+                trade_id=None,
+                fill_price=None,
+                units=0.0,
+                status="CANCELLED",
+            )
+
+        async for attempt in _retry():
+            with attempt:
+                return await _do()
+        raise OandaError("unreachable")  # pragma: no cover - retry exhausted path
+
+    async def modify_order_stop_loss(
+        self, *, order_id: str, stop_loss_price: float
+    ) -> OandaOrderResult:
+        """PUT /v20/accounts/{id}/orders/{order_id} with new stopLoss."""
+        body = {"order": {"stopLoss": {"price": str(stop_loss_price), "timeInForce": "GTC"}}}
+
+        async def _do() -> OandaOrderResult:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                response = await client.put(
+                    self._url(f"/accounts/{self._account_id}/orders/{order_id}"),
+                    headers=self._headers,
+                    json=body,
+                )
+            _classify(response)
+            data = response.json()
+            create_tx = data.get("orderCreateTransaction", {})
+            return OandaOrderResult(
+                order_id=str(create_tx.get("id", order_id)),
+                trade_id=None,
+                fill_price=None,
+                units=0.0,
+                status="FILLED",
+            )
+
+        async for attempt in _retry():
+            with attempt:
+                return await _do()
+        raise OandaError("unreachable")  # pragma: no cover - retry exhausted path
+
 
 def _parse_candle(c: dict) -> OandaCandle:
     mid = c.get("mid", {})

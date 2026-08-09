@@ -66,3 +66,31 @@ def test_place_order_4xx_raises_oanda_order_error(oanda: OandaClient) -> None:
                     idempotency_key="abc-123", stop_loss_price=None,
                 )
             )
+
+
+def test_cancel_order_returns_cancelled(oanda: OandaClient) -> None:
+    with respx.mock(base_url="https://example.test") as mock:
+        mock.put("/v20/accounts/101-001-X-001/orders/1001/cancel").mock(
+            return_value=httpx.Response(
+                200,
+                json={"orderCancelTransaction": {"id": "9001", "orderID": "1001"}},
+            )
+        )
+        result = _run(oanda.cancel_order(order_id="1001"))
+
+    assert result.status == "CANCELLED"
+    assert result.order_id == "1001"
+
+
+def test_modify_order_stop_loss_sends_new_price(oanda: OandaClient) -> None:
+    with respx.mock(base_url="https://example.test") as mock:
+        route = mock.put("/v20/accounts/101-001-X-001/orders/1001").mock(
+            return_value=httpx.Response(
+                200,
+                json={"orderCreateTransaction": {"id": "1001"}},
+            )
+        )
+        _run(oanda.modify_order_stop_loss(order_id="1001", stop_loss_price=2395.0))
+
+    body = json.loads(route.calls.last.request.content)
+    assert body["order"]["stopLoss"]["price"] == "2395.0"
