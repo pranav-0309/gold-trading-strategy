@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Optional, cast
 
@@ -100,13 +100,21 @@ def _process_pending_fills(
     state: HydratedState,
     candle: Candle,
     slippage_dollars: float = 0.50,
+    run_mode: str = "paper",
 ) -> tuple[Position | None, list, HydratedState]:
-    """Apply pending fills scheduled at this candle's open."""
+    """Apply pending fills scheduled at this candle's open.
+
+    In paper mode: debit/credit cash, write positions/trades directly.
+    In live mode: route each fill through LiveExecutor.place_pending_fill.
+    """
     state.pending_fills = [
         f for f in state.pending_fills if f.schedule_ts == candle.timestamp
     ]
     if not state.pending_fills:
         return state.position, [], state
+
+    if run_mode == "live":
+        return _process_pending_fills_live(db, state, candle)
 
     now = _now_iso()
     new_trades: list[Trade] = []
@@ -361,6 +369,7 @@ class EvalResult:
     candle_evaluated: Candle
     events_published: list[str]
     latest_equity: float
+    live_orders: list = field(default_factory=list)
 
 
 def _latest_candle(db: Session) -> Candle:
@@ -396,6 +405,7 @@ def evaluate_latest_candle(
     slippage_dollars: float = 0.50,
     mode: str = "full",
     risk_pct: float = 0.01,
+    run_mode: str = "paper",
 ) -> EvalResult:
     """Process the latest 4H candle through the full pipeline."""
     from mrg.models import Signal
@@ -405,9 +415,10 @@ def evaluate_latest_candle(
     candle = forced_candle or _latest_candle(db)
 
     state.position, new_trades, state = _process_pending_fills(
-        db, state, candle, slippage_dollars,
+        db, state, candle, slippage_dollars, run_mode=run_mode,
     )
 
+    live_orders: list = []
     signals_produced: list = []
     pending_fills_produced: list = []
     if state.position is None:
@@ -476,4 +487,40 @@ def evaluate_latest_candle(
         candle_evaluated=candle,
         events_published=events_published,
         latest_equity=latest_equity,
+        live_orders=live_orders,
     )
+
+
+def _process_pending_fills_live(
+    db: Session, state: HydratedState, candle: Candle,
+) -> tuple[Position | None, list, HydratedState]:
+    """Route each pending fill through LiveExecutor."""
+    import asyncio
+    from mrg.config import get_settings
+    from mrg.data.oanda_client import OandaClient
+    from mrg.live.executor import LiveExecutor
+
+    settings = get_settings()
+    oanda = OandaClient(
+        api_key=settings.oanda_api_key,
+        account_id=settings.oanda_account_id,
+        base_url=settings.oanda_base_url,
+    )
+    executor = LiveExecutor(db=db, oanda=oanda, settings=settings)
+
+    for fill in state.pending_fills:
+        asyncio.run(executor.place_pending_fill(fill))
+
+    state.position = (
+        db.query(Position).filter(
+            Position.closed_at.is_(None), Position.mode == "live",
+        ).first()
+    )
+    new_trades = (
+        db.query(Trade)
+        .filter(Trade.mode == "live")
+        .order_by(Trade.closed_at.desc())
+        .limit(20)
+        .all()
+    )
+    return state.position, list(new_trades), state

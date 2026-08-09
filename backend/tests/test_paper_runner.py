@@ -256,3 +256,58 @@ def test_eval_signal_job_invokes_runner(monkeypatch, session) -> None:
     bus = None
     eval_signal.run_eval_signal(bus=bus, db_session_factory=lambda: session)
     assert called == ["yes"]
+
+
+def test_runner_live_mode_routes_fills_through_live_executor(db_session, monkeypatch) -> None:
+    """In run_mode='live', a pending ENTRY fill triggers LiveExecutor.place_pending_fill."""
+    import httpx
+    import respx
+    from mrg.paper.runner import evaluate_latest_candle
+    from mrg.settings import set_setting
+    from mrg.models import Candle, PendingFill
+    from mrg.config import get_settings
+
+    set_setting(db_session, "kill_switch_state", "OFF")
+    set_setting(db_session, "max_units_cap", "100")
+    set_setting(db_session, "shadow_mode", "false")
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "_oanda_base_url_override", "https://example.test/v20", raising=False)
+    monkeypatch.setattr(
+        type(settings), "oanda_base_url",
+        property(lambda self: "https://example.test/v20"),
+        raising=True,
+    )
+
+    candle = Candle(
+        instrument="XAU_USD", granularity="H4",
+        timestamp="2026-08-07T12:00:00Z",
+        open=2000.0, high=2005.0, low=1995.0, close=2002.0, volume=1000,
+    )
+    db_session.add(candle)
+    db_session.add(PendingFill(
+        id="pf-1", schedule_ts=candle.timestamp, candle_id=candle.timestamp,
+        side="LONG", type="ENTRY", units=5, expected_fill_price=2000.0,
+        parent_position_id=None, parent_signal_id=None,
+        created_at="2026-08-07T11:00:00Z", fired_at=None,
+    ))
+    db_session.commit()
+
+    with respx.mock(base_url="https://example.test") as mock:
+        mock.post("/v20/accounts/101-001-1234567-001/orders").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "orderCreateTransaction": {"id": "1001"},
+                    "orderFillTransaction": {"id": "2001", "units": "5", "price": "2000.50"},
+                },
+            )
+        )
+        evaluate_latest_candle(db_session, run_mode="live")
+
+    db_session.expire_all()
+    from mrg.models import Position
+    pos = db_session.query(Position).filter(Position.oanda_order_id == "2001").first()
+    assert pos is not None
+    assert pos.mode == "live"
+    assert pos.entry_price == 2000.50
