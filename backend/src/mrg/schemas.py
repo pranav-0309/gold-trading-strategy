@@ -38,6 +38,12 @@ class HealthResponse(BaseModel):
     last_order_at: Optional[str] = None
     kill_switch_state: str = "OFF"
     live_poll_at: Optional[str] = None
+    # NEW Phase 4
+    telegram_configured: bool = False
+    telegram_chat_id_configured: bool = False
+    alerts_enabled: bool = True
+    last_alert_at: Optional[str] = None
+    last_alert_status: Optional[str] = None
 
 
 RegimeState = Literal["BULL", "BEAR", "MIXED"]
@@ -60,6 +66,8 @@ class OverviewResponse(BaseModel):
     last_reconcile_status: Optional[str] = None
     shadow_mode: bool = False
     live_position_count: int = 0
+    # NEW Phase 4
+    alerts_health: dict = {}
 
 
 class BacktestRunSummary(BaseModel):

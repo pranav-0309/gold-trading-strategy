@@ -96,6 +96,11 @@ def health(
     last_order_at = last_order_row.created_at if last_order_row else None
     kill_switch_state = get_setting(db, "kill_switch_state", default="OFF") or "OFF"
     live_poll_at = get_setting(db, "live_poll_at") if db_ok else None
+    telegram_configured = bool(settings.telegram_bot_token)
+    telegram_chat_id_configured = bool(get_setting(db, "telegram_chat_id"))
+    alerts_enabled = settings.alerts_enabled
+    last_alert_at = get_setting(db, "last_alert_at")
+    last_alert_status = get_setting(db, "last_alert_status")
 
     components = HealthComponentStatus(
         database="ok" if db_ok else "error",
@@ -123,4 +128,9 @@ def health(
         last_order_at=last_order_at,
         kill_switch_state=kill_switch_state,
         live_poll_at=live_poll_at,
+        telegram_configured=telegram_configured,
+        telegram_chat_id_configured=telegram_chat_id_configured,
+        alerts_enabled=alerts_enabled,
+        last_alert_at=last_alert_at,
+        last_alert_status=last_alert_status,
     )

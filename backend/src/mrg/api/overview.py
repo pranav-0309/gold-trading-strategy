@@ -142,6 +142,14 @@ def overview(
         "mode": settings.mode,
     }
 
+    alerts_health = {
+        "enabled": settings.alerts_enabled,
+        "configured": bool(get_setting(db, "telegram_chat_id")),
+        "last_alert_at": get_setting(db, "last_alert_at"),
+        "last_alert_event_type": get_setting(db, "last_alert_event_type"),
+        "last_alert_status": get_setting(db, "last_alert_status"),
+    }
+
     return OverviewResponse(
         regime=regime_payload,
         last_close=last_close_payload,
@@ -161,4 +169,5 @@ def overview(
         live_position_count=db.query(Position).filter(
             Position.closed_at.is_(None), Position.mode == "live"
         ).count(),
+        alerts_health=alerts_health,
     )
