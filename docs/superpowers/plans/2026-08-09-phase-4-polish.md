@@ -1824,6 +1824,8 @@ class HealthResponse(BaseModel):
 
 - [ ] **Step 2: Update `OverviewResponse` schema**
 
+
+
 Edit `backend/src/mrg/schemas.py` — extend `OverviewResponse`:
 
 ```python
@@ -2447,9 +2449,11 @@ Expected: FAIL — `mock_send.call_count == 1` fails because `eval_regime.run` d
 
 - [ ] **Step 3: Add the alert call to `eval_regime.run`**
 
-Read `backend/src/mrg/jobs/eval_regime.py` to find the `run()` function (or whatever its top-level entry point is — it may be `run`, `evaluate`, etc.). Identify the line where the new `RegimeState` row is persisted, AND where the previous day's state is read (or can be queried).
+`eval_regime.run()` is **synchronous** (see existing line 69: `def run(target_date: date | None = None) -> None`). The dispatcher is async, so wrap the call with `asyncio.run()` to match the existing pattern in `api/live.py:155` (`result = asyncio.run(pull_kill_switch(...))`).
 
-Edit `backend/src/mrg/jobs/eval_regime.py` — at the end of `run()` (or after the state is persisted), add:
+Read `backend/src/mrg/jobs/eval_regime.py` to identify the line where the new `RegimeState` row is persisted and where the previous day's state is read (or can be queried).
+
+Edit `backend/src/mrg/jobs/eval_regime.py` — at the end of `run()`, add:
 
 ```python
     # Phase 4: alert on regime change
@@ -2460,11 +2464,11 @@ Edit `backend/src/mrg/jobs/eval_regime.py` — at the end of `run()` (or after t
         .first()
     )
     prev_state = prev.state if prev else None
-    new_state = persisted_state  # the state value just written; rename per local variable name
 
     if prev_state and prev_state != new_state:
+        import asyncio
         from mrg.alerts import dispatcher
-        await dispatcher.send("regime_change", {
+        asyncio.run(dispatcher.send("regime_change", {
             "from_state": prev_state,
             "to_state": new_state,
             "date": target_date.isoformat(),
@@ -2472,12 +2476,10 @@ Edit `backend/src/mrg/jobs/eval_regime.py` — at the end of `run()` (or after t
             "dxy_value": new_state_row.dxy_value,
             "vix_value": new_state_row.vix_value,
             "persistent_days": new_state_row.persistent_days,
-        })
+        }))
 ```
 
-(The exact variable names `persisted_state`, `new_state_row` depend on the existing code; adapt accordingly. The pattern is the same.)
-
-If `run()` is currently synchronous (not async), wrap the alert call appropriately (e.g., `asyncio.run(...)` or convert to async). The Phase 1/2/3 pattern uses sync `run()` for regime and async for signal — match the existing convention.
+(The exact variable names `new_state`, `new_state_row` depend on the existing code; adapt accordingly.)
 
 - [ ] **Step 4: Run test to verify it passes**
 
@@ -2546,24 +2548,27 @@ Expected: FAIL — `mock_send.call_count >= 1` fails.
 
 - [ ] **Step 3: Add the alert call**
 
-Read `backend/src/mrg/jobs/eval_signal.py`. Find the place where fired signals are iterated (likely a `for sig in fired_signals:` loop, or wherever `Signal(fired=1)` rows are written).
+`eval_signal.run_eval_signal()` is **synchronous** (see existing line 8). The dispatcher is async, so wrap with `asyncio.run()`.
+
+Read `backend/src/mrg/jobs/eval_signal.py`. Find the place where fired signals are iterated (likely inside `evaluate_latest_candle` in `paper/runner.py`, called from `run_eval_signal`).
 
 After each fired-signal write (or in the iteration loop), add:
 
 ```python
+    import asyncio
     from mrg.alerts import dispatcher
-    await dispatcher.send("signal_fired", {
+    asyncio.run(dispatcher.send("signal_fired", {
         "signal_id": sig.id,
         "type": sig.type,
         "side": sig.side,
-        "units": sig.units if hasattr(sig, "units") else 0,
-        "price": ...,  # extract from sig.context_json or related fields
-        "regime": ...,  # from sig.context_json or join
-        "atr": ...,
-    })
+        "units": <extract from sig.context_json or evaluation result>,
+        "price": <extract from sig.context_json or evaluation result>,
+        "regime": <extract from sig.context_json>,
+        "atr": <extract from sig.context_json>,
+    }))
 ```
 
-Match the surrounding sync/async convention. Adapt field names based on the actual `Signal` schema.
+Adapt field extraction based on the actual `Signal.context_json` shape — it's a JSON blob with whatever the strategy engine put there. Inspect a real fired signal in the test DB (or write a one-liner in the test) to see the schema.
 
 - [ ] **Step 4: Run test to verify it passes**
 
@@ -2794,7 +2799,7 @@ async def test_reset_kill_switch_fires_alert(db_session) -> None:
     from mrg.alerts import dispatcher
 
     with patch.object(dispatcher, "send", new=AsyncMock()) as mock_send:
-        killswitch.reset_kill_switch(db_session)
+        await killswitch.reset_kill_switch(db_session)
 
     assert mock_send.call_count == 1
     args = mock_send.call_args.args
@@ -2811,25 +2816,43 @@ Expected: FAIL.
 
 Read `backend/src/mrg/live/killswitch.py`. Find:
 
-1. `pull_kill_switch()` — after `set_setting("kill_switch_state", "ON")` and the audit row, add:
+1. `pull_kill_switch()` (async, see line 37) — after the existing audit write (currently `component="LIVE"`) and `bus.publish("kill_switch", ...)`. Promote the audit `component` to `"KILLSWITCH"` per spec §3.2, then add:
 ```python
     from mrg.alerts import dispatcher
     await dispatcher.send("kill_switch_changed", {
         "state": "ON",
         "reason": reason,
-        "closed_positions": len(close_results),
+        "closed_positions": result.closed_positions,
     })
 ```
 
-2. `reset_kill_switch()` — after `set_setting("kill_switch_state", "OFF")`, add:
-```python
-    from mrg.alerts import dispatcher
-    await dispatcher.send("kill_switch_changed", {
-        "state": "OFF",
-        "reason": "USER",
-        "closed_positions": 0,
-    })
-```
+2. `reset_kill_switch()` (sync, see line 32) — currently has no callers (it's defined but the OFF path goes through `api/settings.py:put_settings` line 59 instead, which sets the setting directly). Two changes:
+   - Make `reset_kill_switch` async (the API path will need updating).
+   - After `set_setting(db, "kill_switch_state", "OFF")`, add the alert:
+   ```python
+       from mrg.alerts import dispatcher
+       await dispatcher.send("kill_switch_changed", {
+           "state": "OFF",
+           "reason": "USER",
+           "closed_positions": 0,
+       })
+   ```
+
+3. **Also wire the OFF path in `api/settings.py:put_settings`** — when `kill_switch_state == "OFF"`, call `reset_kill_switch(db)` instead of `set_setting(db, "kill_switch_state", "OFF")`. This requires the handler to be async (it's currently sync — see line 50). Update:
+   ```python
+   @router.put("", response_model=SettingsResponse)
+   async def put_settings(...) -> SettingsResponse:  # was: def
+       ...
+       if body.kill_switch_state == "OFF":
+           from mrg.live.killswitch import reset_kill_switch
+           await reset_kill_switch(db)
+       elif body.kill_switch_state == "ON":
+           # user can't set ON directly — must go through /api/live/close-all/confirm
+           raise HTTPException(400, "To enable kill switch, use /api/live/close-all/init")
+       # ... other settings (shadow_mode, etc.) unchanged
+   ```
+
+The existing `pull_kill_switch` callers (`api/live.py:155` and `jobs/reconcile.py` shadow-cap path) already use `asyncio.run()` for the async call, so they continue to work.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
