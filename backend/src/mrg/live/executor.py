@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Optional
@@ -9,8 +10,9 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from mrg.config import Settings
-from mrg.data.oanda_client import OandaClient
-from mrg.models import AuditLog, LiveOrder, Position
+from mrg.data.oanda_client import OandaClient, OandaOrderResult
+from mrg.events.bus import bus
+from mrg.models import AuditLog, LiveOrder, PendingFill, Position
 from mrg.settings import get_setting, set_setting
 
 
@@ -108,14 +110,79 @@ class LiveExecutor:
         await pull_kill_switch(self.db, self.oanda, reason="SHADOW_CAP_HIT")
 
     # place_pending_fill, poll_fill, apply_fill implemented in Tasks 10-11.
-    async def place_pending_fill(self, pending_fill):  # type: ignore[no-untyped-def]
-        raise NotImplementedError
+    async def place_pending_fill(self, pending_fill: PendingFill) -> LiveOrder:
+        """Insert live_orders row, call OandaClient, update on response."""
+        # 1. Pre-flight
+        pf = await self.pre_flight_checks(
+            instrument="XAU_USD", units=pending_fill.units,
+        )
+        if not pf.ok:
+            lo = LiveOrder(
+                id=str(uuid.uuid4()), pending_fill_id=pending_fill.id,
+                instrument="XAU_USD", side=pending_fill.side,
+                type=pending_fill.type, units=pending_fill.units,
+                expected_fill_price=pending_fill.expected_fill_price,
+                status="REJECTED", error_message=f"preflight:{pf.reason}",
+                created_at=_now_iso(),
+            )
+            self.db.add(lo)
+            pending_fill.fired_at = _now_iso()
+            self.db.commit()
+            bus.publish("orders", {"order": _serialize_live_order(lo)})
+            return lo
+
+        # 2. Insert live_orders row (idempotency key)
+        lo = LiveOrder(
+            id=str(uuid.uuid4()), pending_fill_id=pending_fill.id,
+            instrument="XAU_USD", side=pending_fill.side,
+            type=pending_fill.type, units=pending_fill.units,
+            expected_fill_price=pending_fill.expected_fill_price,
+            status="PENDING", created_at=_now_iso(),
+        )
+        self.db.add(lo)
+        self.db.commit()
+
+        # 3. OANDA call
+        try:
+            result: OandaOrderResult = await self.oanda.place_order(
+                instrument="XAU_USD", units=pending_fill.units,
+                side=pending_fill.side, idempotency_key=lo.id,
+                stop_loss_price=None,
+            )
+        except Exception as exc:
+            from mrg.data.errors import OandaOrderError
+            is_retryable = not isinstance(exc, OandaOrderError)
+            lo.status = "PENDING" if is_retryable else "REJECTED"
+            lo.error_message = str(exc)[:500]
+            pending_fill.fired_at = _now_iso() if lo.status == "REJECTED" else None
+            self.db.commit()
+            bus.publish("orders", {"order": _serialize_live_order(lo)})
+            return lo
+
+        # 4. Update live_orders from OANDA response
+        lo.status = result.status
+        lo.oanda_order_id = result.order_id
+        lo.oanda_trade_id = result.trade_id
+        lo.actual_fill_price = result.fill_price
+        lo.fill_ts = _now_iso() if result.status == "FILLED" else None
+        lo.placed_at = _now_iso()
+        pending_fill.fired_at = _now_iso() if result.status == "FILLED" else None
+        self.db.commit()
+
+        # 5. Apply fill if FILLED
+        if lo.status == "FILLED":
+            self.apply_fill(lo)
+            self.db.commit()
+
+        bus.publish("orders", {"order": _serialize_live_order(lo)})
+        return lo
 
     async def poll_fill(self, live_order: LiveOrder, timeout_s: float = 30.0) -> LiveOrder:
         raise NotImplementedError
 
     def apply_fill(self, live_order: LiveOrder) -> None:
-        raise NotImplementedError
+        # TODO(Task 11): apply filled live_order to positions/trades
+        pass
 
 
 def _serialize_live_order(lo: LiveOrder) -> dict:

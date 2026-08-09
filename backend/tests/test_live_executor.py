@@ -86,3 +86,71 @@ def test_preflight_clean_state_passes(executor: LiveExecutor) -> None:
     result = _run(executor.pre_flight_checks(instrument="XAU_USD", units=5))
 
     assert result.ok is True
+
+
+def test_place_pending_fill_entry_full_flow(executor: LiveExecutor, db_session) -> None:
+    import httpx
+    import respx
+    from mrg.models import PendingFill
+    set_setting(db_session, "kill_switch_state", "OFF")
+    set_setting(db_session, "max_units_cap", "100")
+    set_setting(db_session, "shadow_mode", "false")
+
+    pf = PendingFill(
+        id="pf-1", schedule_ts="2026-08-07T12:00:00Z",
+        candle_id="2026-08-07T12:00:00Z",
+        side="LONG", type="ENTRY", units=5, expected_fill_price=2000.0,
+        parent_position_id=None, parent_signal_id=None,
+        created_at=_now_iso(), fired_at=None,
+    )
+    db_session.add(pf)
+    db_session.commit()
+
+    with respx.mock(base_url="https://example.test") as mock:
+        mock.post("/v20/accounts/101-001-X-001/orders").mock(
+            return_value=httpx.Response(
+                201,
+                json={
+                    "orderCreateTransaction": {"id": "1001"},
+                    "orderFillTransaction": {"id": "2001", "units": "5", "price": "2000.50"},
+                },
+            )
+        )
+        live_order = _run(executor.place_pending_fill(pf))
+
+    assert live_order.status == "FILLED"
+    assert live_order.actual_fill_price == 2000.50
+    assert live_order.oanda_order_id == "1001"
+    assert live_order.oanda_trade_id == "2001"
+    assert pf.fired_at is not None
+
+
+def test_place_pending_fill_oanda_4xx_marks_rejected_no_retry(
+    executor: LiveExecutor, db_session
+) -> None:
+    import httpx
+    import respx
+    from mrg.models import PendingFill
+    set_setting(db_session, "kill_switch_state", "OFF")
+    set_setting(db_session, "max_units_cap", "100")
+    set_setting(db_session, "shadow_mode", "false")
+
+    pf = PendingFill(
+        id="pf-2", schedule_ts="2026-08-07T12:00:00Z",
+        candle_id="2026-08-07T12:00:00Z",
+        side="LONG", type="ENTRY", units=5, expected_fill_price=2000.0,
+        parent_position_id=None, parent_signal_id=None,
+        created_at=_now_iso(), fired_at=None,
+    )
+    db_session.add(pf)
+    db_session.commit()
+
+    with respx.mock(base_url="https://example.test") as mock:
+        mock.post("/v20/accounts/101-001-X-001/orders").mock(
+            return_value=httpx.Response(400, json={"errorMessage": "INSUFFICIENT_MARGIN"})
+        )
+        live_order = _run(executor.place_pending_fill(pf))
+
+    assert live_order.status == "REJECTED"
+    assert "INSUFFICIENT_MARGIN" in (live_order.error_message or "")
+    assert pf.fired_at is not None
