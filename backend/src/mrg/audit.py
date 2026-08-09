@@ -13,7 +13,12 @@ from mrg.models import AuditLog
 from mrg.utils import iso_utc
 
 Level = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-Component = Literal["STRATEGY", "BROKER", "INGEST", "JOB", "API"]
+Component = Literal[
+    "STRATEGY", "BROKER", "INGEST", "JOB", "API",
+    "ALERTS",     # every alerts.send() / dispatch path
+    "RECONCILE",  # reconcile job outcomes (OK / WARN / CRITICAL)
+    "KILLSWITCH", # kill switch state changes
+]
 
 
 def write(
