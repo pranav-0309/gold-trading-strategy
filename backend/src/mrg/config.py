@@ -32,6 +32,16 @@ class Settings(BaseSettings):
     fmp_api_key: str = ""
     fred_api_key: str = ""
 
+    # Telegram alerts (Phase 4)
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    alerts_enabled: bool = True
+
+    # Logging rotation (Phase 4 — dev mode only)
+    log_file_path: str = ""
+    log_file_max_bytes: int = 52_428_800  # 50 MB
+    log_file_backup_count: int = 5
+
     database_url: str = "sqlite:///./data/mrg.db"
 
     frontend_url: str = ""
