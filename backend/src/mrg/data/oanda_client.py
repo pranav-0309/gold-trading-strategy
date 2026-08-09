@@ -22,6 +22,7 @@ from tenacity import (
 from mrg.data.errors import (
     OandaAuthError,
     OandaError,
+    OandaOrderError,
     OandaRateLimitError,
     OandaServerError,
 )
@@ -53,6 +54,16 @@ class OandaPosition:
     units: float
     avg_price: float
     unrealized_pnl: float
+
+
+@dataclass(frozen=True)
+class OandaOrderResult:
+    order_id: str
+    trade_id: str | None
+    fill_price: float | None
+    units: float
+    status: str
+    error_message: str | None = None
 
 
 def _retry() -> AsyncRetrying:
@@ -159,6 +170,73 @@ class OandaClient:
                 )
             )
         return result
+
+    async def place_order(
+        self,
+        *,
+        instrument: str,
+        units: int,
+        side: str,
+        idempotency_key: str,
+        stop_loss_price: float | None,
+        time_in_force: str = "FOK",
+    ) -> OandaOrderResult:
+        """POST /v20/accounts/{id}/orders. Idempotent via clientExtensions.id.
+
+        5xx and 429 are retried (tenacity); 4xx raises OandaOrderError immediately.
+        """
+        units_signed = abs(units) if side == "LONG" else -abs(units)
+        order_payload: dict = {
+            "type": "MARKET",
+            "instrument": instrument,
+            "units": str(units_signed),
+            "timeInForce": time_in_force,
+            "clientExtensions": {"id": idempotency_key, "tag": "MRG-ENTRY"},
+        }
+        if stop_loss_price is not None:
+            order_payload["stopLossOnFill"] = {
+                "price": str(stop_loss_price), "timeInForce": "GTC",
+            }
+        body = {"order": order_payload}
+
+        async def _do() -> OandaOrderResult:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                response = await client.post(
+                    self._url(f"/accounts/{self._account_id}/orders"),
+                    headers=self._headers,
+                    json=body,
+                )
+            if (
+                400 <= response.status_code < 500
+                and response.status_code not in (401, 403, 429)
+            ):
+                raise OandaOrderError(
+                    f"OANDA order rejected ({response.status_code}): {response.text[:200]}"
+                )
+            _classify(response)
+            data = response.json()
+            create_tx = data.get("orderCreateTransaction", {})
+            fill_tx = data.get("orderFillTransaction")
+            if fill_tx is not None:
+                return OandaOrderResult(
+                    order_id=str(create_tx.get("id", "")),
+                    trade_id=str(fill_tx["id"]) if fill_tx.get("id") else None,
+                    fill_price=float(fill_tx["price"]) if "price" in fill_tx else None,
+                    units=float(fill_tx.get("units", units_signed)),
+                    status="FILLED",
+                )
+            return OandaOrderResult(
+                order_id=str(create_tx.get("id", "")),
+                trade_id=None,
+                fill_price=None,
+                units=float(units_signed),
+                status="SUBMITTED",
+            )
+
+        async for attempt in _retry():
+            with attempt:
+                return await _do()
+        raise OandaError("unreachable")  # pragma: no cover - retry exhausted path
 
 
 def _parse_candle(c: dict) -> OandaCandle:
