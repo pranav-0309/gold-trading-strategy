@@ -75,3 +75,59 @@ def test_get_daily_pnl_returns_breakdown(db_session) -> None:
     body = resp.json()
     assert body["shadow_cap_status"]["enabled"] is True
     assert body["shadow_cap_status"]["cap"] == 5.0
+
+
+def test_close_all_init_returns_token(db_session) -> None:
+    client = TestClient(app)
+    resp = client.post("/api/live/close-all/init", auth=_auth())
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "token" in body
+    assert len(body["token"]) > 20
+    assert "expires_at" in body
+
+
+def test_close_all_confirm_with_wrong_typed_returns_400(db_session) -> None:
+    client = TestClient(app)
+    init = client.post("/api/live/close-all/init", auth=_auth()).json()
+    resp = client.post(
+        "/api/live/close-all/confirm",
+        auth=_auth(),
+        json={"token": init["token"], "typed": "kill"},
+    )
+    assert resp.status_code == 400
+
+
+def test_close_all_confirm_with_valid_token_pulls_switch(db_session, monkeypatch) -> None:
+    import httpx
+    import respx
+    from mrg.config import Settings
+    set_setting(db_session, "shadow_mode", "false")
+    db_session.commit()
+    monkeypatch.setattr(Settings, "oanda_base_url", "https://example.test/v20")
+
+    client = TestClient(app)
+    init = client.post("/api/live/close-all/init", auth=_auth()).json()
+
+    with respx.mock(base_url="https://example.test", assert_all_called=False) as mock:
+        mock.get("/v20/v3/accounts/101-001-1234567-001/positions").mock(
+            return_value=httpx.Response(200, json={"positions": []})
+        )
+        mock.get("/v20/accounts/101-001-1234567-001/pendingOrders").mock(
+            return_value=httpx.Response(200, json={"orders": []})
+        )
+        mock.put("/v20/accounts/101-001-1234567-001/positions/XAU_USD/close").mock(
+            return_value=httpx.Response(200, json={
+                "longOrderCreateTransaction": {"id": "9001", "units": "5"},
+                "longOrderFillTransaction": {"id": "9002", "units": "5", "price": "2001.0"},
+            })
+        )
+        resp = client.post(
+            "/api/live/close-all/confirm",
+            auth=_auth(),
+            json={"token": init["token"], "typed": "KILL"},
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["kill_switch_state"] == "ON"

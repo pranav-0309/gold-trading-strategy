@@ -1,10 +1,12 @@
 """Live trading API: /api/live/* — account, positions, kill switch, close, reconcile, pnl."""
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import asyncio
+import secrets
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from mrg.auth import require_auth
@@ -17,15 +19,19 @@ from mrg.live.daily_pnl import (
     compute_trailing_30d_dd,
     compute_week_pnl,
 )
+from mrg.live.killswitch import pull_kill_switch
 from mrg.models import Candle, Position
 from mrg.schemas import (
     DailyPnlResponse,
+    KillSwitchConfirm,
+    KillSwitchConfirmResponse,
+    KillSwitchInitResponse,
     LiveAccountResponse,
     LivePositionItem,
     LivePositionsResponse,
     ShadowCapStatus,
 )
-from mrg.settings import get_setting
+from mrg.settings import get_setting, set_setting
 
 
 router = APIRouter(prefix="/api/live", tags=["live"])
@@ -103,4 +109,48 @@ def get_daily_pnl(
             total_pnl=shadow.total,
             cap=shadow.cap,
         ),
+    )
+
+
+def _new_kill_switch_token() -> tuple[str, str]:
+    token = secrets.token_urlsafe(32)
+    expires = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+    return token, expires
+
+
+@router.post("/close-all/init", response_model=KillSwitchInitResponse)
+def init_close_all(
+    _user: Annotated[str, Depends(require_auth)],
+    db: Annotated[Session, Depends(get_db)],
+) -> KillSwitchInitResponse:
+    token, expires = _new_kill_switch_token()
+    set_setting(db, "kill_switch_init_token", f"{token}:{expires}")
+    db.commit()
+    return KillSwitchInitResponse(token=token, expires_at=expires)
+
+
+@router.post("/close-all/confirm", response_model=KillSwitchConfirmResponse)
+def confirm_close_all(
+    body: KillSwitchConfirm,
+    _user: Annotated[str, Depends(require_auth)],
+    db: Annotated[Session, Depends(get_db)],
+) -> KillSwitchConfirmResponse:
+    if body.typed != "KILL":
+        raise HTTPException(400, "Confirmation text must be exactly 'KILL'")
+    stored = get_setting(db, "kill_switch_init_token")
+    if stored is None or not stored.startswith(body.token + ":"):
+        raise HTTPException(400, "Invalid or expired token")
+    set_setting(db, "kill_switch_init_token", "")
+    db.commit()
+
+    settings = get_settings()
+    from mrg.data.oanda_client import OandaClient
+    oanda = OandaClient(
+        api_key=settings.oanda_api_key,
+        account_id=settings.oanda_account_id,
+        base_url=settings.oanda_base_url,
+    )
+    result = asyncio.run(pull_kill_switch(db, oanda))
+    return KillSwitchConfirmResponse(
+        closed_positions=result.closed_positions, kill_switch_state="ON",
     )
