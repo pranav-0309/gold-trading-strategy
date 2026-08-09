@@ -10,9 +10,11 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from mrg.auth import require_auth
+from mrg.config import get_settings
 from mrg.db import get_db
 from mrg.events.bus import EventBus
 from mrg.models import Position, Signal, Trade
+from mrg.settings import get_setting
 
 
 router = APIRouter(tags=["events"])
@@ -26,12 +28,18 @@ def _build_snapshot(db: Session) -> dict:
     recent_trades = (
         db.query(Trade).order_by(Trade.closed_at.desc()).limit(10).all()
     )
+    settings = get_settings()
     return {
         "last_eval_at": datetime.now(timezone.utc).isoformat(),
         "last_candle_at": datetime.now(timezone.utc).isoformat(),
         "open_position": _serialize_position(open_position) if open_position else None,
         "recent_signals": [_serialize_signal(s) for s in recent_signals],
         "recent_trades": [_serialize_trade(t) for t in recent_trades],
+        "mode": settings.mode,
+        "kill_switch_state": get_setting(db, "kill_switch_state", default="OFF") or "OFF",
+        "shadow_mode": get_setting(db, "shadow_mode", default="false") == "true",
+        "last_reconcile_at": get_setting(db, "last_reconcile_at"),
+        "last_reconcile_status": get_setting(db, "last_reconcile_status"),
     }
 
 
