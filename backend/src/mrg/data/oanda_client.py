@@ -46,6 +46,7 @@ class OandaAccount:
     margin_used: float
     margin_available: float
     unrealized_pnl: float
+    tradeable: bool
 
 
 @dataclass(frozen=True)
@@ -143,6 +144,7 @@ class OandaClient:
             margin_used=float(a.get("marginUsed", 0.0)),
             margin_available=float(a.get("marginAvailable", 0.0)),
             unrealized_pnl=float(a.get("unrealizedPL", 0.0)),
+            tradeable=bool(a.get("tradeable", False)),
         )
 
     async def get_positions(self) -> list[OandaPosition]:
