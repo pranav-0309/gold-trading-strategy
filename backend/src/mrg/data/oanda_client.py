@@ -291,6 +291,94 @@ class OandaClient:
                 return await _do()
         raise OandaError("unreachable")  # pragma: no cover - retry exhausted path
 
+    async def close_position(
+        self,
+        *,
+        instrument: str,
+        side: str,
+        units: int | str = "ALL",
+    ) -> OandaOrderResult:
+        """PUT /v20/accounts/{id}/positions/{instrument}/close.
+
+        Per-instrument close. units='ALL' closes the entire long (or short) side.
+        """
+        units_key = "longUnits" if side == "LONG" else "shortUnits"
+        body: dict = {units_key: "ALL" if units == "ALL" else str(int(units))}
+
+        async def _do() -> OandaOrderResult:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                response = await client.put(
+                    self._url(f"/accounts/{self._account_id}/positions/{instrument}/close"),
+                    headers=self._headers,
+                    json=body,
+                )
+            _classify(response)
+            data = response.json()
+            side_prefix = "long" if side == "LONG" else "short"
+            create_tx = data.get(f"{side_prefix}OrderCreateTransaction", {})
+            fill_tx = data.get(f"{side_prefix}OrderFillTransaction")
+            return OandaOrderResult(
+                order_id=str(create_tx.get("id", "")),
+                trade_id=str(fill_tx["id"]) if fill_tx and "id" in fill_tx else None,
+                fill_price=float(fill_tx["price"]) if fill_tx and "price" in fill_tx else None,
+                units=float(fill_tx.get("units", units)) if fill_tx else float(units),
+                status="FILLED" if fill_tx else "SUBMITTED",
+            )
+
+        async for attempt in _retry():
+            with attempt:
+                return await _do()
+        raise OandaError("unreachable")  # pragma: no cover - retry exhausted path
+
+    async def get_order(self, *, order_id: str) -> dict:
+        """GET /v20/accounts/{id}/orders/{order_id}."""
+        async def _do() -> dict:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                response = await client.get(
+                    self._url(f"/accounts/{self._account_id}/orders/{order_id}"),
+                    headers=self._headers,
+                )
+            _classify(response)
+            return response.json()
+
+        async for attempt in _retry():
+            with attempt:
+                return await _do()
+        raise OandaError("unreachable")  # pragma: no cover - retry exhausted path
+
+    async def get_pending_orders(self) -> list[dict]:
+        """GET /v20/accounts/{id}/pendingOrders."""
+        async def _do() -> list[dict]:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                response = await client.get(
+                    self._url(f"/accounts/{self._account_id}/pendingOrders"),
+                    headers=self._headers,
+                )
+            _classify(response)
+            return response.json().get("orders", [])
+
+        async for attempt in _retry():
+            with attempt:
+                return await _do()
+        raise OandaError("unreachable")  # pragma: no cover - retry exhausted path
+
+    async def get_trades_for_position(self, *, instrument: str) -> list[dict]:
+        """GET /v20/accounts/{id}/trades?instrument={instrument}."""
+        async def _do() -> list[dict]:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                response = await client.get(
+                    self._url(f"/accounts/{self._account_id}/trades"),
+                    params={"instrument": instrument},
+                    headers=self._headers,
+                )
+            _classify(response)
+            return response.json().get("trades", [])
+
+        async for attempt in _retry():
+            with attempt:
+                return await _do()
+        raise OandaError("unreachable")  # pragma: no cover - retry exhausted path
+
 
 def _parse_candle(c: dict) -> OandaCandle:
     mid = c.get("mid", {})

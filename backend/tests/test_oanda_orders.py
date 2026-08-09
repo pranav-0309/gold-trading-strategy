@@ -94,3 +94,64 @@ def test_modify_order_stop_loss_sends_new_price(oanda: OandaClient) -> None:
 
     body = json.loads(route.calls.last.request.content)
     assert body["order"]["stopLoss"]["price"] == "2395.0"
+
+
+def test_close_position_with_all_units(oanda: OandaClient) -> None:
+    with respx.mock(base_url="https://example.test") as mock:
+        route = mock.put("/v20/accounts/101-001-X-001/positions/XAU_USD/close").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "longOrderCreateTransaction": {"id": "3001", "units": "5"},
+                    "longOrderFillTransaction": {"id": "4001", "units": "5", "price": "2390.00"},
+                },
+            )
+        )
+        result = _run(
+            oanda.close_position(instrument="XAU_USD", side="LONG", units="ALL")
+        )
+
+    assert result.status == "FILLED"
+    assert result.units == 5
+    assert result.fill_price == 2390.00
+    body = json.loads(route.calls.last.request.content)
+    assert body == {"longUnits": "ALL"}
+
+
+def test_get_order_returns_order_dict(oanda: OandaClient) -> None:
+    with respx.mock(base_url="https://example.test") as mock:
+        mock.get("/v20/accounts/101-001-X-001/orders/1001").mock(
+            return_value=httpx.Response(
+                200,
+                json={"order": {"id": "1001", "state": "FILLED", "fillPrice": "2390.50"}},
+            )
+        )
+        result = _run(oanda.get_order(order_id="1001"))
+
+    assert result["order"]["state"] == "FILLED"
+
+
+def test_get_pending_orders_returns_list(oanda: OandaClient) -> None:
+    with respx.mock(base_url="https://example.test") as mock:
+        mock.get("/v20/accounts/101-001-X-001/pendingOrders").mock(
+            return_value=httpx.Response(
+                200, json={"orders": [{"id": "1001"}, {"id": "1002"}]}
+            )
+        )
+        result = _run(oanda.get_pending_orders())
+
+    assert len(result) == 2
+
+
+def test_get_trades_for_position_returns_trades(oanda: OandaClient) -> None:
+    with respx.mock(base_url="https://example.test") as mock:
+        mock.get("/v20/accounts/101-001-X-001/trades").mock(
+            return_value=httpx.Response(
+                200,
+                json={"trades": [{"id": "5001", "stopLossOrder": {"price": "2380.0"}}]},
+            )
+        )
+        result = _run(oanda.get_trades_for_position(instrument="XAU_USD"))
+
+    assert len(result) == 1
+    assert result[0]["stopLossOrder"]["price"] == "2380.0"
