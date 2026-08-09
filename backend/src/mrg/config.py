@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_json: bool = False
 
-    port: int = 8000
+    port: int = 5001
 
     @property
     def oanda_api_key(self) -> str:
