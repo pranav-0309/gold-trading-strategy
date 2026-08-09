@@ -181,8 +181,8 @@ class LiveExecutor:
         raise NotImplementedError
 
     def apply_fill(self, live_order: LiveOrder) -> None:
-        # TODO(Task 11): apply filled live_order to positions/trades
-        pass
+        from mrg.live.fill_apply import apply_filled_order
+        apply_filled_order(self.db, live_order)
 
 
 def _serialize_live_order(lo: LiveOrder) -> dict:
