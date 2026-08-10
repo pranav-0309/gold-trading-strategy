@@ -439,9 +439,11 @@ def evaluate_latest_candle(
     state_row.last_eval_at = _now_iso()
     state_row.last_updated_at = _now_iso()
 
+    fired_signal_ids: list[tuple[str, dict]] = []
     for sig in signals_produced:
+        sig_id = str(uuid.uuid4())
         db.add(Signal(
-            id=str(uuid.uuid4()),
+            id=sig_id,
             timestamp=sig["timestamp"],
             type=sig["type"],
             side=sig["side"],
@@ -450,7 +452,26 @@ def evaluate_latest_candle(
             context_json=json.dumps(sig),
             position_id=state.position.id if state.position else None,
         ))
+        if sig["fired"]:
+            fired_signal_ids.append((sig_id, sig))
     db.commit()
+
+    # Phase 4: alert on each fired signal
+    regime_label = state.last_regime.state if state.last_regime else "?"
+    for sig_id, sig in fired_signal_ids:
+        try:
+            import asyncio
+            from mrg.alerts import dispatcher
+            asyncio.run(dispatcher.send("signal_fired", {
+                "signal_id": sig_id,
+                "type": sig["type"],
+                "side": sig["side"],
+                "units": sig.get("units", "?"),
+                "price": sig.get("price", "?"),
+                "regime": regime_label,
+            }))
+        except Exception:
+            pass  # never let alert dispatch crash the eval
 
     if state.position is not None:
         unrealized = (candle.close - state.position.entry_price) * state.position.remaining_units
