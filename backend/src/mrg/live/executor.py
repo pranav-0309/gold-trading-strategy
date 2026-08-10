@@ -128,6 +128,20 @@ class LiveExecutor:
             self.db.add(lo)
             pending_fill.fired_at = _now_iso()
             self.db.commit()
+            # Phase 4: alert on order rejected
+            try:
+                from mrg.alerts import dispatcher
+                await dispatcher.send("order_rejected", {
+                    "live_order_id": lo.id,
+                    "type": lo.type,
+                    "side": lo.side,
+                    "units": lo.units,
+                    "instrument": lo.instrument,
+                    "error_message": lo.error_message,
+                    "preflight_reason": pf.reason,
+                })
+            except Exception:
+                pass
             bus.publish("orders", {"order": _serialize_live_order(lo)})
             return lo
 
@@ -156,6 +170,21 @@ class LiveExecutor:
             lo.error_message = str(exc)[:500]
             pending_fill.fired_at = _now_iso() if lo.status == "REJECTED" else None
             self.db.commit()
+            # Phase 4: alert on order rejected (non-retryable only)
+            if lo.status == "REJECTED":
+                try:
+                    from mrg.alerts import dispatcher
+                    await dispatcher.send("order_rejected", {
+                        "live_order_id": lo.id,
+                        "type": lo.type,
+                        "side": lo.side,
+                        "units": lo.units,
+                        "instrument": lo.instrument,
+                        "error_message": lo.error_message,
+                        "oanda_order_id": lo.oanda_order_id,
+                    })
+                except Exception:
+                    pass
             bus.publish("orders", {"order": _serialize_live_order(lo)})
             return lo
 
