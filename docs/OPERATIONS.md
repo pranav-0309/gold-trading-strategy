@@ -2,8 +2,8 @@
 
 **Document type:** Operations Runbook
 **Status:** Pre-implementation
-**Version:** 0.3
-**Related:** All other docs (current: `STRATEGY.md` (v1.4), `PRD.md` (v0.5), `ARCHITECTURE.md` (v0.4), `DATA_PIPELINE.md` (v0.3), `BACKTEST.md` (v0.4), `UI_DESIGN.md` (v0.3), `PAPER_TRADING.md` (v0.4), `LIVE_TRADING.md` (v0.4))
+**Version:** 0.4
+**Related:** All other docs (current: `STRATEGY.md` (v1.4), `PRD.md` (v0.5), `ARCHITECTURE.md` (v0.4), `DATA_PIPELINE.md` (v0.3), `BACKTEST.md` (v0.4), `UI_DESIGN.md` (v0.3), `PAPER_TRADING.md` (v0.4), `LIVE_TRADING.md` (v0.4), `docs/superpowers/specs/2026-08-09-phase-4-polish-design.md` (Phase 4 design))
 
 This document is the runbook for keeping the system running. It covers deployment, monitoring, common errors, restart procedures, backups, updates, and disaster recovery. Read this when something is broken, when you need to deploy a change, or when you need to recover from a bad state.
 
@@ -133,11 +133,18 @@ docker-compose up --build
 - **Structured JSON logs** — every decision logged with full context
 - **Audit log table** — queryable in the DB for any historical event
 
-### 4.2 External (Phase 4)
+### 4.2 External (Phase 4 built; backups + remote /kill deferred)
 
 - **Railway dashboard** — service metrics (CPU, memory, restart count)
-- **Telegram alerts** — for critical events (regime change, signal fired, kill switch, circuit breaker, reconciliation mismatch)
-- **Daily report** (optional) — Telegram message at 01:00 UAE *(after `eval_regime` completes; actual job runs at 01:15 but the report fires on the day's close)* summarizing the previous day
+- **Telegram alerts** — for these 5 critical events:
+  1. Regime change (BULL/BEAR/MIXED transition)
+  2. Signal fired (ENTRY/TRIM/STOP/TIME_EXIT)
+  3. Order REJECTED on OANDA
+  4. Reconciliation mismatch (status != OK)
+  5. Kill switch state change
+- Daily report: deferred (see §7.1 deferred items)
+
+**Deferred items:** daily Telegram report, external DB backup, remote `/kill` via Telegram. Manual dashboard kill switch + manual `railway cp` snapshot remain the operational paths.
 
 ### 4.3 What to check daily
 
@@ -200,14 +207,18 @@ A 30-second health check from the Railway dashboard or `/api/health`:
 2. If healthy, check the env var on the frontend service
 3. If unhealthy, restart the backend
 
-### 5.6 Telegram bot not sending alerts
+### 5.6 Telegram alerts not arriving
 
 **Symptom:** expected alert didn't arrive
-**Cause:** bot token wrong, chat ID wrong, or rate-limited
+**Cause:** bot token wrong, chat_id wrong, `ALERTS_ENABLED=false`, or chat hasn't been discovered yet
 **Fix:**
-1. Verify `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in env vars
-2. Send a test message via `python -m mrg.alerts.telegram --test`
-3. If no response, regenerate the bot token via BotFather
+1. Open `/settings` → "Telegram alerts" card → verify status is ✅ Configured
+2. If "Not configured", click "Discover chat ID" → send any message to the bot → click Discover
+3. Click "Send test alert" → verify receipt on phone
+4. If still failing, check `/api/health` for `last_alert_status` (FAIL means the dispatcher tried and got an error)
+5. Check `/api/audit?component=ALERTS&level=ERROR` for the underlying error
+6. Verify `TELEGRAM_BOT_TOKEN` in Railway env vars; regenerate via `@BotFather` if needed
+7. For headless setup, run `python -m mrg.cli.telegram_discover` (writes to `.env`)
 
 ### 5.7 Out of disk on Railway volume
 
@@ -281,18 +292,9 @@ railway shell --service mrg-backend -- rm /data/mrg.db
 
 ## 7. Backup and Restore
 
-### 7.1 Daily backup (Phase 4)
+### 7.1 Daily backup (deferred)
 
-A scheduled job (Phase 4 only) copies `/data/mrg.db` to an off-platform location (e.g., an S3 bucket, Backblaze B2, or even a private GitHub gist).
-
-```bash
-# In the daily_backup job (cron 02:00 UAE):
-sqlite3 /data/mrg.db ".backup '/data/backups/mrg-$(date +%Y%m%d).db'"
-# Then upload to S3:
-aws s3 cp /data/backups/mrg-$(date +%Y%m%d).db s3://mrg-backups/
-```
-
-Retained 30 days, then oldest are deleted.
+External automated backup to S3/B2 is **deferred** (see `INDEX.md` Phase 4 out-of-scope). For disaster recovery, use the manual snapshot path in §7.2. Restore procedure unchanged (§7.3).
 
 ### 7.2 Manual backup
 
@@ -419,7 +421,7 @@ Same as OANDA — these are external dependencies that may change. We have fallb
 ### 10.2 The "break glass" procedure
 
 If something is going very wrong and you can't access the dashboard:
-1. **Telegram `/kill`** (Phase 4) — remote kill switch
+1. **Dashboard kill switch** — log in → `/live` → "Pull kill switch" → type `KILL` to confirm
 2. **OANDA web** — log into fxTrade, manually close all positions
 3. **OANDA support** — call if you can't access your account
 
@@ -459,6 +461,32 @@ Since you're the only operator, "on-call" means **you**. But the system should b
 
 UAE does not observe DST; `Asia/Dubai` is fixed UTC+4 year-round. No scheduler drift.
 
+### 11.6 Unattended 7-day gate verification (Phase 4 exit checklist)
+
+Phase 4 is "complete" when the system runs unattended for 7 consecutive days with no manual intervention beyond the daily 30-second `/overview` check. Before declaring done, walk this list:
+
+**Day 0 (deploy):**
+- [ ] `TELEGRAM_BOT_TOKEN` set in Railway env vars
+- [ ] `/settings` → Telegram card → "Discover chat ID" → "Send test alert" → phone receives message
+- [ ] Force a regime change (re-run `eval_regime` from `/api/settings/run-now`) → phone receives `regime_change` alert
+- [ ] `/api/health` shows `last_alert_status: OK`
+- [ ] `/api/audit?component=ALERTS` shows the test rows
+
+**Day 1–7 (passive observation):**
+- [ ] `/api/health` shows `last_alert_status: OK` every day
+- [ ] `/overview` shows "Last 4H close" updated within 5 min of candle close
+- [ ] `last_candle_age_seconds` < 300 during market hours
+- [ ] No unhandled exceptions in Railway logs (`docker-compose logs backend | grep -i error` or Railway UI)
+- [ ] `/api/live/reconcile` returns `OK` (or `WARN`/`CRITICAL` with explanation) every 5 min during live mode
+- [ ] No CRITICAL rows in `/api/audit?level=CRITICAL` other than expected ones
+
+**Day 7 (sign-off):**
+- [ ] Manual kill switch from `/live` still works (no regression from Phase 3; if running `MODE=paper`, verify via the paper equivalent path per `PAPER_TRADING.md` §4)
+- [ ] `/api/overview` "Alerts health" card shows green for the full week
+- [ ] `audit_log` row count grew linearly (~5/day expected)
+- [ ] No backup-related incidents (backup is deferred, so this is "no manual snapshots were needed")
+- [ ] Manual `sqlite3 /data/mrg.db ".backup '/tmp/snapshot.db'"` works on Railway shell
+
 ---
 
 ## 12. Open Questions
@@ -471,9 +499,18 @@ UAE does not observe DST; `Asia/Dubai` is fixed UTC+4 year-round. No scheduler d
 
 ---
 
-**End of OPERATIONS v0.3.** With this runbook, you should be able to handle 95% of issues without external help. The remaining 5% are genuine unknowns (market events, broker issues) that require human judgment.
+**End of OPERATIONS v0.4.** With this runbook, you should be able to handle 95% of issues without external help. The remaining 5% are genuine unknowns (market events, broker issues) that require human judgment.
 
 ## Changelog
+
+### v0.3 → v0.4
+| Change | Reason |
+|---|---|
+| §4.2: enumerated the 5 Telegram alert events (regime change, signal fired, order REJECTED, reconciliation mismatch, kill switch); deferred items list (daily report, external DB backup, remote /kill) | Phase 4 polish — alerts live, deferred items explicitly out of scope |
+| §5.6: replaced `python -m mrg.alerts.telegram --test` with the dashboard "Telegram alerts" card flow + CLI fallback `python -m mrg.cli.telegram_discover` | Operators use the dashboard; CLI is the headless fallback |
+| §7.1: marked daily backup as deferred; manual snapshot path in §7.2 stays the operational path | Phase 4 out-of-scope per design spec |
+| §10.2: dropped Telegram `/kill` mention; dashboard kill switch + OANDA web are the break-glass paths | Remote /kill deferred; dashboard is the operational path |
+| §11.6: new unattended 7-day gate verification checklist (Day 0 / Day 1–7 / Day 7 sign-off) | Phase 4 exit criteria — declares Phase 4 "done" only after 7 clean days |
 
 ### v0.2 → v0.3
 | Change | Reason |
