@@ -29,9 +29,19 @@ def get_kill_switch_state(db: Session) -> str:
     return get_setting(db, "kill_switch_state", default="OFF")
 
 
-def reset_kill_switch(db: Session) -> None:
+async def reset_kill_switch(db: Session) -> None:
     set_setting(db, "kill_switch_state", "OFF")
     bus.publish("kill_switch", {"state": "OFF", "reset_at": _now_iso()})
+    # Phase 4: alert on kill switch state change
+    try:
+        from mrg.alerts import dispatcher
+        await dispatcher.send("kill_switch_changed", {
+            "state": "OFF",
+            "reason": "USER",
+            "closed_positions": 0,
+        })
+    except Exception:
+        pass
 
 
 async def pull_kill_switch(
@@ -93,4 +103,14 @@ async def pull_kill_switch(
         "closed_positions": result.closed_positions,
         "reason": reason,
     })
+    # Phase 4: alert on kill switch state change (state=ON)
+    try:
+        from mrg.alerts import dispatcher
+        await dispatcher.send("kill_switch_changed", {
+            "state": "ON",
+            "reason": reason,
+            "closed_positions": result.closed_positions,
+        })
+    except Exception:
+        pass
     return result

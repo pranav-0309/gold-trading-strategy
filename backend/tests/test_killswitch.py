@@ -85,5 +85,5 @@ def test_pull_kill_switch_closes_all_oanda_positions(db_session, oanda) -> None:
 
 def test_reset_kill_switch_sets_state_off(db_session) -> None:
     set_setting(db_session, "kill_switch_state", "ON")
-    reset_kill_switch(db_session)
+    _run(reset_kill_switch(db_session))
     assert get_kill_switch_state(db_session) == "OFF"

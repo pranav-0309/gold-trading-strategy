@@ -47,16 +47,20 @@ def get_settings_route(
 
 
 @router.put("", response_model=SettingsResponse)
-def put_settings(
+async def put_settings(
     body: SettingsUpdate,
     _user: Annotated[str, Depends(require_auth)],
     db: Annotated[Session, Depends(get_db)],
 ) -> SettingsResponse:
     updates: list[tuple[str, str]] = []
     if body.kill_switch_state is not None:
-        if body.kill_switch_state not in ("ON", "OFF"):
+        if body.kill_switch_state == "ON":
+            raise HTTPException(400, "To enable kill switch, use /api/live/close-all/init")
+        if body.kill_switch_state == "OFF":
+            from mrg.live.killswitch import reset_kill_switch
+            await reset_kill_switch(db)
+        else:
             raise HTTPException(400, "kill_switch_state must be 'ON' or 'OFF'")
-        updates.append(("kill_switch_state", body.kill_switch_state))
     if body.shadow_mode is not None:
         updates.append(("shadow_mode", "true" if body.shadow_mode else "false"))
     if body.shadow_daily_loss_cap_usd is not None:
