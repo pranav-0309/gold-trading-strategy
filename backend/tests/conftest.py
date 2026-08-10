@@ -8,9 +8,17 @@ already pointed at the test database.
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
+
+# Ensure src/ is on sys.path so `from mrg import ...` works regardless of
+# how the test runner is invoked. Idempotent: skip if already on path.
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = _BACKEND_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
 
 # Configure env BEFORE any mrg.* imports. `mrg.db` reads DATABASE_URL at
 # import time to construct the engine.
