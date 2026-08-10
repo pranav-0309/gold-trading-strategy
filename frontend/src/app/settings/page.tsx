@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getSettings, updateSettings, runNow } from '@/lib/api/settings';
 import { manualReconcile } from '@/lib/api/live';
 import { createSSE } from '@/lib/api/sse';
+import { TelegramCard } from '@/components/settings/TelegramCard';
 
 export default function SettingsPage() {
   const qc = useQueryClient();
@@ -107,6 +108,11 @@ export default function SettingsPage() {
       <section className="border p-4 rounded">
         <h2 className="text-lg font-semibold mb-2">System</h2>
         <p>Last reconcile: {data.last_reconcile_at || 'never'} ({data.last_reconcile_status || '-'})</p>
+      </section>
+
+      <section className="border p-4 rounded">
+        <h2 className="text-lg font-semibold mb-2">Telegram alerts</h2>
+        <TelegramCard />
       </section>
     </div>
   );

@@ -5,8 +5,10 @@ import path from 'node:path';
 export default defineConfig({
   plugins: [react()],
   test: {
-    include: ['tests/**/*.{ts,tsx}'],
+    include: ['tests/**/*.{ts,tsx}', 'src/**/*.test.{ts,tsx}'],
     environment: 'happy-dom',
+    globals: true,
+    setupFiles: ['./node_modules/@testing-library/jest-dom/dist/vitest.mjs'],
   },
   resolve: {
     alias: {
