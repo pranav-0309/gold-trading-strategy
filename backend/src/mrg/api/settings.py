@@ -43,6 +43,8 @@ def get_settings_route(
         max_units_cap=int(get_setting(db, "max_units_cap", default="100")),
         last_reconcile_at=get_setting(db, "last_reconcile_at"),
         last_reconcile_status=get_setting(db, "last_reconcile_status"),
+        telegram_chat_id=get_setting(db, "telegram_chat_id", default="") or "",
+        alerts_enabled=settings.alerts_enabled,
     )
 
 

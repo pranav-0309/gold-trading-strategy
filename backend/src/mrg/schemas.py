@@ -225,6 +225,9 @@ class SettingsResponse(BaseModel):
     max_units_cap: int
     last_reconcile_at: Optional[str]
     last_reconcile_status: Optional[str]
+    # NEW Phase 4
+    telegram_chat_id: str = ""
+    alerts_enabled: bool = True
 
 
 class SettingsUpdate(BaseModel):
