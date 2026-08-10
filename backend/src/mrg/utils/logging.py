@@ -38,6 +38,20 @@ def configure_logging() -> None:
         cache_logger_on_first_use=True,
     )
 
+    # Phase 4: file rotation (dev mode only — prod stays stdout-only per ARCH §15)
+    if settings.log_file_path and not settings.log_json:
+        from logging.handlers import RotatingFileHandler
+
+        file_handler = RotatingFileHandler(
+            settings.log_file_path,
+            maxBytes=settings.log_file_max_bytes,
+            backupCount=settings.log_file_backup_count,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(logging.Formatter("%(message)s"))
+        file_handler.setLevel(level)
+        logging.getLogger().addHandler(file_handler)
+
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:
     return structlog.get_logger(name)
