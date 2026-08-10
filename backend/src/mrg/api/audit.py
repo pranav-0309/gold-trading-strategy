@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from typing import Annotated, Optional
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
@@ -19,9 +19,9 @@ router = APIRouter()
 def list_audit(
     db: Annotated[Session, Depends(get_db)],
     _user: Annotated[str, Depends(require_auth)],
-    component: Optional[str] = Query(None),
-    level: Optional[str] = Query(None),
-    since: Optional[str] = Query(None),
+    component: str | None = Query(None),
+    level: str | None = Query(None),
+    since: str | None = Query(None),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ) -> AuditResponse:

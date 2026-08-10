@@ -93,7 +93,7 @@ class TelegramBot:
 
         if status == 429:
             raise TelegramRateLimitError(
-                f"Telegram rate limit",
+                "Telegram rate limit",
                 status_code=status,
                 description=body.get("description"),
             )
@@ -109,7 +109,7 @@ class TelegramBot:
             desc = (body.get("description") or "").lower()
             if "chat not found" in desc or "bot was blocked" in desc:
                 raise TelegramChatNotFoundError(
-                    f"Chat not found",
+                    "Chat not found",
                     status_code=status,
                     description=body.get("description"),
                 )
@@ -123,12 +123,12 @@ class TelegramBot:
             desc = (body.get("description") or "").lower()
             if "chat not found" in desc or "bot was blocked" in desc:
                 raise TelegramChatNotFoundError(
-                    f"Chat not found",
+                    "Chat not found",
                     status_code=status,
                     description=body.get("description"),
                 )
             raise TelegramBotError(
-                f"Telegram API returned ok=false",
+                "Telegram API returned ok=false",
                 status_code=status,
                 description=body.get("description"),
             )

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from mrg.alerts.errors import (
@@ -23,7 +23,6 @@ from mrg.events.bus import bus as event_bus
 from mrg.models import AuditLog
 from mrg.settings import get_setting, set_setting_no_audit
 from mrg.utils import iso_utc
-
 
 AlertEventType = Literal[
     "regime_change",
@@ -125,8 +124,8 @@ def _should_dedup(db, event_type: AlertEventType) -> bool:
     except ValueError:
         return False
     if last_at.tzinfo is None:
-        last_at = last_at.replace(tzinfo=timezone.utc)
-    now = datetime.now(timezone.utc)
+        last_at = last_at.replace(tzinfo=UTC)
+    now = datetime.now(UTC)
     return (now - last_at).total_seconds() < 60
 
 
@@ -134,7 +133,7 @@ def _record_telemetry(db, *, event_type: AlertEventType, status: str) -> None:
     """Update last_alert_* settings. No-op if status indicates we never attempted."""
     if status in ("DISABLED", "NO_CHAT_ID", "DEDUPED"):
         return
-    set_setting_no_audit(db, "last_alert_at", iso_utc(datetime.now(timezone.utc)))
+    set_setting_no_audit(db, "last_alert_at", iso_utc(datetime.now(UTC)))
     set_setting_no_audit(db, "last_alert_event_type", event_type)
     set_setting_no_audit(db, "last_alert_status", "OK" if status == "OK" else "FAIL")
     db.commit()
@@ -142,7 +141,7 @@ def _record_telemetry(db, *, event_type: AlertEventType, status: str) -> None:
 
 def _write_audit(db, *, event_type: AlertEventType, level: str, message: str, context: dict[str, Any]) -> None:
     db.add(AuditLog(
-        timestamp=iso_utc(datetime.now(timezone.utc)),
+        timestamp=iso_utc(datetime.now(UTC)),
         component="ALERTS",
         level=level,
         message=message,
