@@ -105,4 +105,16 @@ async def reconcile_positions(db: Session, oanda: OandaClient) -> ReconcileResul
         "mismatches": mismatches,
     })
 
+    # Phase 4: alert on reconciliation mismatch
+    if status != "OK":
+        try:
+            from mrg.alerts import dispatcher
+            await dispatcher.send("reconciliation_mismatch", {
+                "status": status,
+                "mismatch_count": len(mismatches),
+                "mismatches": mismatches,
+            })
+        except Exception:
+            pass  # never let alert dispatch crash the reconcile
+
     return ReconcileResult(mismatches=mismatches, status=status)
