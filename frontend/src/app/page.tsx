@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { RegimePill } from "@/components/regime-pill";
 import { ModeBadge } from "@/components/live/ModeBadge";
 import { ReconciliationStatus } from "@/components/live/ReconciliationStatus";
+import { AlertsHealthCard } from "@/components/overview/AlertsHealthCard";
 import { AuthError, fetchOverview, type OverviewResponse } from "@/lib/api";
 import { getSettings } from "@/lib/api/settings";
 import { useAuthStore } from "@/lib/store";
@@ -223,6 +224,8 @@ export default function OverviewPage() {
           </CardContent>
         </Card>
       </div>
+
+      {data.alerts_health && <AlertsHealthCard alertsHealth={data.alerts_health} />}
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <Card>

@@ -77,6 +77,13 @@ export interface OverviewResponse {
   open_positions: OverviewOpenPosition[];
   recent_signals: OverviewRecentSignal[];
   system_health: OverviewSystemHealth;
+  alerts_health?: {
+    enabled: boolean;
+    configured: boolean;
+    last_alert_at: string | null;
+    last_alert_event_type: string | null;
+    last_alert_status: string | null;
+  };
 }
 
 export class AuthError extends Error {
