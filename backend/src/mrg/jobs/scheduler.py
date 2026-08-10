@@ -98,6 +98,13 @@ def build_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
         max_instances=1,
     )
+    sched.add_job(
+        _guarded("alert_poll", _run_alert_poll),
+        IntervalTrigger(seconds=60, timezone=UAE),
+        id="alert_poll",
+        replace_existing=True,
+        max_instances=1,
+    )
 
     return sched
 
@@ -141,6 +148,17 @@ async def _run_reconcile() -> None:
 async def _run_live_poll() -> None:
     from mrg.jobs.live_poll import run_live_poll
     run_live_poll()
+
+
+async def _run_alert_poll() -> None:
+    from mrg import db as db_module
+    from mrg.jobs import alert_poll
+
+    db = db_module.SessionLocal()
+    try:
+        await alert_poll.run_alert_poll(db)
+    finally:
+        db.close()
 
 
 def replay_on_startup() -> int:
