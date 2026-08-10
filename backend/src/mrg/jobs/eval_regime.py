@@ -66,8 +66,12 @@ def reset_machine() -> None:
     _machine = RegimeStateMachine()
 
 
-def run(target_date: date | None = None) -> None:
-    """Compute the regime for `target_date` (defaults to today, UAE)."""
+def run(target_date: date | None = None, forced_state: str | None = None) -> None:
+    """Compute the regime for `target_date` (defaults to today, UAE).
+
+    `forced_state` is a test seam: when provided, skip the missing-data
+    early-return and override the computed state for storage + the alert.
+    """
     db = db_module.SessionLocal()
     target = target_date or uae_today()
     try:
@@ -75,7 +79,7 @@ def run(target_date: date | None = None) -> None:
         tips_series = _series(db, "TIPS10Y", TIPS_HISTORY)
         vix_series = _series(db, "VIX", VIX_HISTORY)
 
-        if not dxy_series or not vix_series:
+        if forced_state is None and (not dxy_series or not vix_series):
             log.warning("eval_regime_skip_missing_data", has_dxy=bool(dxy_series), has_vix=bool(vix_series))
             audit(
                 db,
@@ -90,25 +94,30 @@ def run(target_date: date | None = None) -> None:
         # the indicator neutral in that case.
         tips_value = tips_series[-1][1] if tips_series else 0.0
         tips_history = [v for _, v in tips_series] if tips_series else [0.0] * TIPS_HISTORY
+        dxy_value = dxy_series[-1][1] if dxy_series else 0.0
+        vix_value = vix_series[-1][1] if vix_series else 0.0
 
         indicators = DailyIndicators(
             date=target,
             tips_value=tips_value,
             tips_history=tips_history,
-            dxy_value=dxy_series[-1][1],
-            dxy_history=[v for _, v in dxy_series],
-            vix_value=vix_series[-1][1],
-            vix_history=[v for _, v in vix_series],
+            dxy_value=dxy_value,
+            dxy_history=[v for _, v in dxy_series] if dxy_series else [0.0] * HISTORY_DAYS,
+            vix_value=vix_value,
+            vix_history=[v for _, v in vix_series] if vix_series else [0.0] * VIX_HISTORY,
         )
 
         ev = _machine.step(indicators)
+        if forced_state is not None:
+            from dataclasses import replace
+            ev = replace(ev, state=forced_state)
         _store(
             db,
             target,
             ev,
             tips_value=tips_value,
-            dxy_value=dxy_series[-1][1],
-            vix_value=vix_series[-1][1],
+            dxy_value=dxy_value,
+            vix_value=vix_value,
         )
         audit(
             db,
@@ -122,6 +131,29 @@ def run(target_date: date | None = None) -> None:
             },
         )
         log.info("eval_regime_done", state=ev.state, date=target.isoformat())
+
+        # Phase 4: alert on regime change
+        prev = (
+            db.query(RegimeState)
+            .filter(RegimeState.date < target.isoformat())
+            .order_by(RegimeState.date.desc())
+            .first()
+        )
+        prev_state = prev.state if prev else None
+        new_state = ev.state
+
+        if prev_state and prev_state != new_state:
+            import asyncio
+            from mrg.alerts import dispatcher
+            asyncio.run(dispatcher.send("regime_change", {
+                "from_state": prev_state,
+                "to_state": new_state,
+                "date": target.isoformat(),
+                "tips_value": tips_value,
+                "dxy_value": dxy_value,
+                "vix_value": vix_value,
+                "persistent_days": ev.persistent_days,
+            }))
     except Exception as exc:
         log.error("eval_regime_failed", error=str(exc))
         audit(
