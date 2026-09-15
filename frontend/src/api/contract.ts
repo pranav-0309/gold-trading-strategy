@@ -1,0 +1,347 @@
+/**
+ * XAU/USD Trading System — API Contract (Phase 6 integration target).
+ *
+ * This file is the SINGLE SOURCE OF TRUTH for the interface between the
+ * React dashboard and the future Python backend. In Phase 6 the backend
+ * (FastAPI + WebSocket) implements `TradingApi` and emits the `StreamEvent`
+ * shapes defined below; the entire `api/mock/` directory is deleted and
+ * nothing else changes.
+ *
+ * RULES:
+ * - Frontend components must ONLY import types from this file.
+ * - Components must NEVER import from `api/mock/*` directly — all mock data
+ *   flows through the zustand stores (`store/market.ts`, `store/app.ts`),
+ *   which are the only modules allowed to touch the mock layer.
+ */
+
+// ---------------------------------------------------------------------------
+// Market
+// ---------------------------------------------------------------------------
+
+/** Intraday trading sessions (GMT-based). */
+export type TradingSession = 'asian' | 'london' | 'newyork' | 'rollover';
+
+export const TRADING_SESSIONS: readonly TradingSession[] = [
+  'asian',
+  'london',
+  'newyork',
+  'rollover',
+] as const;
+
+export interface Tick {
+  symbol: 'XAUUSD';
+  bid: number;
+  ask: number;
+  /** Unix milliseconds. */
+  timestamp: number;
+}
+
+export interface Candle {
+  /** Unix seconds — bar open time. */
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export type Timeframe = 'M5' | 'M15' | 'H1' | 'H4';
+
+export const TIMEFRAMES: readonly Timeframe[] = ['M5', 'M15', 'H1', 'H4'] as const;
+
+/** Seconds per timeframe bar. */
+export const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
+  M5: 300,
+  M15: 900,
+  H1: 3600,
+  H4: 14400,
+};
+
+// ---------------------------------------------------------------------------
+// Account
+// ---------------------------------------------------------------------------
+
+export interface AccountSummary {
+  balance: number;
+  equity: number;
+  /** Sum of open position risk as % of equity (cap: openRiskCapPct). */
+  openRiskPct: number;
+  dailyPnl: number;
+  dailyLossCapPct: number;
+  drawdownPct: number;
+  drawdownGatePct: number;
+  openRiskCapPct: number;
+}
+
+// ---------------------------------------------------------------------------
+// Positions
+// ---------------------------------------------------------------------------
+
+export interface Position {
+  id: string;
+  direction: 'long' | 'short';
+  lots: number;
+  entry: number;
+  sl: number;
+  tp: number;
+  /** Unix ms. */
+  openedAt: number;
+  currentPrice: number;
+  /** Live-computed USD P&L. */
+  pnl: number;
+  pnlPct: number;
+}
+
+// ---------------------------------------------------------------------------
+// Agent pipeline (PRD 5-role pipeline)
+// ---------------------------------------------------------------------------
+
+export type AgentName = 'technical' | 'forecast' | 'macro' | 'trader' | 'risk';
+
+export const AGENT_NAMES: readonly AgentName[] = [
+  'technical',
+  'forecast',
+  'macro',
+  'trader',
+  'risk',
+] as const;
+
+export interface AgentStep {
+  agent: AgentName;
+  /** Model identifier used for this step (e.g. 'claude-sonnet-4', 'timesfm-3.0'). */
+  model: string;
+  latencyMs: number;
+  /** Rationale text produced by the agent. */
+  output: string;
+  /** Unix ms. */
+  timestamp: number;
+}
+
+export type Bias = 'bullish' | 'bearish' | 'neutral';
+
+export interface ProposedTrade {
+  direction: 'long' | 'short';
+  entry: number;
+  sl: number;
+  tp: number;
+  lots: number;
+}
+
+export interface AgentRun {
+  id: string;
+  /** Unix ms — when the setup detector triggered this run. */
+  triggeredAt: number;
+  setup: {
+    description: string;
+    timeframe: Timeframe;
+    bias: Bias;
+  };
+  steps: AgentStep[];
+  outcome: 'trade' | 'pass' | 'veto';
+  proposedTrade?: ProposedTrade;
+}
+
+// ---------------------------------------------------------------------------
+// Trades (closed — audit trail)
+// ---------------------------------------------------------------------------
+
+export interface Trade {
+  id: string;
+  /** Linked agent run (present when the trade originated from the pipeline). */
+  agentRunId?: string;
+  direction: 'long' | 'short';
+  lots: number;
+  entry: number;
+  exit: number;
+  sl: number;
+  tp: number;
+  /** Unix ms. */
+  openedAt: number;
+  /** Unix ms. */
+  closedAt: number;
+  /** Realized USD P&L. */
+  pnl: number;
+  rMultiple: number;
+  outcome: 'win' | 'loss' | 'breakeven';
+  session: TradingSession;
+  /** Maximum favorable excursion (USD). */
+  mfe: number;
+  /** Maximum adverse excursion (USD). */
+  mae: number;
+}
+
+export interface TradeFilter {
+  from?: number;
+  to?: number;
+  direction?: 'long' | 'short';
+  outcome?: 'win' | 'loss' | 'breakeven';
+  session?: TradingSession;
+}
+
+export interface AgentRunFilter {
+  from?: number;
+  to?: number;
+  outcome?: 'trade' | 'pass' | 'veto';
+}
+
+// ---------------------------------------------------------------------------
+// Risk config
+// ---------------------------------------------------------------------------
+
+export interface RiskConfig {
+  riskPerTradePct: number;
+  dailyLossCapPct: number;
+  drawdownGatePct: number;
+  coolingOffHours: number;
+  openRiskCapPct: number;
+  kellyFraction: number;
+  trailingStopEnabled: boolean;
+  atrPeriod: number;
+  maxPositionPct: number;
+}
+
+export const DEFAULT_RISK_CONFIG: RiskConfig = {
+  riskPerTradePct: 1,
+  dailyLossCapPct: 4,
+  drawdownGatePct: 5,
+  coolingOffHours: 24,
+  openRiskCapPct: 3,
+  kellyFraction: 0.25,
+  trailingStopEnabled: false,
+  atrPeriod: 14,
+  maxPositionPct: 3,
+};
+
+// ---------------------------------------------------------------------------
+// Backtest
+// ---------------------------------------------------------------------------
+
+export interface BacktestParams {
+  riskPct: number;
+  kellyFraction: number;
+  sessionWindows: TradingSession[];
+  biasTimeframe: Timeframe;
+  entryTimeframe: Timeframe;
+  trailingStop: boolean;
+  /** ISO date strings. */
+  dateFrom: string;
+  dateTo: string;
+  atrPeriod: number;
+}
+
+export interface BacktestStats {
+  sharpe: number;
+  sortino: number;
+  maxDrawdownPct: number;
+  winRate: number;
+  payoffRatio: number;
+  totalTrades: number;
+  netPnl: number;
+  profitFactor: number;
+}
+
+export interface EquityPoint {
+  /** Unix seconds. */
+  t: number;
+  equity: number;
+  drawdownPct: number;
+}
+
+export interface BacktestRun {
+  id: string;
+  params: BacktestParams;
+  status: 'queued' | 'running' | 'complete' | 'cancelled';
+  /** 0..1 — progress of the run. */
+  progress: number;
+  /** Unix ms. */
+  startedAt: number;
+  /** Unix ms. */
+  finishedAt?: number;
+  stats?: BacktestStats;
+  equityCurve?: EquityPoint[];
+  drawdownCurve?: EquityPoint[];
+  trades?: Trade[];
+}
+
+// ---------------------------------------------------------------------------
+// Config versions
+// ---------------------------------------------------------------------------
+
+export interface ConfigDiff {
+  param: string;
+  from: string | number | boolean;
+  to: string | number | boolean;
+}
+
+export interface ConfigVersion {
+  id: string;
+  /** Unix ms. */
+  changedAt: number;
+  diffs: ConfigDiff[];
+  reason: string;
+}
+
+// ---------------------------------------------------------------------------
+// System state
+// ---------------------------------------------------------------------------
+
+export type SystemState = 'running' | 'paused';
+
+// ---------------------------------------------------------------------------
+// REST-shaped API interface
+// ---------------------------------------------------------------------------
+
+export interface TradingApi {
+  getAccountSummary(): Promise<AccountSummary>;
+  getPositions(): Promise<Position[]>;
+  getHistory(timeframe: Timeframe): Promise<Candle[]>;
+  getTrades(filter?: TradeFilter): Promise<Trade[]>;
+  getAgentRuns(filter?: AgentRunFilter): Promise<AgentRun[]>;
+  getRiskConfig(): Promise<RiskConfig>;
+  saveRiskConfig(cfg: RiskConfig, reason: string): Promise<ConfigVersion>;
+  getConfigVersions(): Promise<ConfigVersion[]>;
+  startBacktest(params: BacktestParams): Promise<BacktestRun>;
+  getBacktestRun(id: string): Promise<BacktestRun>;
+  getBacktestHistory(): Promise<BacktestRun[]>;
+  triggerKillSwitch(): Promise<void>;
+  resumeTrading(): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket event shapes
+// ---------------------------------------------------------------------------
+
+export interface TickEvent {
+  type: 'tick';
+  tick: Tick;
+}
+
+export interface PositionUpdateEvent {
+  type: 'position_update';
+  positions: Position[];
+  /** The position that just closed (SL/TP hit) — present on close events. */
+  closed?: { position: Position; trade: Trade };
+}
+
+export interface AgentEvent {
+  type: 'agent_event';
+  run: AgentRun;
+}
+
+export interface AccountSnapshotEvent {
+  type: 'account_snapshot';
+  account: AccountSummary;
+  /** The M5 candle currently forming (live aggregation of ticks). */
+  formingCandle: Candle | null;
+  /** The most recently completed M5 candle, if one closed since the last snapshot. */
+  lastCompletedCandle: Candle | null;
+}
+
+export type StreamEvent =
+  | TickEvent
+  | PositionUpdateEvent
+  | AgentEvent
+  | AccountSnapshotEvent;
+
+export type StreamHandler = (event: StreamEvent) => void;

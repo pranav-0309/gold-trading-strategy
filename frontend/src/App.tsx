@@ -1,9 +1,11 @@
+import { Shell } from '@/components/shell/Shell'
+import { useAppStore } from '@/store/app'
+import LoginView from '@/views/LoginView'
+
 function App() {
-  return (
-    <div className="flex min-h-screen items-center justify-center bg-neutral-950 text-neutral-100">
-      <h1 className="text-2xl font-semibold tracking-tight">XAU/USD Trading Dashboard</h1>
-    </div>
-  )
+  const isAuthenticated = useAppStore((s) => s.isAuthenticated)
+
+  return isAuthenticated ? <Shell /> : <LoginView />
 }
 
 export default App
