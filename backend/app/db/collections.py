@@ -1,0 +1,85 @@
+"""Collection name constants and idempotent index creation.
+
+The names here are the single vocabulary every layer uses to address Mongo
+collections; the singleton documents are addressed by the fixed ids below.
+"""
+
+from pymongo import ASCENDING
+
+from app.db.client import MongoDatabase
+from app.timeutil import SECONDS_PER_DAY
+
+TICKS_OHLC = "ticks_ohlc"
+TICKS_RAW = "ticks_raw"
+PREDICTIONS = "predictions"
+TRADES = "trades"
+EQUITY_CURVE = "equity_curve"
+AGENT_LOGS = "agent_logs"
+CONFIG_VERSIONS = "config_versions"
+RUNTIME_STATE = "runtime_state"
+CONFIG = "config"
+
+# Fixed ``_id`` values for the singleton documents.
+RUNTIME_STATE_ID = "runtime"
+CONFIG_ID = "risk"
+
+
+async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
+    """Create every index the application relies on.
+
+    Idempotent: safe to call on every boot, because MongoDB no-ops when an
+    identical index already exists.
+
+    Side effect by design: indexing a non-existent collection creates it, so the
+    Phase 4/5 collections (predictions, trades, equity_curve, agent_logs,
+    config_versions) come into existence on the first boot.
+
+    The raw-tick TTL is derived from the ``raw_tick_ttl_days`` parameter (never
+    hardcoded) so settings stay the single source of truth for retention.
+
+    ``runtime_state`` and ``config`` hold one singleton document each, keyed by
+    ``_id`` (RUNTIME_STATE_ID / CONFIG_ID); the implicit ``_id`` index is all
+    they need, so no extra index is created for them.
+    """
+    # ticks_ohlc: a bar is uniquely identified by (symbol, timeframe, time);
+    # the (timeframe, time) index serves timeframe-scoped range scans.
+    await db[TICKS_OHLC].create_index(
+        [("symbol", ASCENDING), ("timeframe", ASCENDING), ("time", ASCENDING)],
+        unique=True,
+    )
+    await db[TICKS_OHLC].create_index([("timeframe", ASCENDING), ("time", ASCENDING)])
+
+    # ticks_raw: TTL expiry on ``ts`` (the TTL field) plus symbol-scoped lookups.
+    await db[TICKS_RAW].create_index("ts", expireAfterSeconds=raw_tick_ttl_days * SECONDS_PER_DAY)
+    await db[TICKS_RAW].create_index([("symbol", ASCENDING), ("ts", ASCENDING)])
+
+    await db[PREDICTIONS].create_index([("timestamp", ASCENDING)])
+
+    await db[TRADES].create_index([("closedAt", ASCENDING)])
+    await db[TRADES].create_index([("openedAt", ASCENDING)])
+    await db[TRADES].create_index([("agentRunId", ASCENDING)])
+
+    await db[EQUITY_CURVE].create_index([("timestamp", ASCENDING)])
+
+    await db[AGENT_LOGS].create_index([("runId", ASCENDING)])
+    await db[AGENT_LOGS].create_index([("timestamp", ASCENDING)])
+
+    await db[CONFIG_VERSIONS].create_index([("changedAt", ASCENDING)])
+
+    # runtime_state / config: singletons keyed by _id (implicit index) — nothing to add.
+
+
+__all__ = [
+    "AGENT_LOGS",
+    "CONFIG",
+    "CONFIG_ID",
+    "CONFIG_VERSIONS",
+    "EQUITY_CURVE",
+    "PREDICTIONS",
+    "RUNTIME_STATE",
+    "RUNTIME_STATE_ID",
+    "TICKS_OHLC",
+    "TICKS_RAW",
+    "TRADES",
+    "ensure_indexes",
+]

@@ -29,6 +29,7 @@ Facts verified live against the MT5 terminal. These feed Phase 3 (backtesting) a
 
 | Timeframe | Bars | Start (UTC) | End (UTC) | Span |
 |---|---|---|---|---|
+| M5 | 100,000 | 2025-04-21 05:15 | 2026-09-16 08:45 | ~1y 4mo |
 | M15 | 60,574 | 2024-02-20 22:45 | 2026-09-14 12:45 | ~2y 7mo |
 | H1 | 15,156 | 2024-02-20 22:00 | 2026-09-14 12:00 | ~2y 7mo |
 | H4 | 3,968 | 2024-02-20 20:00 | 2026-09-14 12:00 | ~2y 7mo |

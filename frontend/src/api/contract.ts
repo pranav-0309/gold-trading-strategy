@@ -7,6 +7,9 @@
  * shapes defined below; the entire `api/mock/` directory is deleted and
  * nothing else changes.
  *
+ * Auth: the real client attaches `Authorization: Bearer <token>` to every REST
+ * call and passes `?token=` on the WebSocket URL.
+ *
  * RULES:
  * - Frontend components must ONLY import types from this file.
  * - Components must NEVER import from `api/mock/*` directly — all mock data
@@ -338,10 +341,35 @@ export interface AccountSnapshotEvent {
   lastCompletedCandle: Candle | null;
 }
 
+export interface SystemStateEvent {
+  type: 'system_state';
+  state: SystemState;
+}
+
 export type StreamEvent =
   | TickEvent
   | PositionUpdateEvent
   | AgentEvent
-  | AccountSnapshotEvent;
+  | AccountSnapshotEvent
+  | SystemStateEvent;
 
 export type StreamHandler = (event: StreamEvent) => void;
+
+// ---------------------------------------------------------------------------
+// Auth (Phase 2)
+// ---------------------------------------------------------------------------
+
+export interface LoginRequest {
+  username: string;
+  password: string;
+}
+
+export interface LoginResponse {
+  token: string;
+  /** Unix ms — when the token expires. */
+  expiresAt: number;
+}
+
+export interface AuthApi {
+  login(req: LoginRequest): Promise<LoginResponse>;
+}

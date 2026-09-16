@@ -1,0 +1,243 @@
+"""Typed async accessors for every MongoDB collection the application uses.
+
+Repositories are the only layer that speaks BSON: callers hand in and receive
+pydantic models or broker domain types, never raw documents. Each repository
+takes the database handle it needs and holds no global state, so the lifespan
+owns the client and repositories are cheap to construct wherever they are needed.
+
+Conventions enforced here:
+
+* Bars are keyed by ``(symbol, timeframe, time)`` and written with one
+  ``bulk_write`` of upserts, so re-seeding and warm-up are idempotent.
+* Range and "latest" reads always return bars **oldest first**, matching the
+  chart contract; ``get_latest`` sorts newest-first in Mongo and reverses.
+* Singleton documents (``config``, ``runtime_state``) are addressed by their
+  fixed ``_id`` and upserted, so they can never multiply.
+* Stored documents are validated back into their models on read; ``_id`` and any
+  other server-side field is ignored by the models' ``extra="ignore"`` config.
+"""
+
+import logging
+from collections.abc import Sequence
+from typing import Any
+
+from pymongo import ASCENDING, DESCENDING, UpdateOne
+
+from app.broker.base import Bar
+from app.db.client import MongoDatabase
+from app.db.collections import (
+    CONFIG,
+    CONFIG_ID,
+    CONFIG_VERSIONS,
+    RUNTIME_STATE,
+    RUNTIME_STATE_ID,
+    TICKS_OHLC,
+    TICKS_RAW,
+)
+from app.db.models import (
+    ConfigVersionDoc,
+    OhlcBarDoc,
+    RiskConfig,
+    RuntimeStateDoc,
+    TickDoc,
+)
+from app.logging_setup import log_extra
+from app.timeframes import Timeframe
+
+logger = logging.getLogger(__name__)
+
+
+def _bar_from_doc(doc: dict[str, Any]) -> Bar:
+    """Validate a stored bar document and convert it to the broker ``Bar`` type."""
+    model = OhlcBarDoc.model_validate(doc)
+    return Bar(
+        time=model.time,
+        open=model.open,
+        high=model.high,
+        low=model.low,
+        close=model.close,
+        volume=model.volume,
+    )
+
+
+class OhlcRepository:
+    """Reads and writes aggregated bars in ``ticks_ohlc``."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[TICKS_OHLC]
+
+    async def upsert_bars(self, symbol: str, timeframe: Timeframe, bars: Sequence[Bar]) -> int:
+        """Upsert ``bars`` on the ``(symbol, timeframe, time)`` key.
+
+        Idempotent: re-running identical input leaves the collection unchanged.
+        Returns the number of documents inserted or modified by this call.
+        """
+        if not bars:
+            return 0
+        requests = [
+            UpdateOne(
+                {"symbol": symbol, "timeframe": timeframe, "time": bar.time},
+                {
+                    "$set": {
+                        "open": bar.open,
+                        "high": bar.high,
+                        "low": bar.low,
+                        "close": bar.close,
+                        "volume": bar.volume,
+                    }
+                },
+                upsert=True,
+            )
+            for bar in bars
+        ]
+        result = await self._collection.bulk_write(requests, ordered=False)
+        written = result.upserted_count + result.modified_count
+        logger.debug(
+            "Upserted OHLC bars",
+            extra=log_extra(symbol=symbol, timeframe=timeframe, count=written),
+        )
+        return written
+
+    async def get_range(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        start_epoch: int,
+        end_epoch: int,
+        limit: int = 5000,
+    ) -> list[Bar]:
+        """Return bars whose open time is within ``[start_epoch, end_epoch]``.
+
+        Oldest first. ``limit`` caps the number of bars returned; a non-positive
+        limit yields an empty list rather than Mongo's "no limit" semantics.
+        """
+        if limit <= 0:
+            return []
+        cursor = (
+            self._collection.find(
+                {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "time": {"$gte": start_epoch, "$lte": end_epoch},
+                }
+            )
+            .sort("time", ASCENDING)
+            .limit(limit)
+        )
+        documents = await cursor.to_list(length=limit)
+        return [_bar_from_doc(doc) for doc in documents]
+
+    async def get_latest(self, symbol: str, timeframe: Timeframe, count: int) -> list[Bar]:
+        """Return the newest ``count`` bars, oldest first.
+
+        Mongo sorts newest-first so the index is walked backwards; the result is
+        reversed before returning so callers always see chronological order.
+        """
+        if count <= 0:
+            return []
+        cursor = (
+            self._collection.find({"symbol": symbol, "timeframe": timeframe})
+            .sort("time", DESCENDING)
+            .limit(count)
+        )
+        documents = await cursor.to_list(length=count)
+        return [_bar_from_doc(doc) for doc in reversed(documents)]
+
+    async def count(self, symbol: str, timeframe: Timeframe) -> int:
+        """Return the number of stored bars for one symbol/timeframe pair."""
+        return await self._collection.count_documents({"symbol": symbol, "timeframe": timeframe})
+
+
+class TickRepository:
+    """Writes raw ticks to ``ticks_raw`` (the TTL-capped replay buffer)."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[TICKS_RAW]
+
+    async def insert_ticks(self, ticks: Sequence[TickDoc]) -> int:
+        """Insert ``ticks`` in one batch and return the number inserted."""
+        if not ticks:
+            return 0
+        documents = [tick.model_dump(by_alias=True) for tick in ticks]
+        result = await self._collection.insert_many(documents)
+        inserted = len(result.inserted_ids)
+        logger.debug("Inserted raw ticks", extra=log_extra(count=inserted))
+        return inserted
+
+    async def count(self, symbol: str) -> int:
+        """Return the number of stored ticks for ``symbol``."""
+        return await self._collection.count_documents({"symbol": symbol})
+
+
+class ConfigRepository:
+    """The ``config`` singleton holding the current :class:`RiskConfig`."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[CONFIG]
+
+    async def get_current(self) -> RiskConfig | None:
+        """Return the stored risk config, or None when it has never been saved."""
+        document = await self._collection.find_one({"_id": CONFIG_ID})
+        if document is None:
+            return None
+        return RiskConfig.model_validate(document)
+
+    async def save_current(self, cfg: RiskConfig) -> None:
+        """Upsert ``cfg`` as the singleton config document."""
+        await self._collection.update_one(
+            {"_id": CONFIG_ID},
+            {"$set": cfg.model_dump(by_alias=True)},
+            upsert=True,
+        )
+        logger.info("Risk config saved")
+
+
+class ConfigVersionRepository:
+    """Appends to and reads the ``config_versions`` audit trail."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[CONFIG_VERSIONS]
+
+    async def append(self, version: ConfigVersionDoc) -> None:
+        """Append one audited config change."""
+        await self._collection.insert_one(version.model_dump(by_alias=True))
+        logger.info("Config version appended")
+
+    async def list_recent(self, limit: int = 50) -> list[ConfigVersionDoc]:
+        """Return up to ``limit`` versions, newest first."""
+        if limit <= 0:
+            return []
+        cursor = self._collection.find({}).sort("changedAt", DESCENDING).limit(limit)
+        documents = await cursor.to_list(length=limit)
+        return [ConfigVersionDoc.model_validate(doc) for doc in documents]
+
+
+class RuntimeStateRepository:
+    """The ``runtime_state`` singleton holding operational state."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[RUNTIME_STATE]
+
+    async def get(self) -> RuntimeStateDoc:
+        """Return the stored state, or model defaults when the document is absent."""
+        document = await self._collection.find_one({"_id": RUNTIME_STATE_ID})
+        if document is None:
+            return RuntimeStateDoc()
+        return RuntimeStateDoc.model_validate(document)
+
+    async def save(self, state: RuntimeStateDoc) -> None:
+        """Upsert ``state`` as the singleton runtime-state document."""
+        await self._collection.update_one(
+            {"_id": RUNTIME_STATE_ID},
+            {"$set": state.model_dump(by_alias=True)},
+            upsert=True,
+        )
+
+
+__all__ = [
+    "ConfigRepository",
+    "ConfigVersionRepository",
+    "OhlcRepository",
+    "RuntimeStateRepository",
+    "TickRepository",
+]
