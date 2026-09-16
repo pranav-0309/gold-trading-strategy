@@ -127,12 +127,13 @@ class RiskConfig(ContractModel):
     trailingStopEnabled: bool
     weekendFlatTimeGMT: str = "21:45 Friday"
     fridayEntryCutoffGMT: str = "21:30"
+    sundayReopenGMT: str = "22:05"
     atrSlMultiplier: float = Field(default=1.5, gt=0)
     riskReward: float = Field(default=2.0, gt=0)
     atrTrailMultiplier: float = Field(default=2.0, gt=0)
     breakEvenBufferPoints: float = Field(default=10, ge=0)
 
-    @field_validator("weekendFlatTimeGMT", "fridayEntryCutoffGMT")
+    @field_validator("weekendFlatTimeGMT", "fridayEntryCutoffGMT", "sundayReopenGMT")
     @classmethod
     def _hhmm_must_be_valid(cls, value: str) -> str:
         """Accept ``"HH:MM"`` with an optional trailing label (e.g. ``"21:45 Friday"``)."""

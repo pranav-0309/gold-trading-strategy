@@ -24,13 +24,18 @@ MT5 is ever touched: bars come from ``ticks_ohlc`` through
 Per-run economics: Cerebro runs the record-only path (``trade_enabled=False``,
 the parity-pinned mode — no broker orders, so margin/cash never binds) and
 the runner derives the books from the sizing decisions: entries at the
-trigger close, exits at the stop/target level (bar close for weekend-flatten),
-each side worsened by :mod:`app.backtest.costs`. Sizing uses the fixed run
-``equity`` (no compounding — the same fixed input the strategy sizes on);
-the equity curve marks open positions at each bar close. Reported trades are
-enriched with ``riskInputs`` (equity-at-entry, ATR recomputed with the same
+trigger close, exits at the strategy-recorded ``exit_mid`` (the rolled,
+trailing-aware stop on ``sl`` exits — never the original SL once the trail
+ratcheted; target on ``tp``; bar close for weekend-flatten), each side
+worsened by :mod:`app.backtest.costs`. The strategy sizes on the live
+simulated equity (run ``equity`` plus realized net and the open mark — the
+daily-loss/drawdown gates need the live value), shrunk by the Kelly pct it
+computed over the run's own simulated closed trades; the equity curve marks
+open positions at each bar close. Reported trades are enriched with
+``riskInputs`` (run equity-at-entry, ATR recomputed with the same
 ``indicators.atr`` call the detector used, SL distance, lots from the sizing
-decision, configured Kelly fraction) and never carry ``agentRunId``.
+decision, configured Kelly fraction, applied Kelly pct) and never carry
+``agentRunId``.
 ``sl``/``tp`` are the idea's levels — the strategy enforces stops on
 closed-bar extremes, not resting orders. Curves are downsampled to
 ``max_points``. Cancelled runs re-run the consumed prefix (same code path)
@@ -245,6 +250,7 @@ class _OpenSim:
     entry_mid: float
     sl_dist: float
     entry_ms: int
+    kelly_pct: float | None = None
 
 
 def _as_direction(value: str | None) -> Direction | None:
@@ -410,21 +416,30 @@ def _simulate(
             and decision is not None
             and decision.sim_event in ("sl", "tp", "flatten-close")
         ):
+            # Book exits at the strategy-recorded level: the rolled
+            # (trailing-aware) stop on "sl" — which differs from the original
+            # SL once the trail ratcheted — the target on "tp", bar close on
+            # flatten. The recompute below is a fallback for decisions that
+            # predate exit_mid recording and must stay exact for them.
             if decision.sim_event == "sl":
-                exit_mid = (
-                    open_pos.entry_mid - open_pos.sl_dist
-                    if open_pos.direction == "long"
-                    else open_pos.entry_mid + open_pos.sl_dist
-                )
+                exit_mid = decision.exit_mid
+                if exit_mid is None:
+                    exit_mid = (
+                        open_pos.entry_mid - open_pos.sl_dist
+                        if open_pos.direction == "long"
+                        else open_pos.entry_mid + open_pos.sl_dist
+                    )
             elif decision.sim_event == "tp":
-                tp_dist = tp_distance(open_pos.sl_dist, risk_config)
-                exit_mid = (
-                    open_pos.entry_mid + tp_dist
-                    if open_pos.direction == "long"
-                    else open_pos.entry_mid - tp_dist
-                )
+                exit_mid = decision.exit_mid
+                if exit_mid is None:
+                    tp_dist = tp_distance(open_pos.sl_dist, risk_config)
+                    exit_mid = (
+                        open_pos.entry_mid + tp_dist
+                        if open_pos.direction == "long"
+                        else open_pos.entry_mid - tp_dist
+                    )
             else:
-                exit_mid = bar.close
+                exit_mid = decision.exit_mid if decision.exit_mid is not None else bar.close
             entry_fill = entry_fill_price(open_pos.entry_mid, open_pos.direction, costs)
             exit_fill = exit_fill_price(exit_mid, open_pos.direction, costs)
             if open_pos.direction == "long":
@@ -473,6 +488,7 @@ def _simulate(
                         "slDistance": open_pos.sl_dist,
                         "lots": open_pos.lots,
                         "kellyFraction": kelly_fraction,
+                        "kellyPctApplied": open_pos.kelly_pct,
                     },
                 }
             )
@@ -492,6 +508,7 @@ def _simulate(
                 entry_mid=bar.close,
                 sl_dist=sl_distance_from_atr(_atr_at(bar.time, m15, sparams), risk_config),
                 entry_ms=bar.time * 1000,
+                kelly_pct=decision.kelly_pct,
             )
         unreal = 0.0
         if open_pos is not None and spec.contract_size > 0:
@@ -576,6 +593,17 @@ class BacktestRunner:
         else:
             validated = BacktestParams.model_validate(params)
         _parse_range(validated.dateFrom, validated.dateTo)
+        # Timeframes are honoured verbatim per the contract — and the detector
+        # pipeline is fixed to H4-bias / H1-level / M15-confirm (plan §6), so
+        # any other combo is rejected loudly instead of silently reinterpreted
+        # (plan §3). H1 context is always loaded alongside the pair.
+        if validated.biasTimeframe != "H4" or validated.entryTimeframe != "M15":
+            raise BacktestValidationError(
+                "unsupported timeframe combo "
+                f"(biasTimeframe={validated.biasTimeframe!r}, "
+                f"entryTimeframe={validated.entryTimeframe!r}): "
+                "only biasTimeframe='H4' with entryTimeframe='M15' is supported"
+            )
         if equity <= 0:
             raise BacktestValidationError(f"equity must be > 0, got {equity}")
         if bar_delay_s < 0:
@@ -593,6 +621,13 @@ class BacktestRunner:
                 "kellyFraction": validated.kellyFraction,
                 "trailingStopEnabled": validated.trailingStop,
                 "atrPeriod": validated.atrPeriod,
+                # Strategy-side run inputs (read defensively by bt_strategy;
+                # ignored by the engine): the session allowlist and the fill
+                # costs backing the simulated net-PnL Kelly legs.
+                "sessionWindows": list(validated.sessionWindows),
+                "costSpreadUsd": resolved_costs.spread_usd,
+                "costSlippageUsdPerSide": resolved_costs.slippage_usd_per_side,
+                "costCommissionUsdPerSide": resolved_costs.commission_usd_per_side,
             }
         )
         if risk_overrides:
@@ -712,7 +747,12 @@ class BacktestRunner:
             await asyncio.sleep(0.05)
 
     async def _load_bars(self, symbol: str, start_s: int, end_s: int) -> _SeededBars:
-        """Read the H4/H1/M15 windows from ``ticks_ohlc`` (never MT5)."""
+        """Read the H4/H1/M15 windows from ``ticks_ohlc`` (never MT5).
+
+        Hardwired to the one supported combo (H4 bias + M15 entry with H1
+        context); :meth:`start` rejects anything else with a 422 instead of
+        reinterpreting it.
+        """
         return _SeededBars(
             m15=await self._ohlc.get_range(symbol, "M15", start_s, end_s, limit=LOAD_LIMIT),
             h1=await self._ohlc.get_range(symbol, "H1", start_s, end_s, limit=LOAD_LIMIT),
@@ -805,10 +845,15 @@ class BacktestRunner:
         times_s = [b.time for b in bars.m15[: len(equity_values)]]
         equity_curve, drawdown_curve = _build_curves(times_s, equity_values, self._max_points)
         ref_lots = float(median([t["lots"] for t in trades])) if trades else 1.0
+        # One breakeven basis: per-trade round-trip costs, so each trade's
+        # stats bucket matches its own "outcome" label (plan §9). The scalar
+        # stays as the fallback for the empty-trades path.
+        thresholds = [round_trip_usd_cost(t["lots"], req.costs) for t in trades]
         stats = compute_stats(
             equity_values,
             [t["pnl"] for t in trades],
             round_trip_usd_cost(ref_lots, req.costs),
+            breakeven_thresholds=thresholds,
         ).to_contract_dict()
         await self._runs.set_complete(
             req.run_id,

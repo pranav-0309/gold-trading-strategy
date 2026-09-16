@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from app.broker.base import PositionData, SymbolSpec
@@ -53,6 +53,11 @@ def sl_distance_from_atr(atr_value: float, config: Any) -> float:
 def tp_distance(sl_distance: float, config: Any) -> float:
     """TP distance = SL × ``riskReward`` (default 2.0, plan §5.1)."""
     return float(sl_distance * _cfg(config, "riskReward", 2.0))
+
+
+def drawdown_cooldown_until(now: datetime, config: Any) -> datetime:
+    """Return ``now + coolingOffHours`` for a fresh drawdown trip (plan §5.3)."""
+    return now + timedelta(hours=float(_cfg(config, "coolingOffHours", 24)))
 
 
 def open_risk_usd(
@@ -104,8 +109,7 @@ def evaluate(
             lots=0.0,
             risk_usd=0.0,
             sl_distance=idea.sl_distance,
-            veto=Violation(gate="paused", observed="paused",
-                           threshold="running", action="veto"),
+            veto=Violation(gate="paused", observed="paused", threshold="running", action="veto"),
         )
     # Gate 2 — daily loss (strictly greater trips; exactly 4% holds).
     if day_baseline is not None and day_baseline > 0 and equity >= 0:
@@ -115,8 +119,9 @@ def evaluate(
                 lots=0.0,
                 risk_usd=0.0,
                 sl_distance=idea.sl_distance,
-                veto=Violation(gate="daily_loss", observed=loss_pct,
-                               threshold=daily_cap, action="halt"),
+                veto=Violation(
+                    gate="daily_loss", observed=loss_pct, threshold=daily_cap, action="halt"
+                ),
             )
     # Gate 3 — drawdown (greater-or-equal trips; exactly 5% trips) + cooldown.
     if peak_equity is not None and peak_equity > 0 and equity >= 0:
@@ -126,8 +131,13 @@ def evaluate(
                 lots=0.0,
                 risk_usd=0.0,
                 sl_distance=idea.sl_distance,
-                veto=Violation(gate="drawdown", observed=dd_pct,
-                               threshold=dd_gate, action="cooldown"),
+                veto=Violation(
+                    gate="drawdown",
+                    observed=dd_pct,
+                    threshold=dd_gate,
+                    action="cooldown",
+                    manual_review=True,
+                ),
             )
     if drawdown_cooldown_until is not None and now < drawdown_cooldown_until:
         remaining = (drawdown_cooldown_until - now).total_seconds() / 3600.0
@@ -135,9 +145,13 @@ def evaluate(
             lots=0.0,
             risk_usd=0.0,
             sl_distance=idea.sl_distance,
-            veto=Violation(gate="drawdown", observed=f"cooldown {remaining:.1f}h left",
-                           threshold=f"{_cfg(config, 'coolingOffHours', 24)}h",
-                           action="cooldown"),
+            veto=Violation(
+                gate="drawdown",
+                observed=f"cooldown {remaining:.1f}h left",
+                threshold=f"{_cfg(config, 'coolingOffHours', 24)}h",
+                action="cooldown",
+                manual_review=True,
+            ),
         )
 
     # Sizing (§5.1).
@@ -146,9 +160,12 @@ def evaluate(
             lots=0.0,
             risk_usd=0.0,
             sl_distance=idea.sl_distance,
-            veto=Violation(gate="sizing", observed=equity,
-                           threshold="positive equity and SL distance",
-                           action="veto"),
+            veto=Violation(
+                gate="sizing",
+                observed=equity,
+                threshold="positive equity and SL distance",
+                action="veto",
+            ),
         )
     effective_pct = risk_cap if kelly_pct is None else min(risk_cap, kelly_pct)
     budget = equity * effective_pct / 100.0
@@ -156,9 +173,11 @@ def evaluate(
     if idea.price > 0 and spec.contract_size > 0:
         max_lots = equity * max_pos_pct / 100.0 / (idea.price * spec.contract_size)
         raw_lots = min(raw_lots, max_lots)
-    lots = math.floor(raw_lots / spec.volume_step) * spec.volume_step if (
-        spec.volume_step > 0
-    ) else raw_lots
+    lots = (
+        math.floor(raw_lots / spec.volume_step) * spec.volume_step
+        if (spec.volume_step > 0)
+        else raw_lots
+    )
     lots = round(lots, 8)
     if lots < spec.volume_min:
         lots = spec.volume_min  # floor at min; gates below still apply
@@ -167,8 +186,7 @@ def evaluate(
             lots=0.0,
             risk_usd=0.0,
             sl_distance=idea.sl_distance,
-            veto=Violation(gate="max_notional", observed=0.0,
-                           threshold=max_pos_pct, action="veto"),
+            veto=Violation(gate="max_notional", observed=0.0, threshold=max_pos_pct, action="veto"),
         )
     risk_usd = lots * idea.sl_distance * spec.contract_size
 
@@ -180,18 +198,33 @@ def evaluate(
             lots=0.0,
             risk_usd=0.0,
             sl_distance=idea.sl_distance,
-            veto=Violation(gate="open_risk", observed=total_risk / equity * 100.0,
-                           threshold=open_cap, action="veto"),
+            veto=Violation(
+                gate="open_risk",
+                observed=total_risk / equity * 100.0,
+                threshold=open_cap,
+                action="veto",
+            ),
         )
-    # Gate 5 — session filter.
-    allowed, reason = entry_allowed(now, blocked_windows)
+    # Gate 5 — session filter (Friday cutoff + Sunday reopen from config).
+    friday_cutoff = str(_cfg(config, "fridayEntryCutoffGMT", "21:30")).split()[0]
+    sunday_reopen = str(_cfg(config, "sundayReopenGMT", "22:05")).split()[0]
+    allowed, reason = entry_allowed(
+        now,
+        blocked_windows,
+        friday_cutoff=friday_cutoff,
+        sunday_reopen=sunday_reopen,
+    )
     if not allowed:
         return SizingResult(
             lots=0.0,
             risk_usd=0.0,
             sl_distance=idea.sl_distance,
-            veto=Violation(gate="session", observed=reason or "blocked",
-                           threshold="open session", action="block"),
+            veto=Violation(
+                gate="session",
+                observed=reason or "blocked",
+                threshold="open session",
+                action="block",
+            ),
         )
     # Gate 6 — max notional (even floored min breaching vetoes).
     if idea.price > 0:
@@ -201,15 +234,16 @@ def evaluate(
                 lots=0.0,
                 risk_usd=0.0,
                 sl_distance=idea.sl_distance,
-                veto=Violation(gate="max_notional", observed=notional_pct,
-                               threshold=max_pos_pct, action="veto"),
+                veto=Violation(
+                    gate="max_notional", observed=notional_pct, threshold=max_pos_pct, action="veto"
+                ),
             )
-    return SizingResult(lots=lots, risk_usd=risk_usd,
-                        sl_distance=idea.sl_distance, veto=None)
+    return SizingResult(lots=lots, risk_usd=risk_usd, sl_distance=idea.sl_distance, veto=None)
 
 
 __all__ = [
     "TradeIdea",
+    "drawdown_cooldown_until",
     "evaluate",
     "open_risk_usd",
     "sl_distance_from_atr",

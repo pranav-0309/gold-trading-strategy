@@ -84,9 +84,10 @@ class Settings(BaseSettings):
     backtest_max_points: int = Field(
         default=2000, ge=2, description="Curve downsampling cap for backtest runs."
     )
-    backtest_max_concurrent: int = Field(
-        default=1, ge=1, description="Maximum concurrent backtest runs."
-    )
+    # No backtest_max_concurrent knob: the runner caps at one active run by
+    # design (plan §9, §16 — full-history Backtrader runs are single-threaded
+    # and memory-hungry; BacktestRunner.has_active → 409). A setting here
+    # would be dead, so concurrency stays hardcoded in the runner.
 
     @field_validator(*_OPTIONAL_FIELDS, mode="before")
     @classmethod

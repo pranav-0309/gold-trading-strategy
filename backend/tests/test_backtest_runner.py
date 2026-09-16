@@ -45,7 +45,14 @@ STAT_KEYS = {
     "profitFactor",
 }
 
-RISK_INPUT_KEYS = {"equityAtEntry", "atr", "slDistance", "lots", "kellyFraction"}
+RISK_INPUT_KEYS = {
+    "equityAtEntry",
+    "atr",
+    "slDistance",
+    "lots",
+    "kellyFraction",
+    "kellyPctApplied",
+}
 
 
 def _bar(t: int, o: float, h: float, lo: float, c: float) -> Bar:
@@ -410,3 +417,13 @@ async def test_start_validation_errors(test_db: MongoDatabase) -> None:
         _params(sessionWindows=[])
     with pytest.raises(ValidationError):
         _params(biasTimeframe="D1")
+    # Only H4-bias + M15-entry is supported; anything else is a 422, never a
+    # silent reinterpretation (plan §3).
+    with pytest.raises(BacktestValidationError):
+        await runner.start(_params(biasTimeframe="H1"))
+    with pytest.raises(BacktestValidationError):
+        await runner.start(_params(biasTimeframe="M15"))
+    with pytest.raises(BacktestValidationError):
+        await runner.start(_params(entryTimeframe="M5"))
+    with pytest.raises(BacktestValidationError):
+        await runner.start(_params(entryTimeframe="H1"))

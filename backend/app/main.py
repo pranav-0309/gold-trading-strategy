@@ -118,6 +118,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     ohlc_repo = OhlcRepository(db)
     tick_repo = TickRepository(db)
+    # Single-run cap is intentional (plan §9, §16); the runner enforces it
+    # via has_active → 409, so there is no concurrency knob to wire here.
     backtest = BacktestRunner(db, max_points=settings.backtest_max_points)
     runtime = RuntimeStateService(RuntimeStateRepository(db))
     await runtime.load()

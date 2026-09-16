@@ -9,19 +9,25 @@ Error mapping: unknown id → 404, terminal-run cancel or a second run while
 one is active → 409, semantic validation → 422.
 """
 
-from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
+from pymongo.errors import PyMongoError
 
 from app.api.deps import ContextDep, require_auth
-from app.api.errors import ConflictError, NotFoundError, ValidationApiError
+from app.api.errors import (
+    BrokerApiError,
+    ConflictError,
+    NotFoundError,
+    ValidationApiError,
+)
 from app.backtest.runner import (
     BacktestNotFoundError,
     BacktestParams,
     BacktestStateError,
     BacktestValidationError,
     ConcurrencyBusy,
+    _parse_range,
 )
 
 router = APIRouter(prefix="/api", tags=["backtests"], dependencies=[Depends(require_auth)])
@@ -33,23 +39,16 @@ MAX_HISTORY_LIMIT = 200
 def _probe_range(date_from: str, date_to: str) -> tuple[int, int] | None:
     """Parse the run window to epoch seconds for the history-bounds probe.
 
-    Returns None when the strings are unparsable or inverted — that canonical
-    validation belongs to :meth:`BacktestRunner.start`, which raises
-    ``BacktestValidationError`` (422) for both cases.
+    Reuses :func:`app.backtest.runner._parse_range` so the probe and the
+    runner share one date parser. Returns None when the strings are
+    unparsable or inverted — that canonical validation belongs to
+    :meth:`BacktestRunner.start`, which raises ``BacktestValidationError``
+    (422) for both cases.
     """
     try:
-        start = datetime.fromisoformat(date_from.strip().replace("Z", "+00:00"))
-        end = datetime.fromisoformat(date_to.strip().replace("Z", "+00:00"))
-    except ValueError:
+        return _parse_range(date_from, date_to)
+    except BacktestValidationError:
         return None
-    start = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
-    end = end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)
-    start_s, end_s = int(start.timestamp()), int(end.timestamp())
-    if len(date_to.strip()) == 10 and "T" not in date_to:
-        end_s += 86399
-    if start_s > end_s:
-        return None
-    return start_s, end_s
 
 
 @router.post("/backtests")
@@ -58,7 +57,10 @@ async def start_backtest(params: BacktestParams, ctx: ContextDep) -> dict[str, A
     symbol = ctx.settings.mt5_symbol_gold
     window = _probe_range(params.dateFrom, params.dateTo)
     if window is not None:
-        probe = await ctx.ohlc.get_range(symbol, "M15", window[0], window[1], limit=1)
+        try:
+            probe = await ctx.ohlc.get_range(symbol, "M15", window[0], window[1], limit=1)
+        except PyMongoError as exc:
+            raise BrokerApiError(f"history store unavailable: {exc}") from exc
         if not probe:
             raise ValidationApiError(
                 f"date range {params.dateFrom!r}..{params.dateTo!r} "
@@ -70,7 +72,12 @@ async def start_backtest(params: BacktestParams, ctx: ContextDep) -> dict[str, A
         raise ConflictError(str(exc)) from exc
     except BacktestValidationError as exc:
         raise ValidationApiError(str(exc)) from exc
-    return await ctx.backtest.get(run_id)
+    except PyMongoError as exc:
+        raise BrokerApiError(f"backtest store unavailable: {exc}") from exc
+    try:
+        return await ctx.backtest.get(run_id)
+    except PyMongoError as exc:
+        raise BrokerApiError(f"backtest store unavailable: {exc}") from exc
 
 
 @router.get("/backtests")
@@ -79,7 +86,10 @@ async def list_backtests(
     limit: int = Query(default=DEFAULT_HISTORY_LIMIT, ge=1, le=MAX_HISTORY_LIMIT),
 ) -> list[dict[str, Any]]:
     """Return newest-first run summaries (curves/trades omitted for weight)."""
-    return await ctx.backtest.list_runs(limit)
+    try:
+        return await ctx.backtest.list_runs(limit)
+    except PyMongoError as exc:
+        raise BrokerApiError(f"backtest store unavailable: {exc}") from exc
 
 
 @router.get("/backtests/{run_id}")
@@ -89,6 +99,8 @@ async def get_backtest(run_id: str, ctx: ContextDep) -> dict[str, Any]:
         return await ctx.backtest.get(run_id)
     except BacktestNotFoundError as exc:
         raise NotFoundError(str(exc)) from exc
+    except PyMongoError as exc:
+        raise BrokerApiError(f"backtest store unavailable: {exc}") from exc
 
 
 @router.delete("/backtests/{run_id}")
@@ -100,6 +112,8 @@ async def cancel_backtest(run_id: str, ctx: ContextDep) -> dict[str, Any]:
         raise NotFoundError(str(exc)) from exc
     except BacktestStateError as exc:
         raise ConflictError(str(exc)) from exc
+    except PyMongoError as exc:
+        raise BrokerApiError(f"backtest store unavailable: {exc}") from exc
 
 
 __all__ = ["router"]

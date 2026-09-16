@@ -122,12 +122,29 @@ def compute_stats(
     trade_pnls: Sequence[float],
     breakeven_threshold: float,
     bars_per_year: int = M15_BARS_PER_YEAR,
+    breakeven_thresholds: Sequence[float] | None = None,
 ) -> BacktestStats:
-    """Build the full stats record from an equity series and closed-trade PnLs."""
+    """Build the full stats record from an equity series and closed-trade PnLs.
+
+    ``breakeven_thresholds`` optionally gives one threshold per trade (e.g.
+    each trade's own round-trip cost) so every trade lands in the same bucket
+    as its individually classified outcome label; when omitted every trade
+    uses the scalar ``breakeven_threshold``. Still pure: no IO, no state.
+    """
     if breakeven_threshold < 0:
         raise ValueError("breakeven_threshold must be non-negative")
+    if breakeven_thresholds is not None:
+        if len(breakeven_thresholds) != len(trade_pnls):
+            raise ValueError("breakeven_thresholds must match trade_pnls one-for-one")
+        if any(t < 0 for t in breakeven_thresholds):
+            raise ValueError("breakeven_thresholds must be non-negative")
+        outcomes = [
+            classify_trade(pnl, threshold)
+            for pnl, threshold in zip(trade_pnls, breakeven_thresholds, strict=True)
+        ]
+    else:
+        outcomes = [classify_trade(pnl, breakeven_threshold) for pnl in trade_pnls]
     bar_returns = _equity_bar_returns(equity_curve)
-    outcomes = [classify_trade(pnl, breakeven_threshold) for pnl in trade_pnls]
     wins = [p for p, o in zip(trade_pnls, outcomes, strict=True) if o == "win"]
     losses = [p for p, o in zip(trade_pnls, outcomes, strict=True) if o == "loss"]
 

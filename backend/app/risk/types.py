@@ -26,13 +26,15 @@ class Violation:
 
     ``observed``/``threshold`` are numeric for threshold gates (daily loss,
     drawdown, open risk, notional) and strings for state gates (paused), so
-    both are ``float | str``.
+    both are ``float | str``. ``manual_review`` marks gates requiring human
+    sign-off before resuming (drawdown gate + its cooldown, plan §5.3).
     """
 
     gate: str
     observed: float | str
     threshold: float | str
     action: GateAction
+    manual_review: bool = False
 
 
 @dataclass(frozen=True, slots=True)

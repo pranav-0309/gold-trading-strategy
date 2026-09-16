@@ -18,17 +18,18 @@ sizing / trailing / session logic is identical by construction on both paths.
 from __future__ import annotations
 
 import pathlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import backtrader as bt
 import pytest
 
 from app.backtest.adapter import FixedPerSideCommission, apply_costs, make_feed
 from app.backtest.bt_strategy import DecisionRecord, GoldStrategy
-from app.backtest.costs import CostConfig
-from app.broker.base import Bar, SymbolSpec
+from app.backtest.costs import CostConfig, entry_fill_price, exit_fill_price
+from app.broker.base import Bar, PositionData, SymbolSpec
 from app.risk.engine import TradeIdea, sl_distance_from_atr, tp_distance
 from app.risk.engine import evaluate as evaluate_risk
+from app.risk.kelly import KellyTrade, kelly_risk_pct
 from app.risk.session import should_flatten
 from app.risk.trailing import compute_trailing_stop
 from app.strategy.detector import evaluate as evaluate_detector
@@ -141,15 +142,67 @@ def _direct_decisions(
     cfg: dict[str, object],
     spec: SymbolSpec,
 ) -> list[DecisionRecord]:
-    """Independent oracle: naive windows + shared modules, inline sim glue."""
+    """Independent oracle: naive windows + shared modules, inline sim glue.
+
+    Mirrors the strategy's gate/Kelly/session/exit plumbing step for step
+    (UTC-day baseline, running peak, Kelly over simulated closes, explicit
+    ``paused=False``, drawdown cooldown, recorded exit levels) so the test
+    pins the plumbing instead of a function against itself.
+    """
     records: list[DecisionRecord] = []
     sim: dict[str, object] | None = None
+    costs = CostConfig()
+    realized = 0.0
+    peak = EQUITY
+    prev_equity = EQUITY
+    day_key = None
+    day_baseline = EQUITY
+    cooldown_until = None
+    closed: list[KellyTrade] = []
     for i, bar in enumerate(m15):
         m15w = m15[: i + 1]
         h1w = [b for b in h1 if b.time <= bar.time]
         h4w = [b for b in h4 if b.time <= bar.time]
         ts = datetime.fromtimestamp(bar.time, tz=UTC)
         outcome = evaluate_detector(h4w, h1w, m15w, sparams)
+        unreal = 0.0
+        if sim is not None:
+            diff = bar.close - float(sim["entry"])
+            if sim["direction"] == "short":
+                diff = -diff
+            unreal = diff * float(sim["lots"]) * spec.contract_size
+        equity_now = EQUITY + realized + unreal
+        if day_key is None:
+            day_key = ts.date()
+            day_baseline = EQUITY
+        elif ts.date() != day_key:
+            day_key = ts.date()
+            day_baseline = prev_equity
+        peak = max(peak, equity_now)
+        kelly_pct = kelly_risk_pct(
+            closed,
+            kelly_fraction=float(cfg["kellyFraction"]),
+            risk_cap_pct=float(cfg["riskPerTradePct"]),
+            now_ms=bar.time * 1000,
+        )
+        positions = (
+            [
+                PositionData(
+                    ticket=1,
+                    symbol=spec.symbol,
+                    side=str(sim["direction"]),  # type: ignore[arg-type]
+                    volume=float(sim["lots"]),
+                    price_open=float(sim["entry"]),
+                    sl=float(sim["sl"]),
+                    tp=float(sim["tp"]),
+                    time_ms=bar.time * 1000,
+                    profit=0.0,
+                    swap=0.0,
+                )
+            ]
+            if sim is not None
+            else []
+        )
         atr_value = outcome.atr
         direction = None
         entry_price = None
@@ -163,19 +216,46 @@ def _direct_decisions(
             sl_dist = sl_distance_from_atr(atr_value, cfg)
             sizing = evaluate_risk(
                 TradeIdea(sl_distance=sl_dist, price=entry_price, direction=direction),
-                equity=EQUITY,
+                equity=equity_now,
                 config=cfg,
                 spec=spec,
                 now=ts,
+                day_baseline=day_baseline,
+                peak_equity=peak,
+                positions=positions,
+                specs={spec.symbol: spec},
+                paused=False,
                 blocked_windows=(),
+                kelly_pct=kelly_pct,
+                drawdown_cooldown_until=cooldown_until,
             )
             if sizing.veto is None:
                 lots = sizing.lots
             else:
                 veto_gate = sizing.veto.gate
+                if veto_gate == "drawdown" and isinstance(
+                    sizing.veto.observed, (int, float)
+                ):
+                    cooldown_until = ts + timedelta(
+                        hours=float(cfg.get("coolingOffHours", 24))
+                    )
         flatten = should_flatten(ts, flat_time=FLAT_TIME)
 
         event = None
+        exit_mid = None
+
+        def _close_net(snapshot: dict[str, object], exit_level: float) -> float:
+            side = str(snapshot["direction"])
+            entry_fill = entry_fill_price(float(snapshot["entry"]), side, costs)  # type: ignore[arg-type]
+            exit_fill = exit_fill_price(exit_level, side, costs)  # type: ignore[arg-type]
+            gross = exit_fill - entry_fill
+            if side == "short":
+                gross = -gross
+            return (
+                gross * float(snapshot["lots"]) * spec.contract_size
+                - 2 * costs.commission_usd_per_side
+            )
+
         if sim is not None:
             sim_dir = sim["direction"]
             if sim_dir == "long":
@@ -193,9 +273,20 @@ def _direct_decisions(
                 stop = stop if stop is not None else float(sim["sl"])
                 sim = {**sim, "excursion": excursion, "sl": stop}
                 if bar.low <= stop:
-                    sim, event = None, "sl"
+                    pnl = _close_net(sim, stop)
+                    realized += pnl
+                    closed.append(
+                        KellyTrade(pnl=pnl, closed_at_ms=bar.time * 1000)
+                    )
+                    sim, event, exit_mid = None, "sl", stop
                 elif bar.high >= float(sim["tp"]):
-                    sim, event = None, "tp"
+                    target = float(sim["tp"])
+                    pnl = _close_net(sim, target)
+                    realized += pnl
+                    closed.append(
+                        KellyTrade(pnl=pnl, closed_at_ms=bar.time * 1000)
+                    )
+                    sim, event, exit_mid = None, "tp", target
             else:
                 excursion = min(float(sim["excursion"]), bar.low)
                 stop = compute_trailing_stop(
@@ -211,11 +302,25 @@ def _direct_decisions(
                 stop = stop if stop is not None else float(sim["sl"])
                 sim = {**sim, "excursion": excursion, "sl": stop}
                 if bar.high >= stop:
-                    sim, event = None, "sl"
+                    pnl = _close_net(sim, stop)
+                    realized += pnl
+                    closed.append(
+                        KellyTrade(pnl=pnl, closed_at_ms=bar.time * 1000)
+                    )
+                    sim, event, exit_mid = None, "sl", stop
                 elif bar.low <= float(sim["tp"]):
-                    sim, event = None, "tp"
+                    target = float(sim["tp"])
+                    pnl = _close_net(sim, target)
+                    realized += pnl
+                    closed.append(
+                        KellyTrade(pnl=pnl, closed_at_ms=bar.time * 1000)
+                    )
+                    sim, event, exit_mid = None, "tp", target
         if flatten and sim is not None and event is None:
-            sim, event = None, "flatten-close"
+            pnl = _close_net(sim, bar.close)
+            realized += pnl
+            closed.append(KellyTrade(pnl=pnl, closed_at_ms=bar.time * 1000))
+            sim, event, exit_mid = None, "flatten-close", bar.close
         if (
             sim is None
             and event is None
@@ -242,6 +347,14 @@ def _direct_decisions(
                 "excursion": entry_price,
             }
             event = "opened"
+        post_unreal = 0.0
+        if sim is not None:
+            post_diff = bar.close - float(sim["entry"])
+            if sim["direction"] == "short":
+                post_diff = -post_diff
+            post_unreal = post_diff * float(sim["lots"]) * spec.contract_size
+        prev_equity = EQUITY + realized + post_unreal
+        peak = max(peak, prev_equity)
         records.append(
             DecisionRecord(
                 bar_time=bar.time,
@@ -254,6 +367,8 @@ def _direct_decisions(
                 sim_event=event,
                 sim_open=sim is not None,
                 trailing_sl=float(sim["sl"]) if sim is not None else None,
+                exit_mid=exit_mid,
+                kelly_pct=kelly_pct,
             )
         )
     return records
