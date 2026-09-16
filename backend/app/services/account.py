@@ -1,13 +1,19 @@
 """Map MT5 account/position data plus runtime state onto the contract DTOs.
 
+Single source of truth (plan §5.7): this module owns no risk math. Aggregate
+open risk is :func:`app.risk.engine.open_risk_usd` (per-ticket stop distance,
+never netted); drawdown-pct and daily-P&L reuse the exact inputs/semantics the
+engine gates read — peak equity via :meth:`RuntimeStateService.drawdown_pct`
+(gate 3) and the UTC-day baseline (gate 2). Dependency direction is
+services → risk; nothing in ``app/risk/`` imports this module.
+
 Derivations (all documented on :meth:`AccountService.summarize`):
 
 * ``balance`` / ``equity`` come straight from :class:`AccountData`.
-* ``openRiskPct`` is the sum over open positions of
-  ``abs(entry - sl) * contract_size * lots / equity * 100``. A position with no
-  stop loss (``sl == 0``) contributes 0: an unprotected position has no defined
-  risk to count. A position whose symbol has no :class:`SymbolSpec` also
-  contributes 0, and a warning is logged so the missing spec is visible.
+* ``openRiskPct`` is ``open_risk_usd(positions, specs) / equity * 100``. A
+  position with no stop loss (``sl == 0``) contributes 0, as does a position
+  whose symbol has no :class:`SymbolSpec` (the latter logs a warning so the
+  missing spec stays visible — the engine itself skips silently).
 * ``dailyPnl`` is ``equity - dayBaseline``, or 0.0 before the first baseline.
 * ``drawdownPct`` comes from :class:`RuntimeStateService` (floored at 0).
 * ``dailyLossCapPct``, ``drawdownGatePct`` and ``openRiskCapPct`` are read from
@@ -20,6 +26,7 @@ from collections.abc import Mapping, Sequence
 from app.broker.base import AccountData, PositionData, SymbolSpec
 from app.db.models import AccountSummary, Position
 from app.logging_setup import log_extra
+from app.risk.engine import open_risk_usd
 from app.services.config_service import ConfigService
 from app.services.runtime_state import RuntimeStateService
 
@@ -41,31 +48,24 @@ class AccountService:
     ) -> AccountSummary:
         """Build an :class:`AccountSummary` from the broker snapshot and runtime state.
 
-        ``openRiskPct`` is the aggregate stop distance expressed as a percentage of
-        equity; positions without an SL or without a known spec contribute 0 (the
-        latter logs a warning). ``dailyPnl`` is measured against the runtime day
-        baseline, and the three gate percentages come from the current config.
+        ``openRiskPct`` delegates aggregation to ``open_risk_usd`` (per-ticket,
+        never netted; SL-less and unknown-spec positions contribute 0, the
+        latter logging a warning here). ``dailyPnl`` is measured against the
+        runtime day baseline — the same baseline the engine's daily-loss gate
+        reads — and drawdown flows from ``RuntimeStateService.drawdown_pct``,
+        the same peak-equity formula as the engine's drawdown gate. Gate
+        percentages come from the current config.
         """
         equity = account.equity
         open_risk_pct = 0.0
         if equity > 0:
             for position in positions:
-                if position.sl == 0:
-                    continue
-                spec = specs.get(position.symbol)
-                if spec is None:
+                if position.sl != 0 and position.symbol not in specs:
                     logger.warning(
                         "Missing symbol spec; position excluded from open risk",
                         extra=log_extra(symbol=position.symbol, ticket=position.ticket),
                     )
-                    continue
-                open_risk_pct += (
-                    abs(position.price_open - position.sl)
-                    * spec.contract_size
-                    * position.volume
-                    / equity
-                    * 100
-                )
+            open_risk_pct = open_risk_usd(positions, specs) / equity * 100
         baseline = self._runtime.day_baseline
         daily_pnl = 0.0 if baseline is None else equity - baseline
         cfg = await self._config.get()
