@@ -233,6 +233,44 @@ def test_drawdown_gate_trips_and_cools_down(monkeypatch: pytest.MonkeyPatch) -> 
     assert decisions[5].sim_event is None
 
 
+def test_open_risk_gate_vetoes_second_setup_on_backtest_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_always_long(monkeypatch, atr=2.0)
+    # SL 3.0 -> ~999 USD risk per setup (~1% of 100k). Cap 1.5% lets the
+    # first open through but vetoes the next setup while it is still open
+    # (aggregate ~2% > 1.5%). Veto can only arise from the wired
+    # positions+specs threading in GoldStrategy._on_bar.
+    cfg = _cfg(openRiskCapPct=1.5)
+    monday = MON_12H
+    m15 = [
+        _bar(monday, 2000.0, 2000.5, 1999.5, 2000.0),  # open @2000, SL 1997
+        _bar(monday + 900, 2000.0, 2000.5, 1999.5, 2000.0),  # setup while open
+    ]
+    decisions = _run_strategy(m15, cfg)
+    assert decisions[0].sim_event == "opened"
+    assert decisions[0].veto_gate is None
+    halted = decisions[1]
+    assert halted.sim_event is None
+    assert halted.veto_gate == "open_risk"
+    assert halted.sim_open is True
+    assert [d for d in decisions if d.sim_event == "opened"] == [decisions[0]]
+
+
+def test_max_notional_gate_vetoes_on_backtest_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_always_long(monkeypatch, atr=2.0)
+    # Even the floored minimum (0.01 lots @2000 x 100 = 2% of 100k) breaches
+    # a 1% cap, so the very first setup vetoes via gate 6 on the wired path.
+    cfg = _cfg(maxPositionPct=1.0)
+    m15 = [_bar(MON_12H, 2000.0, 2000.5, 1999.5, 2000.0)]
+    decisions = _run_strategy(m15, cfg)
+    assert decisions[0].sim_event is None
+    assert decisions[0].veto_gate == "max_notional"
+    assert decisions[0].sim_open is False
+
+
 # ---------------------------------------------------------------------------
 # 3. Session windows gate entries; timeframes validate loudly
 # ---------------------------------------------------------------------------
