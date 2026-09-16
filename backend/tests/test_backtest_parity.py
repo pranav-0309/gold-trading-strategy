@@ -356,6 +356,9 @@ def test_backtrader_imports_are_isolated_to_adapter_and_strategy() -> None:
     backend = pathlib.Path(__file__).resolve().parent.parent
     offenders = []
     for path in (backend / "app").rglob("*.py"):
+        # Plan §4 hard rule: only adapter.py (Cerebro bootstrap) and
+        # bt_strategy.py (the strategy class) may import backtrader. The
+        # runner drives runs through adapter.run_cerebro, never directly.
         if path.name in ("adapter.py", "bt_strategy.py"):
             continue
         for line in path.read_text(encoding="utf-8").splitlines():

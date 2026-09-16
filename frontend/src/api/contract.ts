@@ -254,7 +254,9 @@ export interface EquityPoint {
 export interface BacktestRun {
   id: string;
   params: BacktestParams;
-  status: 'queued' | 'running' | 'complete' | 'cancelled';
+  status: 'queued' | 'running' | 'complete' | 'cancelled' | 'failed';
+  /** Present when status is 'failed' (additive Phase 3 extension). */
+  error?: { code: string; message: string };
   /** 0..1 — progress of the run. */
   progress: number;
   /** Unix ms. */

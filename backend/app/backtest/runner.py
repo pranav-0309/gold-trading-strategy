@@ -1,0 +1,879 @@
+"""Backtest job lifecycle: validate → load bars → run → persist (plan §9).
+
+Owns the ``queued → running → complete | failed | cancelled`` lifecycle over
+the ``backtest_runs`` collection (see :mod:`app.backtest.repository`) with at
+most **one active run** — a second ``start`` while one is queued/running
+raises :class:`ConcurrencyBusy` (the routes layer maps it to 409).
+
+Execution model: asyncio in-process background tasks (no Celery). ``start``
+validates, persists the ``queued`` run, and returns its id immediately; a
+worker coroutine loads bars and runs Cerebro inside ``asyncio.to_thread`` so
+the event loop stays responsive. Progress (0..1) is recorded as bars are
+consumed via a Backtrader analyzer hook; setting the cancel flag makes the
+hook abort the run at the next bar, keeping partial progress and partial
+outputs.
+
+Backtrader note: this module never imports backtrader (plan §4 hard rule —
+only ``adapter.py`` and ``bt_strategy.py`` may). Cerebro is driven through
+:func:`app.backtest.adapter.run_cerebro` inside ``asyncio.to_thread``; the
+progress/cancel bridge here is plain asyncio with no engine dependency.
+Detector, risk, cost, and stats logic live in the shared pure modules. No
+MT5 is ever touched: bars come from ``ticks_ohlc`` through
+:class:`~app.db.repositories.OhlcRepository`.
+
+Per-run economics: Cerebro runs the record-only path (``trade_enabled=False``,
+the parity-pinned mode — no broker orders, so margin/cash never binds) and
+the runner derives the books from the sizing decisions: entries at the
+trigger close, exits at the stop/target level (bar close for weekend-flatten),
+each side worsened by :mod:`app.backtest.costs`. Sizing uses the fixed run
+``equity`` (no compounding — the same fixed input the strategy sizes on);
+the equity curve marks open positions at each bar close. Reported trades are
+enriched with ``riskInputs`` (equity-at-entry, ATR recomputed with the same
+``indicators.atr`` call the detector used, SL distance, lots from the sizing
+decision, configured Kelly fraction) and never carry ``agentRunId``.
+``sl``/``tp`` are the idea's levels — the strategy enforces stops on
+closed-bar extremes, not resting orders. Curves are downsampled to
+``max_points``. Cancelled runs re-run the consumed prefix (same code path)
+so partial curves and trades stay exact.
+
+Public API for the routes layer (Wave 4b)::
+
+    runner = BacktestRunner(db)
+    run_id = await runner.start(BacktestParams(...))   # ConcurrencyBusy → 409
+    run = await runner.get(run_id)                     # BacktestNotFoundError → 404
+    history = await runner.list_runs()                 # newest-first summaries
+    run = await runner.cancel(run_id)                  # BacktestStateError → 409
+
+Error mapping: ``BacktestParams``/pydantic failures and
+:class:`BacktestValidationError` → 422; :class:`ConcurrencyBusy` and
+:class:`BacktestStateError` → 409; :class:`BacktestNotFoundError` → 404.
+Failed runs persist ``error: {code, message}`` with codes ``NO_BARS``,
+``INSUFFICIENT_HISTORY``, ``VALIDATION``, or ``INTERNAL``.
+"""
+
+# ruff: noqa: N815 - field names are camelCase to match the frontend contract
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from statistics import median
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, Field
+
+from app.backtest.adapter import run_cerebro
+from app.backtest.bt_strategy import DecisionRecord
+from app.backtest.costs import (
+    CostConfig,
+    Direction,
+    entry_fill_price,
+    exit_fill_price,
+    round_trip_usd_cost,
+)
+from app.backtest.repository import BacktestRunDoc, BacktestRunRepository
+from app.backtest.stats import classify_trade, compute_stats, downsample_curve
+from app.broker.base import Bar, SymbolSpec
+from app.db.client import MongoDatabase
+from app.db.models import DEFAULT_RISK_CONFIG
+from app.db.repositories import OhlcRepository
+from app.risk.engine import sl_distance_from_atr, tp_distance
+from app.risk.session import BlockedWindow
+from app.strategy import indicators
+from app.strategy.params import StrategyParams
+
+TradingSession = Literal["asian", "london", "newyork", "rollover"]
+BacktestTimeframe = Literal["M5", "M15", "H1", "H4"]
+
+DEFAULT_SYMBOL = "XAUUSD-VIP"
+DEFAULT_EQUITY = 100_000.0
+DEFAULT_MAX_POINTS = 2000
+LOAD_LIMIT = 500_000
+
+#: Risk-config base for runs: the formal ``RiskConfig`` defaults (plan §11)
+#: plus the runner-only ``sundayReopenGMT`` interim key. The engine reads
+#: these defensively; ``BacktestParams`` fields and per-run
+#: ``risk_overrides`` win over the values below.
+RISK_DEFAULTS: dict[str, Any] = {
+    **DEFAULT_RISK_CONFIG.model_dump(by_alias=True),
+    "sundayReopenGMT": "22:05",
+}
+
+
+class ConcurrencyBusy(Exception):  # noqa: N818 - name fixed by the runner/routes contract
+    """A second run was started while one is queued/running (→ HTTP 409)."""
+
+
+class BacktestValidationError(ValueError):
+    """Run inputs failed semantic validation (→ HTTP 422)."""
+
+
+class BacktestNotFoundError(Exception):
+    """Unknown run id (→ HTTP 404)."""
+
+
+class BacktestStateError(Exception):
+    """The run is terminal and immutable, so cancel is refused (→ HTTP 409)."""
+
+
+class _CancelRun(Exception):  # noqa: N818 - private control-flow signal, never crosses layers
+    """Raised from the analyzer hook to abort a cancelled run at the next bar."""
+
+
+class _RunFailed(Exception):  # noqa: N818 - private carrier for failure code + message
+    """A worker failure with the persisted ``error`` code and message."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class BacktestParams(BaseModel):
+    """Runner input: the frontend ``BacktestParams`` contract fields verbatim."""
+
+    riskPct: float = Field(ge=0, le=100)
+    kellyFraction: float = Field(ge=0, le=1)
+    sessionWindows: list[TradingSession] = Field(min_length=1)
+    biasTimeframe: BacktestTimeframe
+    entryTimeframe: BacktestTimeframe
+    trailingStop: bool
+    dateFrom: str
+    dateTo: str
+    atrPeriod: int = Field(ge=1)
+
+
+class BlockedWindowInput(BaseModel):
+    """One explicit no-trade window (the Phase 4 news seam, manual for now)."""
+
+    start: datetime
+    end: datetime
+    reason: str = Field(min_length=1)
+
+
+def default_gold_spec() -> SymbolSpec:
+    """Fallback XAUUSD-VIP contract metadata when the caller passes no spec.
+
+    ESTIMATES for backtest plumbing (contract size is the broker fact that
+    matters: 1.0 lot = 100 oz). Live parity must pass the real spec read from
+    the broker; the runner never calls MT5 itself.
+    """
+    return SymbolSpec(
+        symbol=DEFAULT_SYMBOL,
+        digits=2,
+        point=0.01,
+        contract_size=100.0,
+        tick_value=1.0,
+        volume_min=0.01,
+        volume_step=0.01,
+        visible=True,
+    )
+
+
+def session_for_timestamp(epoch_ms: int) -> TradingSession:
+    """Map a UTC timestamp to the contract ``TradingSession`` (GMT estimate).
+
+    Rollover 21:00–22:00 GMT is its own session; overnight 22:00–08:00 counts
+    as Asian. Boundaries are estimates for trade labelling, not gate logic.
+    """
+    moment = datetime.fromtimestamp(epoch_ms / 1000, tz=UTC)
+    mins = moment.hour * 60 + moment.minute
+    if 21 * 60 <= mins < 22 * 60:
+        return "rollover"
+    if mins >= 22 * 60 or mins < 8 * 60:
+        return "asian"
+    if mins < 13 * 60:
+        return "london"
+    return "newyork"
+
+
+def _now_ms() -> int:
+    return int(datetime.now(tz=UTC).timestamp() * 1000)
+
+
+def _parse_iso(value: str, *, end_of_day: bool) -> int:
+    """Parse an ISO date/datetime string to UTC epoch seconds.
+
+    Date-only values mean UTC midnight (plus 23:59:59 when ``end_of_day``);
+    naive datetimes are assumed UTC; aware ones are converted.
+    """
+    text = value.strip()
+    if not text:
+        raise BacktestValidationError("date must not be empty")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise BacktestValidationError(f"invalid ISO date: {value!r}") from exc
+    parsed = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    epoch = int(parsed.timestamp())
+    if end_of_day and len(text) == 10 and "T" not in text:
+        epoch += 86399
+    return epoch
+
+
+def _parse_range(date_from: str, date_to: str) -> tuple[int, int]:
+    """Validate the run window; raises :class:`BacktestValidationError`."""
+    start = _parse_iso(date_from, end_of_day=False)
+    end = _parse_iso(date_to, end_of_day=True)
+    if start > end:
+        raise BacktestValidationError(f"dateFrom {date_from!r} is after dateTo {date_to!r}")
+    return start, end
+
+
+def _flat_hhmm(value: Any) -> str:
+    """Extract ``HH:MM`` from ``weekendFlatTimeGMT`` (``"21:45"`` or ``"21:45 Friday"``)."""
+    token = str(value).split()[0] if str(value).split() else ""
+    try:
+        hours, minutes = token.split(":")
+        hour, minute = int(hours), int(minutes)
+    except (ValueError, AttributeError) as exc:
+        raise BacktestValidationError(f"invalid weekendFlatTimeGMT: {value!r}") from exc
+    if len(token.split(":")) != 2 or not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        raise BacktestValidationError(f"invalid weekendFlatTimeGMT: {value!r}")
+    return f"{hour:02d}:{minute:02d}"
+
+
+@dataclass(slots=True)
+class _OpenSim:
+    """One open simulated position in the runner's ledger walk."""
+
+    direction: Direction
+    lots: float
+    entry_mid: float
+    sl_dist: float
+    entry_ms: int
+
+
+def _as_direction(value: str | None) -> Direction | None:
+    """Narrow a decision's setup direction to the cost-model ``Direction``."""
+    if value == "long":
+        return "long"
+    if value == "short":
+        return "short"
+    return None
+
+
+@dataclass(slots=True)
+class _RunRequest:
+    """Immutable worker inputs resolved once by :meth:`BacktestRunner.start`."""
+
+    run_id: str
+    symbol: str
+    equity: float
+    spec: SymbolSpec
+    costs: CostConfig
+    strategy_params: StrategyParams
+    risk_config: dict[str, Any]
+    blocked: tuple[BlockedWindow, ...] = ()
+    flat_time: str = "21:45"
+    bar_delay_s: float = 0.0
+
+
+@dataclass(slots=True)
+class _SyncResult:
+    """What the Cerebro thread hands back: sizing decisions + bars consumed."""
+
+    decisions: list[DecisionRecord]
+    consumed: int
+
+
+class _ThreadHook:
+    """Thread-safe progress/cancel bridge between the analyzer and the worker.
+
+    Called once per consumed bar from the Backtrader thread: persists progress
+    (throttled to whole-percent changes) via ``run_coroutine_threadsafe`` and
+    raises :class:`_CancelRun` once :meth:`BacktestRunner.cancel` flags the run.
+    """
+
+    def __init__(
+        self,
+        *,
+        total: int,
+        loop: asyncio.AbstractEventLoop,
+        repo: BacktestRunRepository,
+        run_id: str,
+        flags: dict[str, bool],
+        bar_delay_s: float,
+    ) -> None:
+        self._total = max(1, total)
+        self._loop = loop
+        self._repo = repo
+        self._run_id = run_id
+        self._flags = flags
+        self._bar_delay_s = bar_delay_s
+        self.count = 0
+        self._last_pct = -1
+        self._pending: list[Any] = []
+
+    def __call__(self) -> None:
+        if self._bar_delay_s > 0:
+            time.sleep(self._bar_delay_s)
+        self.count += 1
+        frac = self.count / self._total
+        pct = int(frac * 100)
+        if pct > self._last_pct:
+            self._last_pct = pct
+            future = asyncio.run_coroutine_threadsafe(
+                self._repo.update_progress(self._run_id, frac), self._loop
+            )
+            self._pending.append(future)
+        if self._flags.get(self._run_id):
+            raise _CancelRun(f"run {self._run_id} cancelled at bar {self.count}")
+
+    async def drain(self) -> None:
+        """Await the outstanding progress writes, swallowing their errors."""
+        for future in self._pending:
+            with contextlib.suppress(Exception):
+                await asyncio.wrap_future(future)
+        self._pending.clear()
+
+
+def _execute_cerebro(
+    req: _RunRequest,
+    m15: list[Bar],
+    h1: list[Bar],
+    h4: list[Bar],
+    hook: _ThreadHook | None,
+) -> _SyncResult:
+    """Run Cerebro synchronously (always called inside ``asyncio.to_thread``).
+
+    Record-only mode: the strategy steps the shared detector + risk engine
+    and records sizing decisions; the runner derives the books from those
+    decisions (see :func:`_simulate`) instead of broker fills. The engine
+    itself is driven by :func:`app.backtest.adapter.run_cerebro` — this
+    module holds no Backtrader reference.
+    """
+    decisions = run_cerebro(
+        m15,
+        h1,
+        h4,
+        strategy_params=req.strategy_params,
+        risk_config=req.risk_config,
+        spec=req.spec,
+        equity=req.equity,
+        blocked_windows=req.blocked,
+        flat_time=req.flat_time,
+        trailing_enabled=bool(req.risk_config.get("trailingStopEnabled", False)),
+        atr_trail_multiplier=float(req.risk_config.get("atrTrailMultiplier", 2.0)),
+        break_even_buffer_points=float(req.risk_config.get("breakEvenBufferPoints", 10.0)),
+        trade_enabled=False,
+        hook=hook,
+    )
+    consumed = hook.count if hook is not None else len(m15)
+    return _SyncResult(decisions=decisions, consumed=consumed)
+
+
+def _atr_at(entry_s: int, m15: list[Bar], sparams: StrategyParams) -> float:
+    """Recompute the detector's ATR-at-trigger for the entry bar (exact).
+
+    Same function, same window (bars at or before the entry bar), same
+    ``atr_period`` — so this equals the ATR the strategy sized on.
+    """
+    window = [b for b in m15 if b.time <= entry_s]
+    if len(window) < sparams.atr_period:
+        return 0.0
+    return indicators.atr(window, sparams.atr_period)[-1]
+
+
+def _simulate(
+    decisions: list[DecisionRecord],
+    m15: list[Bar],
+    sparams: StrategyParams,
+    risk_config: dict[str, Any],
+    costs: CostConfig,
+    equity: float,
+    spec: SymbolSpec,
+) -> tuple[list[dict[str, Any]], list[float]]:
+    """Walk sizing decisions into contract trades + per-bar equity values.
+
+    Mirrors the strategy's open/close pairing by construction (one ``opened``
+    per flat stretch, one ``sl``/``tp``/``flatten-close`` per close): entries
+    at the trigger close, exits at the stop/target level (bar close for
+    weekend-flatten), both worsened by the cost model. Equity marks open
+    positions at each bar close; a position still open at the last bar stays
+    out of the trade list while its unrealized value flows into the curve.
+    """
+    by_time = {d.bar_time: d for d in decisions}
+    kelly_fraction = float(risk_config.get("kellyFraction", 0.25))
+    commission = costs.commission_usd_per_side
+    trades: list[dict[str, Any]] = []
+    equity_values: list[float] = []
+    realized = 0.0
+    open_pos: _OpenSim | None = None
+    for bar in m15:
+        decision = by_time.get(bar.time)
+        if (
+            open_pos is not None
+            and decision is not None
+            and decision.sim_event in ("sl", "tp", "flatten-close")
+        ):
+            if decision.sim_event == "sl":
+                exit_mid = (
+                    open_pos.entry_mid - open_pos.sl_dist
+                    if open_pos.direction == "long"
+                    else open_pos.entry_mid + open_pos.sl_dist
+                )
+            elif decision.sim_event == "tp":
+                tp_dist = tp_distance(open_pos.sl_dist, risk_config)
+                exit_mid = (
+                    open_pos.entry_mid + tp_dist
+                    if open_pos.direction == "long"
+                    else open_pos.entry_mid - tp_dist
+                )
+            else:
+                exit_mid = bar.close
+            entry_fill = entry_fill_price(open_pos.entry_mid, open_pos.direction, costs)
+            exit_fill = exit_fill_price(exit_mid, open_pos.direction, costs)
+            if open_pos.direction == "long":
+                stop = open_pos.entry_mid - open_pos.sl_dist
+                target = open_pos.entry_mid + tp_distance(open_pos.sl_dist, risk_config)
+            else:
+                stop = open_pos.entry_mid + open_pos.sl_dist
+                target = open_pos.entry_mid - tp_distance(open_pos.sl_dist, risk_config)
+            notional = open_pos.lots * spec.contract_size
+            gross = exit_fill - entry_fill
+            if open_pos.direction == "short":
+                gross = -gross
+            pnl_net = gross * notional - 2 * commission
+            risk_usd = open_pos.lots * open_pos.sl_dist * spec.contract_size
+            window = [b for b in m15 if open_pos.entry_ms // 1000 <= b.time <= bar.time]
+            if window:
+                if open_pos.direction == "long":
+                    mfe = max(0.0, max(b.high for b in window) - open_pos.entry_mid)
+                    mae = max(0.0, open_pos.entry_mid - min(b.low for b in window))
+                else:
+                    mfe = max(0.0, open_pos.entry_mid - min(b.low for b in window))
+                    mae = max(0.0, max(b.high for b in window) - open_pos.entry_mid)
+                mfe, mae = mfe * notional, mae * notional
+            else:
+                mfe, mae = 0.0, 0.0
+            trades.append(
+                {
+                    "id": uuid4().hex,
+                    "direction": open_pos.direction,
+                    "lots": open_pos.lots,
+                "entry": entry_fill,
+                "exit": exit_fill,
+                "sl": stop,
+                "tp": target,
+                    "openedAt": open_pos.entry_ms,
+                    "closedAt": bar.time * 1000,
+                    "pnl": pnl_net,
+                    "rMultiple": pnl_net / risk_usd if risk_usd > 0 else 0.0,
+                    "outcome": classify_trade(pnl_net, round_trip_usd_cost(open_pos.lots, costs)),
+                    "session": session_for_timestamp(open_pos.entry_ms),
+                    "mfe": mfe,
+                    "mae": mae,
+                    "riskInputs": {
+                        "equityAtEntry": equity,
+                        "atr": _atr_at(open_pos.entry_ms // 1000, m15, sparams),
+                        "slDistance": open_pos.sl_dist,
+                        "lots": open_pos.lots,
+                        "kellyFraction": kelly_fraction,
+                    },
+                }
+            )
+            realized += pnl_net
+            open_pos = None
+        direction = _as_direction(decision.setup_direction) if decision is not None else None
+        if (
+            open_pos is None
+            and decision is not None
+            and decision.sim_event == "opened"
+            and direction is not None
+            and decision.lots > 0
+        ):
+            open_pos = _OpenSim(
+                direction=direction,
+                lots=decision.lots,
+                entry_mid=bar.close,
+                sl_dist=sl_distance_from_atr(_atr_at(bar.time, m15, sparams), risk_config),
+                entry_ms=bar.time * 1000,
+            )
+        unreal = 0.0
+        if open_pos is not None and spec.contract_size > 0:
+            diff = bar.close - open_pos.entry_mid
+            if open_pos.direction == "short":
+                diff = -diff
+            unreal = diff * open_pos.lots * spec.contract_size
+        equity_values.append(equity + realized + unreal)
+    return trades, equity_values
+
+
+def _build_curves(
+    times_s: list[int], values: list[float], max_points: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build equity + drawdown curves; both share the downsampled time grid."""
+    points: list[dict[str, Any]] = []
+    peak = 0.0
+    for stamp, value in zip(times_s, values, strict=True):
+        peak = max(peak, value)
+        drawdown = (peak - value) / peak * 100.0 if peak > 0 else 0.0
+        points.append({"t": stamp, "equity": value, "drawdownPct": drawdown})
+    downsampled = downsample_curve(points, max_points)
+    return downsampled, [dict(point) for point in downsampled]
+
+
+def _shape_full(doc: BacktestRunDoc) -> dict[str, Any]:
+    """Render a stored run as the contract ``BacktestRun`` (+ additive ``error``)."""
+    return doc.model_dump(by_alias=True)
+
+
+def _shape_summary(doc: BacktestRunDoc) -> dict[str, Any]:
+    """Render a list-view run: stats + params, curves/trades omitted for weight."""
+    payload = _shape_full(doc)
+    payload.pop("equityCurve", None)
+    payload.pop("drawdownCurve", None)
+    payload.pop("trades", None)
+    return payload
+
+
+@dataclass(slots=True)
+class _SeededBars:
+    m15: list[Bar] = field(default_factory=list)
+    h1: list[Bar] = field(default_factory=list)
+    h4: list[Bar] = field(default_factory=list)
+
+
+class BacktestRunner:
+    """In-process backtest job runner (plan §9). See the module docstring."""
+
+    def __init__(self, db: MongoDatabase, *, max_points: int = DEFAULT_MAX_POINTS) -> None:
+        if max_points < 2:
+            raise ValueError("max_points must be at least 2")
+        self._ohlc = OhlcRepository(db)
+        self._runs = BacktestRunRepository(db)
+        self._max_points = max_points
+        self._lock = asyncio.Lock()
+        self._cancel_flags: dict[str, bool] = {}
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+
+    async def start(
+        self,
+        params: BacktestParams | dict[str, Any],
+        *,
+        symbol: str = DEFAULT_SYMBOL,
+        equity: float = DEFAULT_EQUITY,
+        spec: SymbolSpec | None = None,
+        costs: CostConfig | None = None,
+        blocked_windows: list[BlockedWindowInput] | None = None,
+        risk_overrides: dict[str, Any] | None = None,
+        strategy_params: StrategyParams | None = None,
+        bar_delay_s: float = 0.0,
+    ) -> str:
+        """Validate, persist the ``queued`` run, and launch its worker. Returns the run id.
+
+        ``BacktestParams`` fields are the contract verbatim; ``atrPeriod``
+        flows into the ``StrategyParams`` sidecar unless ``strategy_params``
+        is passed explicitly. ``bar_delay_s`` paces the run per bar (a
+        cooperative-cancellation and test aid).
+        """
+        if isinstance(params, BacktestParams):
+            validated = params
+        else:
+            validated = BacktestParams.model_validate(params)
+        _parse_range(validated.dateFrom, validated.dateTo)
+        if equity <= 0:
+            raise BacktestValidationError(f"equity must be > 0, got {equity}")
+        if bar_delay_s < 0:
+            raise BacktestValidationError(f"bar_delay_s must be >= 0, got {bar_delay_s}")
+        resolved_spec = spec if spec is not None else default_gold_spec()
+        resolved_costs = costs if costs is not None else CostConfig()
+        if validated.atrPeriod != StrategyParams().atr_period and strategy_params is None:
+            resolved_sparams = StrategyParams(atr_period=validated.atrPeriod)
+        else:
+            resolved_sparams = strategy_params if strategy_params is not None else StrategyParams()
+        risk_config: dict[str, Any] = dict(RISK_DEFAULTS)
+        risk_config.update(
+            {
+                "riskPerTradePct": validated.riskPct,
+                "kellyFraction": validated.kellyFraction,
+                "trailingStopEnabled": validated.trailingStop,
+                "atrPeriod": validated.atrPeriod,
+            }
+        )
+        if risk_overrides:
+            risk_config.update(risk_overrides)
+        flat_time = _flat_hhmm(risk_config.get("weekendFlatTimeGMT", "21:45"))
+        blocked_inputs = blocked_windows or []
+        blocked: list[BlockedWindow] = []
+        persisted_windows: list[dict[str, Any]] = []
+        for window in blocked_inputs:
+            start = window.start if window.start.tzinfo else window.start.replace(tzinfo=UTC)
+            end = window.end if window.end.tzinfo else window.end.replace(tzinfo=UTC)
+            start_utc = start.astimezone(UTC)
+            end_utc = end.astimezone(UTC)
+            if start_utc > end_utc:
+                raise BacktestValidationError(
+                    f"blocked window {window.reason!r} starts after it ends"
+                )
+            blocked.append(BlockedWindow(start=start_utc, end=end_utc, reason=window.reason))
+            persisted_windows.append(
+                {
+                    "start": start_utc.isoformat(),
+                    "end": end_utc.isoformat(),
+                    "reason": window.reason,
+                }
+            )
+        run_id = uuid4().hex
+        doc = BacktestRunDoc(
+            id=run_id,
+            params=validated.model_dump(by_alias=True),
+            strategyParams={
+                "version": resolved_sparams.version,
+                "emaFast": resolved_sparams.ema_fast,
+                "emaSlow": resolved_sparams.ema_slow,
+                "emaMinSeparationAtr": resolved_sparams.ema_min_separation_atr,
+                "rsiPeriod": resolved_sparams.rsi_period,
+                "rsiLongMin": resolved_sparams.rsi_long_min,
+                "rsiLongMax": resolved_sparams.rsi_long_max,
+                "rsiShortMin": resolved_sparams.rsi_short_min,
+                "rsiShortMax": resolved_sparams.rsi_short_max,
+                "levelLookback": resolved_sparams.level_lookback,
+                "roundStep": resolved_sparams.round_step,
+                "levelTouchAtr": resolved_sparams.level_touch_atr,
+                "wickFraction": resolved_sparams.wick_fraction,
+                "atrPeriod": resolved_sparams.atr_period,
+                "atrSlMultiplier": resolved_sparams.atr_sl_multiplier,
+                "riskReward": resolved_sparams.risk_reward,
+            },
+            costs={
+                "spreadUsd": resolved_costs.spread_usd,
+                "slippageUsdPerSide": resolved_costs.slippage_usd_per_side,
+                "commissionUsdPerSide": resolved_costs.commission_usd_per_side,
+            },
+            blockedWindows=persisted_windows,
+            provenance={},
+            status="queued",
+            progress=0.0,
+            startedAt=_now_ms(),
+        )
+        async with self._lock:
+            if await self._runs.has_active():
+                raise ConcurrencyBusy("another backtest run is already queued or running")
+            await self._runs.insert_queued(doc)
+        req = _RunRequest(
+            run_id=run_id,
+            symbol=symbol,
+            equity=equity,
+            spec=resolved_spec,
+            costs=resolved_costs,
+            strategy_params=resolved_sparams,
+            risk_config=risk_config,
+            blocked=tuple(blocked),
+            flat_time=flat_time,
+            bar_delay_s=bar_delay_s,
+        )
+        self._tasks[run_id] = asyncio.create_task(self._execute(req, validated))
+        return run_id
+
+    async def get(self, run_id: str) -> dict[str, Any]:
+        """Return the full contract-shaped run; raises :class:`BacktestNotFoundError`."""
+        doc = await self._runs.get(run_id)
+        if doc is None:
+            raise BacktestNotFoundError(f"unknown backtest run: {run_id!r}")
+        return _shape_full(doc)
+
+    async def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return newest-first run summaries (curves/trades omitted)."""
+        return [_shape_summary(doc) for doc in await self._runs.list_recent(limit)]
+
+    async def cancel(self, run_id: str) -> dict[str, Any]:
+        """Cancel a queued/running run; terminal runs raise :class:`BacktestStateError`."""
+        doc = await self._runs.get(run_id)
+        if doc is None:
+            raise BacktestNotFoundError(f"unknown backtest run: {run_id!r}")
+        if doc.status in ("complete", "failed", "cancelled"):
+            raise BacktestStateError(f"run {run_id!r} is {doc.status}, immutable")
+        self._cancel_flags[run_id] = True
+        if doc.status == "queued":
+            await self._runs.set_cancelled(
+                run_id,
+                finished_at_ms=_now_ms(),
+                progress=doc.progress,
+                equity_curve=[],
+                drawdown_curve=[],
+                trades=[],
+            )
+        return await self.get(run_id)
+
+    async def wait_for(self, run_id: str, timeout_s: float = 60.0) -> dict[str, Any]:
+        """Poll until the run reaches a terminal status; raises ``TimeoutError``."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            payload = await self.get(run_id)
+            if payload["status"] in ("complete", "failed", "cancelled"):
+                return payload
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"run {run_id!r} did not finish within {timeout_s}s")
+            await asyncio.sleep(0.05)
+
+    async def _load_bars(self, symbol: str, start_s: int, end_s: int) -> _SeededBars:
+        """Read the H4/H1/M15 windows from ``ticks_ohlc`` (never MT5)."""
+        return _SeededBars(
+            m15=await self._ohlc.get_range(symbol, "M15", start_s, end_s, limit=LOAD_LIMIT),
+            h1=await self._ohlc.get_range(symbol, "H1", start_s, end_s, limit=LOAD_LIMIT),
+            h4=await self._ohlc.get_range(symbol, "H4", start_s, end_s, limit=LOAD_LIMIT),
+        )
+
+    @staticmethod
+    def _provenance(symbol: str, bars: _SeededBars) -> dict[str, Any]:
+        """Bar counts + max bar time per timeframe + history date range."""
+        stamps = [b.time for b in (*bars.m15, *bars.h1, *bars.h4)]
+
+        def _frame(series: list[Bar]) -> dict[str, Any]:
+            return {
+                "count": len(series),
+                "maxTime": max((b.time for b in series), default=None),
+            }
+
+        return {
+            "symbol": symbol,
+            "timeframes": {"M15": _frame(bars.m15), "H1": _frame(bars.h1), "H4": _frame(bars.h4)},
+            "historyFrom": min(stamps) if stamps else None,
+            "historyTo": max(stamps) if stamps else None,
+        }
+
+    async def _execute(self, req: _RunRequest, params: BacktestParams) -> None:
+        """Worker: load bars → run Cerebro in a thread → persist the outcome."""
+        try:
+            if not await self._runs.mark_running(req.run_id):
+                return  # cancelled while queued
+            start_s, end_s = _parse_range(params.dateFrom, params.dateTo)
+            bars = await self._load_bars(req.symbol, start_s, end_s)
+            await self._runs.set_provenance(req.run_id, self._provenance(req.symbol, bars))
+            if not bars.m15:
+                raise _RunFailed("NO_BARS", f"no M15 bars for {req.symbol} in range")
+            if not bars.h1 or not bars.h4:
+                raise _RunFailed(
+                    "INSUFFICIENT_HISTORY",
+                    f"need H1+H4 context for {req.symbol} in range "
+                    f"(H1={len(bars.h1)}, H4={len(bars.h4)})",
+                )
+            loop = asyncio.get_running_loop()
+            hook = _ThreadHook(
+                total=len(bars.m15),
+                loop=loop,
+                repo=self._runs,
+                run_id=req.run_id,
+                flags=self._cancel_flags,
+                bar_delay_s=req.bar_delay_s,
+            )
+            try:
+                result = await asyncio.to_thread(
+                    _execute_cerebro, req, bars.m15, bars.h1, bars.h4, hook
+                )
+            except _CancelRun:
+                await hook.drain()
+                await self._persist_cancelled(req, hook.count, bars)
+                return
+            await hook.drain()
+            await self._persist_complete(req, result, bars)
+        except _RunFailed as exc:
+            await self._runs.set_failed(
+                req.run_id, finished_at_ms=_now_ms(), code=exc.code, message=exc.message
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # worker must never die silently: persist + keep serving
+            await self._runs.set_failed(
+                req.run_id,
+                finished_at_ms=_now_ms(),
+                code="INTERNAL",
+                message=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            self._tasks.pop(req.run_id, None)
+            self._cancel_flags.pop(req.run_id, None)
+
+    async def _persist_complete(
+        self, req: _RunRequest, result: _SyncResult, bars: _SeededBars
+    ) -> None:
+        """Shape the Cerebro outcome into the contract run and persist it."""
+        trades, equity_values = _simulate(
+            result.decisions,
+            bars.m15,
+            req.strategy_params,
+            req.risk_config,
+            req.costs,
+            req.equity,
+            req.spec,
+        )
+        times_s = [b.time for b in bars.m15[: len(equity_values)]]
+        equity_curve, drawdown_curve = _build_curves(times_s, equity_values, self._max_points)
+        ref_lots = float(median([t["lots"] for t in trades])) if trades else 1.0
+        stats = compute_stats(
+            equity_values,
+            [t["pnl"] for t in trades],
+            round_trip_usd_cost(ref_lots, req.costs),
+        ).to_contract_dict()
+        await self._runs.set_complete(
+            req.run_id,
+            finished_at_ms=_now_ms(),
+            stats={k: v for k, v in stats.items()},
+            equity_curve=equity_curve,
+            drawdown_curve=drawdown_curve,
+            trades=trades,
+        )
+
+    async def _persist_cancelled(
+        self, req: _RunRequest, consumed: int, bars: _SeededBars
+    ) -> None:
+        """Persist a cancelled run with partial progress, curves, and trades.
+
+        Re-runs the consumed prefix through the same code path (no cancel
+        flag, no pacing) so partials stay exact; an empty or context-free
+        prefix persists empty outputs with the partial progress.
+        """
+        clamped = min(max(0, consumed), len(bars.m15))
+        trades: list[dict[str, Any]] = []
+        equity_values: list[float] = []
+        if clamped > 0:
+            prefix_m15 = bars.m15[:clamped]
+            cutoff = prefix_m15[-1].time
+            prefix_h1 = [b for b in bars.h1 if b.time <= cutoff]
+            prefix_h4 = [b for b in bars.h4 if b.time <= cutoff]
+            if prefix_h1 and prefix_h4:
+                partial = await asyncio.to_thread(
+                    _execute_cerebro, req, prefix_m15, prefix_h1, prefix_h4, None
+                )
+                trades, equity_values = _simulate(
+                    partial.decisions,
+                    prefix_m15,
+                    req.strategy_params,
+                    req.risk_config,
+                    req.costs,
+                    req.equity,
+                    req.spec,
+                )
+        times_s = [b.time for b in bars.m15[: len(equity_values)]]
+        equity_curve, drawdown_curve = _build_curves(times_s, equity_values, self._max_points)
+        await self._runs.set_cancelled(
+            req.run_id,
+            finished_at_ms=_now_ms(),
+            progress=clamped / max(1, len(bars.m15)),
+            equity_curve=equity_curve,
+            drawdown_curve=drawdown_curve,
+            trades=trades,
+        )
+
+
+__all__ = [
+    "DEFAULT_EQUITY",
+    "DEFAULT_MAX_POINTS",
+    "DEFAULT_SYMBOL",
+    "LOAD_LIMIT",
+    "RISK_DEFAULTS",
+    "BacktestNotFoundError",
+    "BacktestParams",
+    "BacktestRunner",
+    "BacktestStateError",
+    "BacktestValidationError",
+    "BlockedWindowInput",
+    "ConcurrencyBusy",
+    "default_gold_spec",
+    "session_for_timestamp",
+]

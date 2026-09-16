@@ -28,6 +28,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from app.api import (
     routes_account,
     routes_auth,
+    routes_backtest,
     routes_config,
     routes_control,
     routes_health,
@@ -37,6 +38,7 @@ from app.api import (
 )
 from app.api.deps import AppContext
 from app.api.errors import register_error_handlers
+from app.backtest.runner import BacktestRunner
 from app.broker.base import BrokerError, SymbolMissing, SymbolSpec
 from app.broker.mt5_client import Mt5Client
 from app.broker.symbols import SymbolMap, SymbolRegistry
@@ -116,6 +118,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     ohlc_repo = OhlcRepository(db)
     tick_repo = TickRepository(db)
+    backtest = BacktestRunner(db, max_points=settings.backtest_max_points)
     runtime = RuntimeStateService(RuntimeStateRepository(db))
     await runtime.load()
     config = ConfigService(ConfigRepository(db), ConfigVersionRepository(db))
@@ -216,6 +219,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ohlc=ohlc_repo,
         tick_repo=tick_repo,
         symbol_registry=symbol_registry,
+        backtest=backtest,
         started_at=time.monotonic(),
     )
     logger.info("Application startup complete", extra=log_extra(broker_connected=broker_connected))
@@ -256,6 +260,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_history.router)
     app.include_router(routes_config.router)
     app.include_router(routes_control.router)
+    app.include_router(routes_backtest.router)
     app.include_router(ws.router)
     return app
 

@@ -21,7 +21,7 @@ the bar open; tick/position/config timestamps are Unix **milliseconds**.
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.alias_generators import to_camel
 
 from app.broker.base import Bar, TickData
@@ -109,7 +109,12 @@ class ConfigVersion(ContractModel):
 
 
 class RiskConfig(ContractModel):
-    """The risk parameter set, validated at the boundary."""
+    """The risk parameter set, validated at the boundary.
+
+    The Phase 3 fields (``weekendFlatTimeGMT`` et al.) are additive with
+    defaults, so configs stored by Phase 2 validate unchanged and take the
+    defaults on load.
+    """
 
     riskPerTradePct: float = Field(ge=0, le=100)
     dailyLossCapPct: float = Field(ge=0, le=100)
@@ -120,6 +125,26 @@ class RiskConfig(ContractModel):
     atrPeriod: int = Field(ge=1)
     coolingOffHours: int = Field(ge=0)
     trailingStopEnabled: bool
+    weekendFlatTimeGMT: str = "21:45 Friday"
+    fridayEntryCutoffGMT: str = "21:30"
+    atrSlMultiplier: float = Field(default=1.5, gt=0)
+    riskReward: float = Field(default=2.0, gt=0)
+    atrTrailMultiplier: float = Field(default=2.0, gt=0)
+    breakEvenBufferPoints: float = Field(default=10, ge=0)
+
+    @field_validator("weekendFlatTimeGMT", "fridayEntryCutoffGMT")
+    @classmethod
+    def _hhmm_must_be_valid(cls, value: str) -> str:
+        """Accept ``"HH:MM"`` with an optional trailing label (e.g. ``"21:45 Friday"``)."""
+        token = value.split()[0] if value.split() else ""
+        parts = token.split(":")
+        try:
+            hour, minute = int(parts[0]), int(parts[1])
+        except (ValueError, IndexError) as exc:
+            raise ValueError(f"must start with HH:MM, got {value!r}") from exc
+        if len(parts) != 2 or not 0 <= hour <= 23 or not 0 <= minute <= 59:
+            raise ValueError(f"must start with HH:MM, got {value!r}")
+        return value
 
 
 DEFAULT_RISK_CONFIG = RiskConfig(

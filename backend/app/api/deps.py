@@ -20,6 +20,7 @@ from fastapi import Depends, Header, Request
 
 from app.api.auth import verify_token
 from app.api.errors import AuthError
+from app.backtest.runner import BacktestRunner
 from app.broker.base import BrokerClient
 from app.broker.symbols import SymbolRegistry
 from app.db.client import MongoDatabase
@@ -51,6 +52,7 @@ class AppContext:
     ohlc: OhlcRepository
     tick_repo: TickRepository
     symbol_registry: SymbolRegistry
+    backtest: BacktestRunner
     started_at: float
 
 

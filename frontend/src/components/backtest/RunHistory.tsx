@@ -21,6 +21,7 @@ const STATUS_LABELS: Record<BacktestRun['status'], string> = {
   running: 'Running',
   complete: 'Complete',
   cancelled: 'Cancelled',
+  failed: 'Failed',
 }
 
 function StatusBadge({ status }: { status: BacktestRun['status'] }) {
@@ -31,6 +32,7 @@ function StatusBadge({ status }: { status: BacktestRun['status'] }) {
         'text-[10px]',
         status === 'complete' && 'border-profit/40 text-profit',
         status === 'cancelled' && 'border-loss/40 text-loss',
+        status === 'failed' && 'border-loss/40 text-loss',
         (status === 'running' || status === 'queued') && 'text-muted-foreground',
       )}
     >

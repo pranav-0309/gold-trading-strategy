@@ -4,7 +4,7 @@ The names here are the single vocabulary every layer uses to address Mongo
 collections; the singleton documents are addressed by the fixed ids below.
 """
 
-from pymongo import ASCENDING
+from pymongo import ASCENDING, DESCENDING
 
 from app.db.client import MongoDatabase
 from app.timeutil import SECONDS_PER_DAY
@@ -18,6 +18,7 @@ AGENT_LOGS = "agent_logs"
 CONFIG_VERSIONS = "config_versions"
 RUNTIME_STATE = "runtime_state"
 CONFIG = "config"
+BACKTEST_RUNS = "backtest_runs"
 
 # Fixed ``_id`` values for the singleton documents.
 RUNTIME_STATE_ID = "runtime"
@@ -66,11 +67,15 @@ async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
 
     await db[CONFIG_VERSIONS].create_index([("changedAt", ASCENDING)])
 
+    # backtest_runs: run history is scanned newest-first (plan §9).
+    await db[BACKTEST_RUNS].create_index([("startedAt", DESCENDING)])
+
     # runtime_state / config: singletons keyed by _id (implicit index) — nothing to add.
 
 
 __all__ = [
     "AGENT_LOGS",
+    "BACKTEST_RUNS",
     "CONFIG",
     "CONFIG_ID",
     "CONFIG_VERSIONS",

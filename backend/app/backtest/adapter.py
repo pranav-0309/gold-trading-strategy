@@ -17,14 +17,17 @@ Two responsibilities — and nothing else (no indicator or sizing logic):
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 import backtrader as bt  # type: ignore[import-untyped]
 
+from app.backtest.bt_strategy import DecisionRecord, GoldStrategy
 from app.backtest.costs import CostConfig, per_side_price_cost
-from app.broker.base import Bar
+from app.broker.base import Bar, SymbolSpec
+from app.risk.session import BlockedWindow
+from app.strategy.params import StrategyParams
 
 
 class BarFeed(bt.feed.DataBase):  # type: ignore[misc]
@@ -98,4 +101,91 @@ def apply_costs(cerebro: bt.Cerebro, costs: CostConfig) -> None:
     )
 
 
-__all__ = ["BarFeed", "FixedPerSideCommission", "apply_costs", "make_feed"]
+class _RunRecorder(bt.Analyzer):  # type: ignore[misc]
+    """Progress/cancel hook driver (record-only run — no broker orders).
+
+    ``prenext``/``nextstart``/``next`` mirror the strategy's exact bar
+    coverage: one hook call per M15 close (deduped by primary timestamp, since
+    Backtrader ticks analyzers once per data-feed step across all feeds).
+    """
+
+    params = (("hook", None),)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._last_stamp = float("nan")
+        hook = self.p.hook
+        self._hook: Callable[[], None] | None = hook if callable(hook) else None
+
+    def _on_bar(self) -> None:
+        stamp = float(self.strategy.datas[0].datetime[0])
+        if stamp != stamp or stamp == self._last_stamp:  # NaN-safe dedupe
+            return
+        self._last_stamp = stamp
+        if self._hook is not None:
+            self._hook()
+
+    def prenext(self) -> None:
+        self._on_bar()
+
+    def nextstart(self) -> None:
+        self._on_bar()
+
+    def next(self) -> None:
+        self._on_bar()
+
+
+def run_cerebro(
+    m15_bars: Sequence[Bar],
+    h1_bars: Sequence[Bar],
+    h4_bars: Sequence[Bar],
+    *,
+    strategy_params: StrategyParams,
+    risk_config: Mapping[str, Any],
+    spec: SymbolSpec,
+    equity: float,
+    blocked_windows: tuple[BlockedWindow, ...] = (),
+    flat_time: str = "21:45",
+    trailing_enabled: bool = False,
+    atr_trail_multiplier: float = 2.0,
+    break_even_buffer_points: float = 10.0,
+    trade_enabled: bool = False,
+    hook: Callable[[], None] | None = None,
+) -> list[DecisionRecord]:
+    """Run Cerebro over stored bars and return the strategy's sizing decisions.
+
+    The single Cerebro-driving helper in the codebase (plan §4 hard rule):
+    the runner calls this inside ``asyncio.to_thread`` instead of touching
+    Backtrader itself. Record-only mode (``trade_enabled=False``) steps the
+    shared detector + risk engine and records sizing decisions without broker
+    orders; the caller derives the books from the returned records. ``hook``
+    is called once per consumed M15 bar for progress/cancel bridging and may
+    raise to abort the run.
+    """
+    cerebro = bt.Cerebro()
+    cerebro.adddata(make_feed(m15_bars), name="M15")
+    cerebro.adddata(make_feed(h1_bars), name="H1")
+    cerebro.adddata(make_feed(h4_bars), name="H4")
+    cerebro.addstrategy(
+        GoldStrategy,
+        m15_bars=list(m15_bars),
+        h1_bars=list(h1_bars),
+        h4_bars=list(h4_bars),
+        strategy_params=strategy_params,
+        risk_config=dict(risk_config),
+        spec=spec,
+        equity=equity,
+        blocked_windows=blocked_windows,
+        flat_time=flat_time,
+        trailing_enabled=trailing_enabled,
+        atr_trail_multiplier=atr_trail_multiplier,
+        break_even_buffer_points=break_even_buffer_points,
+        trade_enabled=trade_enabled,
+    )
+    cerebro.addanalyzer(_RunRecorder, _name="recorder", hook=hook)
+    strategies: list[Any] = cerebro.run()
+    strat: Any = strategies[0]
+    return list(strat.decisions)
+
+
+__all__ = ["BarFeed", "FixedPerSideCommission", "apply_costs", "make_feed", "run_cerebro"]

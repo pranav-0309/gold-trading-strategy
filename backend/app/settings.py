@@ -81,6 +81,13 @@ class Settings(BaseSettings):
 
     log_level: str = Field(default="INFO", description="Root logging level.")
 
+    backtest_max_points: int = Field(
+        default=2000, ge=2, description="Curve downsampling cap for backtest runs."
+    )
+    backtest_max_concurrent: int = Field(
+        default=1, ge=1, description="Maximum concurrent backtest runs."
+    )
+
     @field_validator(*_OPTIONAL_FIELDS, mode="before")
     @classmethod
     def _blank_means_unset(cls, value: Any) -> Any:
