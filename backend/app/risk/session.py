@@ -1,0 +1,103 @@
+"""Session/rollover/weekend/news-window entry filter (plan §5.4).
+
+Rules (all times GMT/UTC):
+
+* Daily rollover 21:00–22:00 GMT hard-blocked, boundaries inclusive,
+  non-configurable in v1.
+* Weekend: no new entries after Friday 21:30 GMT until Sunday 22:05 GMT.
+* Weekend flatten is a first-class signal: :func:`should_flatten` reports
+  whether ``weekendFlatTimeGMT`` (default ``"21:45"`` Friday) has passed.
+* News seam: an explicit blocked-window list (start/end UTC + reason) that
+  defaults to empty; Phase 4 will feed it from the calendar.
+
+Pure module: stdlib only. Naive datetimes are assumed UTC.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+ROLLOVER_START_MIN = 21 * 60
+ROLLOVER_END_MIN = 22 * 60
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedWindow:
+    """One explicit no-trade window (the Phase 4 news seam)."""
+
+    start: datetime
+    end: datetime
+    reason: str
+
+
+def _as_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=UTC)
+    return ts.astimezone(UTC)
+
+
+def _parse_hhmm(value: str) -> int:
+    hh, mm = value.split(":")
+    return int(hh) * 60 + int(mm)
+
+
+def is_rollover(ts: datetime) -> bool:
+    """True inside 21:00:00–22:00:00 GMT inclusive."""
+    t = _as_utc(ts)
+    secs = t.hour * 3600 + t.minute * 60 + t.second
+    return 21 * 3600 <= secs <= 22 * 3600
+
+
+def is_weekend_closed(
+    ts: datetime,
+    *,
+    friday_cutoff: str = "21:30",
+    sunday_reopen: str = "22:05",
+) -> bool:
+    """True when weekend rules forbid new entries at ``ts``."""
+    t = _as_utc(ts)
+    mins = t.hour * 60 + t.minute + t.second / 60.0
+    weekday = t.weekday()  # Monday=0 … Sunday=6
+    if weekday == 5:
+        return True
+    if weekday == 4 and mins >= _parse_hhmm(friday_cutoff):
+        return True
+    return weekday == 6 and mins < _parse_hhmm(sunday_reopen)
+
+
+def entry_allowed(
+    ts: datetime,
+    blocked_windows: tuple[BlockedWindow, ...] | list[BlockedWindow] = (),
+    *,
+    friday_cutoff: str = "21:30",
+    sunday_reopen: str = "22:05",
+) -> tuple[bool, str | None]:
+    """Return ``(allowed, reason)``; ``reason`` is None when allowed."""
+    t = _as_utc(ts)
+    if is_rollover(t):
+        return False, "rollover 21:00-22:00 GMT"
+    if is_weekend_closed(t, friday_cutoff=friday_cutoff, sunday_reopen=sunday_reopen):
+        return False, "weekend close"
+    for w in blocked_windows:
+        if w.start <= t <= w.end:
+            return False, w.reason
+    return True, None
+
+
+def should_flatten(ts: datetime, *, flat_time: str = "21:45") -> bool:
+    """True once the Friday weekend-flatten time has passed (configurable)."""
+    t = _as_utc(ts)
+    if t.weekday() != 4:
+        return False
+    mins = t.hour * 60 + t.minute + t.second / 60.0
+    return mins >= _parse_hhmm(flat_time)
+
+
+__all__ = [
+    "BlockedWindow",
+    "entry_allowed",
+    "is_rollover",
+    "is_weekend_closed",
+    "should_flatten",
+]
