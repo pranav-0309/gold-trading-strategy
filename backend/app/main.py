@@ -27,6 +27,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 
 from app.api import (
     routes_account,
+    routes_agents,
     routes_auth,
     routes_backtest,
     routes_config,
@@ -263,6 +264,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_config.router)
     app.include_router(routes_control.router)
     app.include_router(routes_backtest.router)
+    app.include_router(routes_agents.router)
     app.include_router(ws.router)
     return app
 

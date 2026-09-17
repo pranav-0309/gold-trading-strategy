@@ -1,0 +1,181 @@
+"""Forecast Agent node: TimesFM interpretation (plan §8.2).
+
+The TimesFM result is injected by the caller — this node never re-invokes
+inference (one costly inference per pipeline run, never per retry). The
+prompt pins the reading: wide bands mean low conviction, and a confident
+forecast alone never overrides a contrary H4 bias without saying so.
+
+Failure path (§8.4): a named TimesFM failure reaches this node as a failed
+``ForecastResult``; the node reports maximum uncertainty without spending an
+LLM call and the run is flagged ``forecastDegraded``. LLM/parse failures map
+to an ``unavailable`` slot like every other analyst.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from app.agents.state import AnalystResult, LLMClient, StepRecord, now_ms, sha256_hex
+from app.forecast.interface import ForecastResult
+from app.llm.client import LLMError
+from app.llm.config import AgentLLMConfig
+from app.llm.parsing import ForecastOutput, MalformedResponse, parse_forecast
+from app.llm.prompts import build_forecast_prompt
+
+
+def _env_int(name: str, default: int) -> int:
+    """Strict int parsing: ``"12.9"`` is rejected (no silent truncation)."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass(frozen=True, slots=True)
+class ForecastNodeConfig:
+    """Forecast-node knobs; env overrides per the Wave A pattern.
+
+    v1 carries a single knob: how many horizon steps are quoted into the
+    prompt summary. Interpretation behaviour itself is prompt-pinned.
+    """
+
+    summary_steps: int = 12
+
+    @classmethod
+    def from_env(cls) -> ForecastNodeConfig:
+        """Build from ``FORECAST_NODE_*`` env vars, falling back to defaults."""
+        return cls(summary_steps=_env_int("FORECAST_NODE_SUMMARY_STEPS", 12))
+
+
+def build_forecast_summary(result: ForecastResult, max_steps: int = 12) -> str:
+    """Render the forecast payload the LLM interprets (pure).
+
+    On a failed result the summary names the error code so the transcript is
+    explicit — the caller maps this node to max uncertainty without an LLM
+    call (see :func:`run_forecast`).
+    """
+    if not result.success:
+        return (
+            f"TimesFM inference failed (error={result.error_code or 'forecast-error'}). "
+            "No point forecast, no quantile bands. Report maximum uncertainty."
+        )
+    last_gold, last_dxy = result.last_closes
+    steps = min(max_steps, result.horizon_bars)
+    lines = [
+        f"model={result.model_id} horizon={result.horizon_bars} M15 bars (showing first {steps}).",
+        f"last closes: XAU={last_gold:.2f} DXY={last_dxy:.2f}.",
+    ]
+    if result.point is not None:
+        gold_path = ", ".join(f"{v:.2f}" for v in result.point[0][:steps])
+        dxy_path = ", ".join(f"{v:.2f}" for v in result.point[1][:steps])
+        lines.append(f"XAU point path: {gold_path}.")
+        lines.append(f"DXY point path: {dxy_path}.")
+    ordered = sorted(result.quantiles)
+    if ordered:
+        lo_lvl, hi_lvl = ordered[0], ordered[-1]
+        lo_path = result.quantiles[lo_lvl][0][:steps]
+        hi_path = result.quantiles[hi_lvl][0][:steps]
+        width = sum(abs(hi - lo) for hi, lo in zip(hi_path, lo_path, strict=True))
+        lo_str = ", ".join(f"{v:.2f}" for v in lo_path)
+        hi_str = ", ".join(f"{v:.2f}" for v in hi_path)
+        lines.append(f"XAU quantile-{lo_lvl:g} path: {lo_str}.")
+        lines.append(f"XAU quantile-{hi_lvl:g} path: {hi_str}.")
+        lines.append(f"XAU band width-sum={width:.2f}; wide bands = low conviction.")
+    return "\n".join(lines)
+
+
+def _unavailable(
+    user: str, model: str, prompt_version: str, error_code: str, detail: str
+) -> AnalystResult:
+    return AnalystResult(
+        output=None,
+        error_code=error_code,
+        step=StepRecord(
+            agent="forecast",
+            input_hash=sha256_hex(user),
+            output={"error": detail},
+            model=model,
+            prompt_version=prompt_version,
+            latency_ms=0.0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            cost_usd=0.0,
+            error_code=error_code,
+            timestamp_ms=now_ms(),
+        ),
+    )
+
+
+async def run_forecast(
+    result: ForecastResult,
+    llm: LLMClient,
+    llm_config: AgentLLMConfig,
+    config: ForecastNodeConfig | None = None,
+) -> AnalystResult:
+    """Run the Forecast node over an injected ``ForecastResult``."""
+    resolved = config if config is not None else ForecastNodeConfig()
+    summary = build_forecast_summary(result, resolved.summary_steps)
+    system, user = build_forecast_prompt(summary)
+    if not result.success:
+        error_code = result.error_code or "forecast-error"
+        degraded = ForecastOutput(
+            direction="flat",
+            expected_move_pct=0.0,
+            uncertainty=1.0,
+            rationale=f"TimesFM {error_code}; no forecast available, maximum uncertainty.",
+        )
+        payload: dict[str, Any] = asdict(degraded)
+        return AnalystResult(
+            output=degraded,
+            error_code=None,
+            step=StepRecord(
+                agent="forecast",
+                input_hash=sha256_hex(user),
+                output={**payload, "forecastDegraded": True},
+                model=result.model_id,
+                prompt_version=llm_config.prompt_version,
+                latency_ms=result.latency_ms,
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_usd=0.0,
+                error_code=error_code,
+                timestamp_ms=now_ms(),
+            ),
+        )
+    model = llm_config.model_for("forecast")
+    try:
+        chat = await llm.chat_json("forecast", system, user)
+    except LLMError as exc:
+        return _unavailable(user, model, llm_config.prompt_version, exc.code, str(exc))
+    except Exception as exc:  # noqa: BLE001 -- transport surprises degrade, never leak
+        return _unavailable(user, model, llm_config.prompt_version, "transport-error", str(exc))
+    try:
+        output, _dropped = parse_forecast(chat.raw)
+    except MalformedResponse as exc:
+        return _unavailable(user, chat.model, llm_config.prompt_version, "malformed", str(exc))
+    parsed: dict[str, Any] = asdict(output)
+    return AnalystResult(
+        output=output,
+        error_code=None,
+        step=StepRecord(
+            agent="forecast",
+            input_hash=sha256_hex(user),
+            output=parsed,
+            model=chat.model,
+            prompt_version=llm_config.prompt_version,
+            latency_ms=chat.latency_ms,
+            prompt_tokens=chat.prompt_tokens,
+            completion_tokens=chat.completion_tokens,
+            cost_usd=llm_config.cost_usd(chat.model, chat.prompt_tokens, chat.completion_tokens),
+            error_code=None,
+            timestamp_ms=now_ms(),
+        ),
+    )
+
+
+__all__ = ["ForecastNodeConfig", "build_forecast_summary", "run_forecast"]

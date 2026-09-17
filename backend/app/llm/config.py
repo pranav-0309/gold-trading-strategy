@@ -1,0 +1,177 @@
+"""Per-agent LLM configuration for the Phase 4 agent pipeline (plan §7.1).
+
+``AgentLLMConfig`` is intentionally a plain dataclass with ``from_env()``
+overrides — a later wiring agent moves these fields into ``Settings`` and
+``.env.example``. Nothing here is read at import time; call ``from_env()``
+(or pass explicit values in tests) to resolve configuration.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.settings import Settings
+
+DEFAULT_MODEL = "anthropic/claude-sonnet-4"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_TIMEOUT_S = 60.0
+PROMPT_VERSION = "phase4-v1"
+
+# Rough Sonnet-class estimates, USD per 1K tokens. Labelled estimates until
+# measured against OpenRouter invoices (plan §9, step 4).
+PRICE_PER_1K_PROMPT_USD = 0.003
+PRICE_PER_1K_COMPLETION_USD = 0.015
+
+AGENT_NAMES = ("technical", "forecast", "macro", "trader")
+
+_DEFAULT_TEMPERATURES = {
+    "technical": 0.2,
+    "forecast": 0.2,
+    "macro": 0.3,
+    "trader": 0.2,
+}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return float(raw)
+
+
+@dataclass(frozen=True)
+class AgentLLMConfig:
+    """Model strings, generation params, and transport knobs for LLM agents.
+
+    Per-agent ``model_*`` fields default to ``None``, meaning "use
+    ``default_model``" — mirroring the plan's ``AGENT_MODEL_*`` overrides that
+    default to ``AGENT_DEFAULT_MODEL``. Resolve via ``model_for(agent)``.
+    """
+
+    default_model: str = DEFAULT_MODEL
+    model_technical: str | None = None
+    model_forecast: str | None = None
+    model_macro: str | None = None
+    model_trader: str | None = None
+    temperature_technical: float = _DEFAULT_TEMPERATURES["technical"]
+    temperature_forecast: float = _DEFAULT_TEMPERATURES["forecast"]
+    temperature_macro: float = _DEFAULT_TEMPERATURES["macro"]
+    temperature_trader: float = _DEFAULT_TEMPERATURES["trader"]
+    openrouter_api_key: str | None = None
+    openrouter_base_url: str = OPENROUTER_BASE_URL
+    openrouter_timeout_s: float = OPENROUTER_TIMEOUT_S
+    http_referer: str | None = None
+    x_title: str | None = None
+    prompt_version: str = PROMPT_VERSION
+    price_per_1k_prompt_usd: float = PRICE_PER_1K_PROMPT_USD
+    price_per_1k_completion_usd: float = PRICE_PER_1K_COMPLETION_USD
+    # Optional per-model price table, keyed by exact model string with
+    # (prompt_per_1k, completion_per_1k) tuples. Falls back to the flat
+    # estimates above for unlisted models. Populated in code only (pass
+    # explicit tuples per model); there is no env/Settings serialization —
+    # the flat ``LLM_PRICE_PER_1K_*`` rates apply unless a caller passes a
+    # table explicitly.
+    price_table: dict[str, tuple[float, float]] = field(default_factory=dict)
+
+    @classmethod
+    def from_env(cls) -> AgentLLMConfig:
+        """Build a config from process env, falling back to plan defaults."""
+        default_model = os.environ.get("AGENT_DEFAULT_MODEL") or DEFAULT_MODEL
+
+        def override(name: str) -> str | None:
+            raw = os.environ.get(name)
+            return raw if raw and raw.strip() else None
+
+        return cls(
+            default_model=default_model,
+            model_technical=override("AGENT_MODEL_TECHNICAL"),
+            model_forecast=override("AGENT_MODEL_FORECAST"),
+            model_macro=override("AGENT_MODEL_MACRO"),
+            model_trader=override("AGENT_MODEL_TRADER"),
+            temperature_technical=_env_float(
+                "AGENT_TEMPERATURE_TECHNICAL", _DEFAULT_TEMPERATURES["technical"]
+            ),
+            temperature_forecast=_env_float(
+                "AGENT_TEMPERATURE_FORECAST", _DEFAULT_TEMPERATURES["forecast"]
+            ),
+            temperature_macro=_env_float("AGENT_TEMPERATURE_MACRO", _DEFAULT_TEMPERATURES["macro"]),
+            temperature_trader=_env_float(
+                "AGENT_TEMPERATURE_TRADER", _DEFAULT_TEMPERATURES["trader"]
+            ),
+            openrouter_api_key=override("OPENROUTER_API_KEY"),
+            openrouter_base_url=os.environ.get("OPENROUTER_BASE_URL") or OPENROUTER_BASE_URL,
+            openrouter_timeout_s=_env_float("OPENROUTER_TIMEOUT_S", OPENROUTER_TIMEOUT_S),
+            http_referer=override("OPENROUTER_HTTP_REFERER"),
+            x_title=override("OPENROUTER_X_TITLE"),
+            # PROMPT_VERSION is deliberately pinned to the constant: prompt
+            # text is audit-pinned, so it changes only by deliberate edit,
+            # never by env override (I4).
+            prompt_version=PROMPT_VERSION,
+            price_per_1k_prompt_usd=_env_float("LLM_PRICE_PER_1K_PROMPT", PRICE_PER_1K_PROMPT_USD),
+            price_per_1k_completion_usd=_env_float(
+                "LLM_PRICE_PER_1K_COMPLETION", PRICE_PER_1K_COMPLETION_USD
+            ),
+        )
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> AgentLLMConfig:
+        """Build from the process ``Settings`` (single source of truth, I4).
+
+        ``from_env()`` stays as the test fallback; production (routes/script)
+        passes ``ctx.settings`` through the pipeline wiring instead.
+        """
+
+        def override(value: str | None) -> str | None:
+            return value if value and value.strip() else None
+
+        return cls(
+            default_model=settings.agent_default_model,
+            model_technical=override(settings.agent_model_technical),
+            model_forecast=override(settings.agent_model_forecast),
+            model_macro=override(settings.agent_model_macro),
+            model_trader=override(settings.agent_model_trader),
+            openrouter_api_key=override(settings.openrouter_api_key),
+            openrouter_base_url=settings.openrouter_base_url,
+            openrouter_timeout_s=settings.openrouter_timeout_s,
+            prompt_version=PROMPT_VERSION,
+            price_per_1k_prompt_usd=settings.llm_price_per_1k_prompt,
+            price_per_1k_completion_usd=settings.llm_price_per_1k_completion,
+        )
+
+    def model_for(self, agent: str) -> str:
+        """Return the effective model string for ``agent``."""
+        if agent not in AGENT_NAMES:
+            raise ValueError(f"Unknown agent {agent!r}; expected one of {AGENT_NAMES}")
+        override: str | None = getattr(self, f"model_{agent}")
+        return override or self.default_model
+
+    def temperature_for(self, agent: str) -> float:
+        """Return the effective temperature for ``agent``."""
+        if agent not in AGENT_NAMES:
+            raise ValueError(f"Unknown agent {agent!r}; expected one of {AGENT_NAMES}")
+        value: float = getattr(self, f"temperature_{agent}")
+        return value
+
+    def cost_usd(self, model: str, prompt_tokens: int, completion_tokens: int) -> float:
+        """Estimate the USD cost of one call (plan §9 cost rollup)."""
+        prompt_rate, completion_rate = self.price_table.get(
+            model, (self.price_per_1k_prompt_usd, self.price_per_1k_completion_usd)
+        )
+        return (prompt_tokens / 1000.0) * prompt_rate + (
+            completion_tokens / 1000.0
+        ) * completion_rate
+
+
+__all__ = [
+    "AGENT_NAMES",
+    "DEFAULT_MODEL",
+    "OPENROUTER_BASE_URL",
+    "OPENROUTER_TIMEOUT_S",
+    "PRICE_PER_1K_COMPLETION_USD",
+    "PRICE_PER_1K_PROMPT_USD",
+    "PROMPT_VERSION",
+    "AgentLLMConfig",
+]

@@ -93,6 +93,40 @@ class RuntimeStateService:
         """Return a copy of the current state for callers that only read it."""
         return self._state.model_copy()
 
+    async def claim_pipeline_run(
+        self, run_id: str, *, now_ms: int, stale_after_ms: int = 900_000
+    ) -> bool:
+        """Claim the Phase 4 pipeline single-flight marker for ``run_id``.
+
+        Returns True when the claim was taken (no active run, or the previous
+        marker is older than ``stale_after_ms`` and is reclaimed with a
+        warning so a restarted process cannot orphan the guard). Returns
+        False when another run holds a fresh marker — the caller must treat
+        the trigger as busy (409/skip), never queue behind it.
+        """
+        state = await self._repo.get()
+        if state.pipelineRunId is not None:
+            claimed_at = state.pipelineClaimedAt or 0
+            if now_ms - claimed_at < stale_after_ms:
+                return False
+            logger.warning(
+                "Reclaiming stale pipeline marker",
+                extra=log_extra(previous_run=state.pipelineRunId, age_ms=now_ms - claimed_at),
+            )
+        state.pipelineRunId = run_id
+        state.pipelineClaimedAt = now_ms
+        await self._repo.save(state)
+        return True
+
+    async def release_pipeline_run(self, run_id: str) -> None:
+        """Release the marker previously claimed by ``run_id`` (no-op otherwise)."""
+        state = await self._repo.get()
+        if state.pipelineRunId != run_id:
+            return
+        state.pipelineRunId = None
+        state.pipelineClaimedAt = None
+        await self._repo.save(state)
+
     def drawdown_pct(self, equity: float) -> float:
         """Return the drawdown from peak equity as a percentage, floored at 0.
 

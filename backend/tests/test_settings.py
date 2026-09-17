@@ -94,3 +94,62 @@ def test_blank_env_values_are_treated_as_unset(monkeypatch: pytest.MonkeyPatch) 
     assert settings.mt5_password is None
     assert settings.mt5_server is None
     assert settings.dashboard_token_secret is None
+
+
+def test_phase4_defaults_match_the_plan() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.openrouter_api_key is None
+    assert settings.openrouter_base_url == "https://openrouter.ai/api/v1"
+    assert settings.openrouter_timeout_s == 60.0
+    assert settings.agent_default_model == "anthropic/claude-sonnet-4"
+    assert settings.agent_model_technical is None
+    assert settings.agent_model_forecast is None
+    assert settings.agent_model_macro is None
+    assert settings.agent_model_trader is None
+    assert settings.currents_api_key is None
+    assert settings.currents_cache_minutes == 60
+    assert settings.calendar_feed_url == "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+    assert settings.calendar_refresh_hours == 6.0
+    assert settings.calendar_max_age_hours == 48.0
+    assert settings.calendar_block_minutes_before == 30
+    assert settings.calendar_block_minutes_after == 30
+    assert settings.timesfm_model_id == "google/timesfm-3.0-pytorch"
+    assert settings.timesfm_context_bars == 512
+    assert settings.timesfm_horizon_bars == 12
+    assert settings.timesfm_quantiles == "0.1,0.5,0.9"
+    assert settings.pipeline_max_concurrent == 1
+    assert settings.llm_price_per_1k_prompt == 0.003
+    assert settings.llm_price_per_1k_completion == 0.015
+
+
+def test_phase4_env_overrides_bind(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_DEFAULT_MODEL", "provider/custom-model")
+    monkeypatch.setenv("AGENT_MODEL_TRADER", "provider/trader-model")
+    monkeypatch.setenv("OPENROUTER_TIMEOUT_S", "30")
+    monkeypatch.setenv("TIMESFM_HORIZON_BARS", "6")
+    settings = Settings(_env_file=None)
+    assert settings.agent_default_model == "provider/custom-model"
+    assert settings.agent_model_trader == "provider/trader-model"
+    assert settings.openrouter_timeout_s == 30.0
+    assert settings.timesfm_horizon_bars == 6
+
+
+def test_phase4_blank_keys_are_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    monkeypatch.setenv("CURRENTS_API_KEY", "")
+    monkeypatch.setenv("AGENT_MODEL_MACRO", "")
+    settings = Settings(_env_file=None)
+    assert settings.openrouter_api_key is None
+    assert settings.currents_api_key is None
+    assert settings.agent_model_macro is None
+
+
+def test_phase4_secrets_not_in_repr() -> None:
+    settings = Settings(
+        _env_file=None,
+        openrouter_api_key="sk-or-secret",
+        currents_api_key="currents-secret",
+    )
+    rendered = repr(settings)
+    assert "sk-or-secret" not in rendered
+    assert "currents-secret" not in rendered
