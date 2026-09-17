@@ -15,6 +15,7 @@ PREDICTIONS = "predictions"
 TRADES = "trades"
 EQUITY_CURVE = "equity_curve"
 AGENT_LOGS = "agent_logs"
+NEWS_CACHE = "news_cache"
 CONFIG_VERSIONS = "config_versions"
 RUNTIME_STATE = "runtime_state"
 CONFIG = "config"
@@ -65,6 +66,13 @@ async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
     await db[AGENT_LOGS].create_index([("runId", ASCENDING)])
     await db[AGENT_LOGS].create_index([("timestamp", ASCENDING)])
 
+    # news_cache: same index names as NewsCache.ensure_indexes so both paths
+    # no-op against each other. Deliberately NO TTL expiry: expired entries
+    # survive as the last-good copy the stale/degraded paths serve (plan §6
+    # fail-closed overrides the §11 TTL parenthetical).
+    await db[NEWS_CACHE].create_index([("key", ASCENDING)], unique=True, name="news_cache_key")
+    await db[NEWS_CACHE].create_index([("fetched_at", DESCENDING)], name="news_cache_fetched_at")
+
     await db[CONFIG_VERSIONS].create_index([("changedAt", ASCENDING)])
 
     # backtest_runs: run history is scanned newest-first (plan §9).
@@ -80,6 +88,7 @@ __all__ = [
     "CONFIG_ID",
     "CONFIG_VERSIONS",
     "EQUITY_CURVE",
+    "NEWS_CACHE",
     "PREDICTIONS",
     "RUNTIME_STATE",
     "RUNTIME_STATE_ID",

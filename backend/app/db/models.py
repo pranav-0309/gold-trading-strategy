@@ -283,6 +283,12 @@ class RuntimeStateDoc(ContractModel):
     peakEquity: float = 0.0
     dayBaseline: float | None = None
     dayKey: str | None = None
+    # Phase 4 pipeline single-flight marker (plan §9): run id holding the
+    # guard plus its claim time (Unix ms). A stale marker (see
+    # RuntimeStateService.claim_pipeline_run) is reclaimed so a restart
+    # cannot orphan the guard; None means no active run.
+    pipelineRunId: str | None = None
+    pipelineClaimedAt: int | None = None
 
 
 __all__ = [

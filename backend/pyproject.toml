@@ -12,6 +12,10 @@ dependencies = [
     "MetaTrader5>=5.0.45",
     "python-dotenv>=1.0",
     "backtrader>=1.9.78.123,<2",
+    "httpx>=0.28.1",
+    "langgraph>=1.2.11",
+    "langchain-core>=1.6.3",
+    "timesfm[torch]>=3.0",
 ]
 
 [dependency-groups]
@@ -20,7 +24,6 @@ dev = [
     "pytest-asyncio>=0.23",
     "ruff>=0.4",
     "mypy>=1.10",
-    "httpx>=0.28.1",
 ]
 
 [tool.ruff]

@@ -22,6 +22,12 @@ _OPTIONAL_FIELDS = (
     "mt5_password",
     "mt5_server",
     "dashboard_token_secret",
+    "openrouter_api_key",
+    "agent_model_technical",
+    "agent_model_forecast",
+    "agent_model_macro",
+    "agent_model_trader",
+    "currents_api_key",
 )
 
 
@@ -88,6 +94,98 @@ class Settings(BaseSettings):
     # design (plan §9, §16 — full-history Backtrader runs are single-threaded
     # and memory-hungry; BacktestRunner.has_active → 409). A setting here
     # would be dead, so concurrency stays hardcoded in the runner.
+
+    # --- Phase 4: AI integration (plan §11) ---
+    # LLM transport (OpenRouter OpenAI-compatible endpoint; model strings stay
+    # opaque `provider/model` so switching models is a config edit, plan §7.1).
+    openrouter_api_key: str | None = Field(
+        default=None, repr=False, description="OpenRouter API key; pipeline runs fail without it."
+    )
+    openrouter_base_url: str = Field(
+        default="https://openrouter.ai/api/v1",
+        description=(
+            "OpenRouter base URL. Operator-owned knob: only the default "
+            "endpoint or an explicitly allowlisted mirror may be configured."
+        ),
+    )
+    openrouter_timeout_s: float = Field(
+        default=60.0, description="OpenRouter chat request timeout, in seconds."
+    )
+    agent_default_model: str = Field(
+        default="anthropic/claude-sonnet-4",
+        description="Plan-pinned default model for all four LLM agents (config edit to change).",
+    )
+    agent_model_technical: str | None = Field(
+        default=None, description="Per-agent override; falls back to agent_default_model."
+    )
+    agent_model_forecast: str | None = Field(
+        default=None, description="Per-agent override; falls back to agent_default_model."
+    )
+    agent_model_macro: str | None = Field(
+        default=None, description="Per-agent override; falls back to agent_default_model."
+    )
+    agent_model_trader: str | None = Field(
+        default=None, description="Per-agent override; falls back to agent_default_model."
+    )
+
+    # News headlines (Currents API; absent key degrades to cached-or-empty, plan §6.2).
+    currents_api_key: str | None = Field(
+        default=None, repr=False, description="Currents API key; absent means degraded news path."
+    )
+    currents_cache_minutes: int = Field(
+        default=60, description="Headline cache window, in minutes."
+    )
+
+    # Economic calendar (Faireconomy weekly feed, file+Mongo cached, plan §6.1).
+    calendar_feed_url: str = Field(
+        default="https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+        description=(
+            "Faireconomy weekly calendar feed URL. Operator-owned SSRF knob: "
+            "only the default feed or an explicitly allowlisted mirror may be "
+            "configured here (Phase 6 UI must enforce the allowlist); the "
+            "fetch itself is byte-capped and content-type-checked."
+        ),
+    )
+    calendar_refresh_hours: float = Field(
+        default=6.0, description="Minimum interval between live calendar fetches, in hours."
+    )
+    calendar_max_age_hours: float = Field(
+        default=48.0, description="Last-good calendar copy older than this flags calendarStale."
+    )
+    calendar_block_minutes_before: int = Field(
+        default=30, description="No-trade window before a high-impact release, in minutes."
+    )
+    calendar_block_minutes_after: int = Field(
+        default=30, description="No-trade window after a high-impact release, in minutes."
+    )
+
+    # TimesFM forecasting (plan §5).
+    timesfm_model_id: str = Field(
+        default="google/timesfm-3.0-pytorch", description="TimesFM checkpoint id."
+    )
+    timesfm_context_bars: int = Field(
+        default=512, description="M15 context window length, in bars."
+    )
+    timesfm_horizon_bars: int = Field(
+        default=12, description="Forecast horizon, in M15 bars."
+    )
+    timesfm_quantiles: str = Field(
+        default="0.1,0.5,0.9", description="Comma-separated quantiles to store per step."
+    )
+
+    # Pipeline runner (plan §9). Wired in run_pipeline_for_setup: v1 enforces
+    # single-flight (overlaps return 409); values != 1 warn and still enforce.
+    pipeline_max_concurrent: int = Field(
+        default=1, description="Single-flight cap: 1 active pipeline run; overlaps return 409."
+    )
+
+    # Cost accounting estimates until measured against invoices (plan §9).
+    llm_price_per_1k_prompt: float = Field(
+        default=0.003, description="Estimated USD per 1K prompt tokens."
+    )
+    llm_price_per_1k_completion: float = Field(
+        default=0.015, description="Estimated USD per 1K completion tokens."
+    )
 
     @field_validator(*_OPTIONAL_FIELDS, mode="before")
     @classmethod
