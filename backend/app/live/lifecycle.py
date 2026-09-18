@@ -1,0 +1,927 @@
+"""Trade lifecycle management for the live loop (Phase 5 plan §7.2).
+
+Per-cycle reconcile + manage pass over MT5 positions vs the open-leg ``trades``
+mirror (the broker owns truth; the database is the audit mirror):
+
+* **New fills** (ticket in MT5, no open leg) → adopted as
+  ``externally-opened`` legs with a warning log: managed like strategy trades
+  but flagged, never silently absorbed as strategy trades.
+* **Missing tickets** (open leg, absent in MT5) → resolved via
+  ``deals_by_time`` history (exit price/time/PnL from the matching deal) or as
+  ``unknown-exit`` when history has no match — loud, counted, never deleted.
+* **Trailing/BE** — the Phase 3 ``risk/trailing.py`` pure calculator drives
+  ``modify_position`` 1:1; intended vs applied SL is logged and widening
+  (loosening) is never applied.
+* **SL/TP server-side reliance** — anything the broker reports closed is
+  resolved through the missing-ticket path; the loop never holds through it.
+* **Time exits** — the Phase 3 weekend-flatten predicate market-closes every
+  managed ticket once ``weekendFlatTimeGMT`` passes (actor ``weekend``).
+* **Kill-switch** — an observed pause flattens everything via
+  ``close_position`` (actor ``kill-switch``); entries halt elsewhere, this
+  module only flattens.
+
+Every transition appends to the ticket's ``lifecycle`` array with timestamp,
+actor (``loop``/``broker``/``operator``/``weekend``/``kill-switch``), price,
+and reason — the full lifecycle the trade-detail view renders.
+
+Excursion persistence (review §2.8): the trailing high-water mark used to
+live only in ``LifecycleManager._excursion`` and reset to the entry price on
+every restart, understating MFE for resumed legs until price re-exceeded the
+mark. It is now stored on the leg document itself (``excursion`` key): adopt
+writes seed it via ``record_open``, each trail cycle refreshes it via the
+lightweight ``TradeStore.save_excursion`` (``$set`` only — the ``lifecycle``
+array is not spammed), and resumed legs reseed ``_excursion`` from the stored
+value instead of the entry price.
+
+Hard rules (plan §4): this module *calls* ``app/risk/trailing.py`` and
+``app/risk/session.py`` but never modifies them; broker access only via the
+``BrokerClient`` protocol; no ``MetaTrader5``/``timesfm``/``torch``/
+``langgraph`` imports. Persistence goes through the :class:`TradeStore`
+protocol, so the scheduler wires the Mongo ``TradeLifecycleRepository``
+while tests use :class:`InMemoryTradeStore` with a scripted ``FakeBroker``.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal, Protocol
+
+from app.broker.base import BrokerClient, BrokerError, PositionData
+from app.live.events import EventPublisher, emit_position_update, leg_to_contract_position
+from app.logging_setup import log_extra
+from app.risk.session import should_flatten
+from app.risk.trailing import compute_trailing_stop
+
+logger = logging.getLogger(__name__)
+
+TradeDirection = Literal["long", "short"]
+LifecycleActor = Literal["loop", "broker", "operator", "weekend", "kill-switch"]
+LifecycleKind = Literal["open", "modify", "close", "adopt", "reconcile", "note"]
+TradeOutcome = Literal["win", "loss", "breakeven"]
+
+_UNKNOWN_SESSION = "unknown"
+
+
+class TradeStore(Protocol):
+    """The persistence seam the lifecycle manager writes through.
+
+    The Mongo ``TradeLifecycleRepository`` satisfies this structurally;
+    tests inject :class:`InMemoryTradeStore`.
+    """
+
+    async def record_open(
+        self,
+        ticket: str,
+        *,
+        symbol: str,
+        direction: TradeDirection,
+        lots: float,
+        entry: float,
+        sl: float,
+        tp: float,
+        opened_at_ms: int,
+        session: str,
+        setup_id: str | None = None,
+        agent_run_id: str | None = None,
+        risk_inputs: dict[str, Any] | None = None,
+        externally_opened: bool = False,
+        actor: LifecycleActor = "loop",
+        reason: str | None = None,
+        excursion: float | None = None,
+    ) -> str:
+        """Insert the open leg for ``ticket`` and return the inserted id."""
+        ...
+
+    async def append_event(
+        self,
+        ticket: str,
+        *,
+        timestamp_ms: int,
+        kind: LifecycleKind,
+        actor: LifecycleActor,
+        price: float | None = None,
+        reason: str | None = None,
+        sl: float | None = None,
+        tp: float | None = None,
+    ) -> bool:
+        """Append one lifecycle event to an open leg. False when unknown."""
+        ...
+
+    async def record_modify(
+        self,
+        ticket: str,
+        *,
+        sl: float,
+        tp: float,
+        timestamp_ms: int,
+        actor: LifecycleActor = "loop",
+        reason: str | None = None,
+        price: float | None = None,
+        excursion: float | None = None,
+    ) -> bool:
+        """Apply a trailing/BE stop move and append the ``modify`` event."""
+        ...
+
+    async def record_close(
+        self,
+        ticket: str,
+        *,
+        exit_price: float,
+        closed_at_ms: int,
+        pnl: float,
+        outcome: TradeOutcome,
+        close_reason: str,
+        r_multiple: float = 0.0,
+        mfe: float = 0.0,
+        mae: float = 0.0,
+        actor: LifecycleActor = "loop",
+        reason: str | None = None,
+        price: float | None = None,
+    ) -> bool:
+        """Resolve an open leg: close-side fields plus the ``close`` event."""
+        ...
+
+    async def get_by_ticket(self, ticket: str) -> dict[str, Any] | None:
+        """Return one leg by ticket, or None when unknown."""
+        ...
+
+    async def list_open(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Return open legs, oldest first."""
+        ...
+
+    async def save_excursion(self, ticket: str, excursion: float) -> bool:
+        """Persist the trailing high-water mark without appending an event."""
+        ...
+
+
+class InMemoryTradeStore:
+    """In-memory :class:`TradeStore` for tests and dry runs (no Mongo)."""
+
+    def __init__(self) -> None:
+        self._legs: dict[str, dict[str, Any]] = {}
+        self._seq = 0
+
+    async def record_open(
+        self,
+        ticket: str,
+        *,
+        symbol: str,
+        direction: TradeDirection,
+        lots: float,
+        entry: float,
+        sl: float,
+        tp: float,
+        opened_at_ms: int,
+        session: str,
+        setup_id: str | None = None,
+        agent_run_id: str | None = None,
+        risk_inputs: dict[str, Any] | None = None,
+        externally_opened: bool = False,
+        actor: LifecycleActor = "loop",
+        reason: str | None = None,
+        excursion: float | None = None,
+    ) -> str:
+        kind: LifecycleKind = "adopt" if externally_opened else "open"
+        self._legs[ticket] = {
+            "ticket": ticket,
+            "symbol": symbol,
+            "direction": direction,
+            "lots": lots,
+            "entry": entry,
+            "sl": sl,
+            "tp": tp,
+            "openedAt": opened_at_ms,
+            "session": session,
+            "setupId": setup_id,
+            "agentRunId": agent_run_id,
+            "riskInputs": risk_inputs,
+            "status": "open",
+            "externallyOpened": externally_opened,
+            "lifecycle": [
+                {
+                    "timestamp": opened_at_ms,
+                    "kind": kind,
+                    "actor": actor,
+                    "price": entry,
+                    "reason": reason,
+                    "sl": sl,
+                    "tp": tp,
+                }
+            ],
+        }
+        if excursion is not None:
+            self._legs[ticket]["excursion"] = excursion
+        self._seq += 1
+        return f"mem-{self._seq}"
+
+    async def append_event(
+        self,
+        ticket: str,
+        *,
+        timestamp_ms: int,
+        kind: LifecycleKind,
+        actor: LifecycleActor,
+        price: float | None = None,
+        reason: str | None = None,
+        sl: float | None = None,
+        tp: float | None = None,
+    ) -> bool:
+        leg = self._legs.get(ticket)
+        if leg is None or leg.get("status") != "open":
+            return False
+        events = leg["lifecycle"]
+        assert isinstance(events, list)
+        events.append(
+            {
+                "timestamp": timestamp_ms,
+                "kind": kind,
+                "actor": actor,
+                "price": price,
+                "reason": reason,
+                "sl": sl,
+                "tp": tp,
+            }
+        )
+        return True
+
+    async def record_modify(
+        self,
+        ticket: str,
+        *,
+        sl: float,
+        tp: float,
+        timestamp_ms: int,
+        actor: LifecycleActor = "loop",
+        reason: str | None = None,
+        price: float | None = None,
+        excursion: float | None = None,
+    ) -> bool:
+        leg = self._legs.get(ticket)
+        if leg is None or leg.get("status") != "open":
+            return False
+        leg["sl"] = sl
+        leg["tp"] = tp
+        if excursion is not None:
+            leg["excursion"] = excursion
+        events = leg["lifecycle"]
+        assert isinstance(events, list)
+        events.append(
+            {
+                "timestamp": timestamp_ms,
+                "kind": "modify",
+                "actor": actor,
+                "price": price,
+                "reason": reason,
+                "sl": sl,
+                "tp": tp,
+            }
+        )
+        return True
+
+    async def record_close(
+        self,
+        ticket: str,
+        *,
+        exit_price: float,
+        closed_at_ms: int,
+        pnl: float,
+        outcome: TradeOutcome,
+        close_reason: str,
+        r_multiple: float = 0.0,
+        mfe: float = 0.0,
+        mae: float = 0.0,
+        actor: LifecycleActor = "loop",
+        reason: str | None = None,
+        price: float | None = None,
+    ) -> bool:
+        leg = self._legs.get(ticket)
+        if leg is None or leg.get("status") != "open":
+            return False
+        leg["exit"] = exit_price
+        leg["closedAt"] = closed_at_ms
+        leg["pnl"] = pnl
+        leg["rMultiple"] = r_multiple
+        leg["outcome"] = outcome
+        leg["mfe"] = mfe
+        leg["mae"] = mae
+        leg["closeReason"] = close_reason
+        leg["status"] = "closed"
+        events = leg["lifecycle"]
+        assert isinstance(events, list)
+        events.append(
+            {
+                "timestamp": closed_at_ms,
+                "kind": "close",
+                "actor": actor,
+                "price": exit_price if price is None else price,
+                "reason": close_reason if reason is None else reason,
+                "sl": None,
+                "tp": None,
+            }
+        )
+        return True
+
+    async def get_by_ticket(self, ticket: str) -> dict[str, Any] | None:
+        leg = self._legs.get(ticket)
+        if leg is None:
+            return None
+        return {**leg, "lifecycle": list(leg["lifecycle"])}
+
+    async def save_excursion(self, ticket: str, excursion: float) -> bool:
+        """Persist the trailing high-water mark without appending an event."""
+        leg = self._legs.get(ticket)
+        if leg is None or leg.get("status") != "open":
+            return False
+        leg["excursion"] = excursion
+        return True
+
+    async def list_open(self, limit: int = 500) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        open_legs = [leg for leg in self._legs.values() if leg.get("status") == "open"]
+        open_legs.sort(key=lambda leg: (leg.get("openedAt", 0), str(leg.get("ticket"))))
+        result: list[dict[str, Any]] = []
+        for leg in open_legs[:limit]:
+            result.append({**leg, "lifecycle": list(leg["lifecycle"])})
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleConfig:
+    """Tuning for :class:`LifecycleManager` (defaults mirror Phase 3 risk)."""
+
+    trailing_enabled: bool = True
+    atr_trail_multiplier: float = 2.0
+    break_even_buffer_points: float = 10.0
+    point: float = 0.01
+    weekend_flat_time: str = "21:45"
+    deals_lookback_ms: int = 7 * 24 * 3600 * 1000
+
+
+@dataclass(frozen=True, slots=True)
+class CycleResult:
+    """Outcome of one lifecycle pass, ticket-keyed for audit and tests."""
+
+    adopted: tuple[str, ...] = ()
+    broker_closed: tuple[str, ...] = ()
+    unknown_exits: tuple[str, ...] = ()
+    modified: tuple[str, ...] = ()
+    weekend_closed: tuple[str, ...] = ()
+    kill_closed: tuple[str, ...] = ()
+    held: tuple[str, ...] = ()
+    widening_skipped: tuple[str, ...] = ()
+    modify_failures: tuple[str, ...] = ()
+
+
+def _outcome(pnl: float) -> TradeOutcome:
+    if pnl > 0:
+        return "win"
+    if pnl < 0:
+        return "loss"
+    return "breakeven"
+
+
+def _entry_atr(leg: Mapping[str, Any]) -> float | None:
+    direct = leg.get("entryAtr", leg.get("entry_atr"))
+    if isinstance(direct, (int, float)) and direct > 0:
+        return float(direct)
+    risk_inputs = leg.get("riskInputs")
+    if isinstance(risk_inputs, Mapping):
+        for key in ("entryAtr", "entry_atr", "entryATR", "atr"):
+            value = risk_inputs.get(key)
+            if isinstance(value, (int, float)) and value > 0:
+                return float(value)
+    return None
+
+
+def _sl_distance(leg: Mapping[str, Any]) -> float | None:
+    risk_inputs = leg.get("riskInputs")
+    if isinstance(risk_inputs, Mapping):
+        for key in ("slDistance", "sl_distance"):
+            value = risk_inputs.get(key)
+            if isinstance(value, (int, float)) and value > 0:
+                return float(value)
+    return None
+
+
+class LifecycleManager:
+    """Per-cycle reconcile + trailing/BE + time/kill closes (plan §7.2)."""
+
+    def __init__(
+        self,
+        store: TradeStore,
+        broker: BrokerClient,
+        *,
+        config: LifecycleConfig | None = None,
+        broadcaster: EventPublisher | None = None,
+    ) -> None:
+        self._store = store
+        self._broker = broker
+        self._config = config if config is not None else LifecycleConfig()
+        self._broadcaster = broadcaster
+        self._excursion: dict[str, float] = {}
+
+    @property
+    def config(self) -> LifecycleConfig:
+        """Return the active lifecycle configuration."""
+        return self._config
+
+    def excursion_for(self, ticket: str) -> float | None:
+        """Return the tracked excursion for ``ticket``, if any."""
+        return self._excursion.get(ticket)
+
+    async def run_cycle(
+        self,
+        *,
+        prices: Mapping[str, tuple[float, float]],
+        now_ms: int,
+        now_utc: datetime,
+        paused: bool = False,
+        equity: float = 0.0,
+    ) -> CycleResult:
+        """Reconcile then manage every ticket; never leaves one unmanaged.
+
+        Step order: adopt new fills → resolve missing tickets via history →
+        kill-switch flatten → weekend flatten → trailing/BE pass. Broker
+        read failures (``positions``/``deals_by_time``) propagate to the
+        scheduler's taxonomy handling; per-ticket modify/close failures are
+        logged, noted on the leg, and retried next cycle.
+
+        When a broadcaster was wired at construction, every lifecycle
+        transition (adopt/modify/close/flatten) emits one contract
+        ``position_update`` over the existing broadcaster; quiet cycles
+        (holds only) emit nothing. Emission never raises into the caller.
+        """
+        positions = await self._broker.positions()
+        broker_by_ticket = {str(position.ticket): position for position in positions}
+
+        adopted = await self._adopt_new_fills(broker_by_ticket, prices, now_ms=now_ms)
+
+        legs = await self._store.list_open()
+        legs_by_ticket = {str(leg.get("ticket")): leg for leg in legs}
+        broker_closed: list[str] = []
+        unknown_exits: list[str] = []
+        for ticket, leg in legs_by_ticket.items():
+            if ticket not in broker_by_ticket:
+                resolved = await self._resolve_missing(ticket, leg, now_ms=now_ms)
+                if resolved == "deal":
+                    broker_closed.append(ticket)
+                elif resolved == "unknown":
+                    unknown_exits.append(ticket)
+                # "retry" (history unreadable) stays open for the next cycle.
+
+        managed = await self._managed_positions(broker_by_ticket)
+
+        if paused:
+            kill_closed = await self._flatten(
+                managed, prices, now_ms=now_ms, actor="kill-switch", close_reason="kill-switch"
+            )
+            result = CycleResult(
+                adopted=tuple(adopted),
+                broker_closed=tuple(broker_closed),
+                unknown_exits=tuple(unknown_exits),
+                kill_closed=tuple(kill_closed),
+            )
+            await self._maybe_emit_positions(
+                result, broker_by_ticket, prices, equity=equity
+            )
+            return result
+
+        if should_flatten(now_utc, flat_time=self._flat_time()):
+            weekend_closed = await self._flatten(
+                managed,
+                prices,
+                now_ms=now_ms,
+                actor="weekend",
+                close_reason="weekend-flatten",
+            )
+            result = CycleResult(
+                adopted=tuple(adopted),
+                broker_closed=tuple(broker_closed),
+                unknown_exits=tuple(unknown_exits),
+                weekend_closed=tuple(weekend_closed),
+            )
+            await self._maybe_emit_positions(
+                result, broker_by_ticket, prices, equity=equity
+            )
+            return result
+
+        modified: list[str] = []
+        held: list[str] = []
+        widening_skipped: list[str] = []
+        modify_failures: list[str] = []
+        open_map = {str(leg.get("ticket")): leg for leg in await self._store.list_open()}
+        for position in managed:
+            ticket = str(position.ticket)
+            current_leg = open_map.get(ticket)
+            if current_leg is None:  # Closed between reads; next cycle resolves it.
+                continue
+            outcome = await self._trail_one(position, current_leg, prices, now_ms=now_ms)
+            if outcome == "modified":
+                modified.append(ticket)
+            elif outcome == "widening":
+                widening_skipped.append(ticket)
+            elif outcome == "failure":
+                modify_failures.append(ticket)
+            else:
+                held.append(ticket)
+        result = CycleResult(
+            adopted=tuple(adopted),
+            broker_closed=tuple(broker_closed),
+            unknown_exits=tuple(unknown_exits),
+            modified=tuple(modified),
+            held=tuple(held),
+            widening_skipped=tuple(widening_skipped),
+            modify_failures=tuple(modify_failures),
+        )
+        await self._maybe_emit_positions(result, broker_by_ticket, prices, equity=equity)
+        return result
+
+    async def _maybe_emit_positions(
+        self,
+        result: CycleResult,
+        broker_by_ticket: dict[str, PositionData],
+        prices: Mapping[str, tuple[float, float]],
+        *,
+        equity: float,
+    ) -> None:
+        """Emit one contract ``position_update`` when the cycle transitioned.
+
+        Quiet cycles (holds, widening-skips, modify-failures only) emit
+        nothing. Never raises: emission is observability, not lifecycle truth.
+        """
+        if self._broadcaster is None:
+            return
+        if not (
+            result.adopted
+            or result.broker_closed
+            or result.unknown_exits
+            or result.modified
+            or result.weekend_closed
+            or result.kill_closed
+        ):
+            return
+        try:
+            open_legs = await self._store.list_open()
+            positions: list[dict[str, Any]] = []
+            for leg in open_legs:
+                ticket = str(leg.get("ticket", ""))
+                symbol = str(leg.get("symbol", ""))
+                direction = leg.get("direction", "long")
+                quote = prices.get(symbol)
+                entry_raw = leg.get("entry", 0.0)
+                entry = float(entry_raw) if isinstance(entry_raw, (int, float)) else 0.0
+                if quote is None:
+                    current = entry
+                else:
+                    bid, ask = quote
+                    current = bid if direction == "long" else ask
+                broker_position = broker_by_ticket.get(ticket)
+                pnl = 0.0
+                if broker_position is not None:
+                    pnl = float(broker_position.profit) + float(broker_position.swap)
+                positions.append(
+                    leg_to_contract_position(
+                        leg, current_price=current, pnl=pnl, equity=equity
+                    )
+                )
+            positions.sort(key=lambda item: str(item.get("id", "")))
+            emit_position_update(self._broadcaster, positions)
+        except Exception:
+            logger.warning("Lifecycle position emission skipped", exc_info=True)
+
+    def _flat_time(self) -> str:
+        """Return the ``HH:MM`` flatten time (RiskConfig may append a label)."""
+        token = self._config.weekend_flat_time.split()
+        return token[0] if token else "21:45"
+
+    async def _managed_positions(
+        self, broker_by_ticket: dict[str, PositionData]
+    ) -> list[PositionData]:
+        open_tickets = {str(leg.get("ticket")) for leg in await self._store.list_open()}
+        return [pos for ticket, pos in broker_by_ticket.items() if ticket in open_tickets]
+
+    async def _adopt_new_fills(
+        self,
+        broker_by_ticket: dict[str, PositionData],
+        prices: Mapping[str, tuple[float, float]],
+        *,
+        now_ms: int,
+    ) -> list[str]:
+        open_tickets = {str(leg.get("ticket")) for leg in await self._store.list_open()}
+        adopted: list[str] = []
+        for ticket, position in broker_by_ticket.items():
+            if ticket in open_tickets:
+                continue
+            reason = f"externally-opened: ticket {ticket} in MT5 with no open leg"
+            current = self._current_price(position, prices)
+            seed = current if current is not None else position.price_open
+            await self._store.record_open(
+                ticket,
+                symbol=position.symbol,
+                direction=position.side,
+                lots=position.volume,
+                entry=position.price_open,
+                sl=position.sl,
+                tp=position.tp,
+                opened_at_ms=now_ms,
+                session=_UNKNOWN_SESSION,
+                externally_opened=True,
+                actor="loop",
+                reason=reason,
+                excursion=seed,
+            )
+            self._excursion[ticket] = seed
+            await self._store.append_event(
+                ticket,
+                timestamp_ms=now_ms,
+                kind="reconcile",
+                actor="loop",
+                price=seed,
+                reason=f"reconcile: adopted externally-opened ticket {ticket} "
+                "with excursion seeded at first sight",
+            )
+            logger.warning(reason, extra=log_extra(ticket=ticket, symbol=position.symbol))
+            adopted.append(ticket)
+        return adopted
+
+    async def _resolve_missing(
+        self, ticket: str, leg: Mapping[str, Any], *, now_ms: int
+    ) -> Literal["deal", "unknown", "retry"]:
+        """Resolve one leg the broker no longer reports (never deletes it).
+
+        P&L semantics (review §2.9): deal-matched closes record
+        ``pnl=deal.profit`` only, while flatten closes use
+        ``profit + swap``. The asymmetry is deliberate, not an oversight:
+        :class:`~app.broker.base.DealData` carries no swap field (MT5
+        history-deal records expose profit per deal; swap lives on the
+        position, which is already gone on this path), and the leg document
+        carries no reliable position-level swap snapshot either — so there
+        is no swap value to add without inventing data. Profit-only it is.
+        """
+        raw_opened = leg.get("openedAt", now_ms)
+        opened_at_ms = raw_opened if isinstance(raw_opened, int) else now_ms
+        start_ms = max(opened_at_ms, now_ms - self._config.deals_lookback_ms)
+        try:
+            deals = await self._broker.deals_by_time(start_ms, now_ms)
+        except BrokerError as exc:
+            logger.warning(
+                "Deals history unreadable; missing ticket stays open for retry",
+                extra=log_extra(ticket=ticket, error=str(exc)),
+            )
+            return "retry"
+        matches = [
+            deal for deal in deals if str(deal.position_id) == ticket or str(deal.ticket) == ticket
+        ]
+        if matches:
+            deal = max(matches, key=lambda candidate: candidate.time_ms)
+            pnl = float(deal.profit)
+            reason = f"broker-close: matched deal {deal.ticket} @ {deal.price}"
+            await self._store.record_close(
+                ticket,
+                exit_price=float(deal.price),
+                closed_at_ms=int(deal.time_ms),
+                pnl=pnl,
+                outcome=_outcome(pnl),
+                close_reason="broker-close",
+                actor="broker",
+                reason=reason,
+                price=float(deal.price),
+            )
+            self._excursion.pop(ticket, None)
+            logger.info(reason, extra=log_extra(ticket=ticket))
+            return "deal"
+        entry_raw = leg.get("entry", 0.0)
+        entry = float(entry_raw) if isinstance(entry_raw, (int, float)) else 0.0
+        reason = f"unknown-exit: ticket {ticket} absent in MT5 with no matching deal"
+        # Reconcile note first: record_close resolves the leg, after which no
+        # further event can be appended to it.
+        await self._store.append_event(
+            ticket,
+            timestamp_ms=now_ms,
+            kind="reconcile",
+            actor="broker",
+            price=entry,
+            reason=f"reconcile: {reason}",
+        )
+        await self._store.record_close(
+            ticket,
+            exit_price=entry,
+            closed_at_ms=now_ms,
+            pnl=0.0,
+            outcome="breakeven",
+            close_reason="unknown-exit",
+            actor="broker",
+            reason=reason,
+            price=entry,
+        )
+        self._excursion.pop(ticket, None)
+        logger.warning(reason, extra=log_extra(ticket=ticket))
+        return "unknown"
+
+    async def _flatten(
+        self,
+        managed: list[PositionData],
+        prices: Mapping[str, tuple[float, float]],
+        *,
+        now_ms: int,
+        actor: LifecycleActor,
+        close_reason: str,
+    ) -> list[str]:
+        closed: list[str] = []
+        for position in managed:
+            ticket = str(position.ticket)
+            current = self._current_price(position, prices)
+            exit_price = current if current is not None else position.price_open
+            pnl = float(position.profit) + float(position.swap)
+            reason = f"{close_reason}: market-close ticket {ticket} @ {exit_price}"
+            try:
+                done = await self._broker.close_position(position.ticket)
+            except BrokerError as exc:
+                logger.warning(
+                    "Flatten close failed; position stays managed for retry",
+                    extra=log_extra(ticket=ticket, error=str(exc)),
+                )
+                await self._store.append_event(
+                    ticket,
+                    timestamp_ms=now_ms,
+                    kind="note",
+                    actor=actor,
+                    price=exit_price,
+                    reason=f"{close_reason} close failed: {exc}",
+                )
+                continue
+            if not done:
+                logger.warning(
+                    "Flatten raced a broker close; next cycle resolves it",
+                    extra=log_extra(ticket=ticket),
+                )
+                continue
+            await self._store.record_close(
+                ticket,
+                exit_price=exit_price,
+                closed_at_ms=now_ms,
+                pnl=pnl,
+                outcome=_outcome(pnl),
+                close_reason=close_reason,
+                actor=actor,
+                reason=reason,
+                price=exit_price,
+            )
+            self._excursion.pop(ticket, None)
+            logger.info(reason, extra=log_extra(ticket=ticket))
+            closed.append(ticket)
+        return closed
+
+    async def _trail_one(
+        self,
+        position: PositionData,
+        leg: Mapping[str, Any],
+        prices: Mapping[str, tuple[float, float]],
+        *,
+        now_ms: int,
+    ) -> Literal["modified", "held", "widening", "failure"]:
+        ticket = str(position.ticket)
+        current = self._current_price(position, prices)
+        if current is None:
+            logger.debug("No price for trailing; holding", extra=log_extra(ticket=ticket))
+            return "held"
+        raw_direction = leg.get("direction")
+        if raw_direction == "long":
+            direction: TradeDirection = "long"
+        elif raw_direction == "short":
+            direction = "short"
+        else:
+            logger.warning("Unknown direction; holding", extra=log_extra(ticket=ticket))
+            return "held"
+        raw_entry = leg.get("entry", position.price_open)
+        entry = float(raw_entry) if isinstance(raw_entry, (int, float)) else position.price_open
+        if ticket in self._excursion:
+            previous = self._excursion[ticket]
+        else:
+            # Resumed leg (review §2.8): reseed from the persisted high-water
+            # mark when present instead of restarting from the entry price,
+            # which would understate MFE until price re-exceeds the mark.
+            stored = leg.get("excursion")
+            previous = float(stored) if isinstance(stored, (int, float)) else entry
+        excursion = max(previous, current) if direction == "long" else min(previous, current)
+        self._excursion[ticket] = excursion
+        await self._persist_excursion(ticket, excursion)
+
+        entry_atr = _entry_atr(leg)
+        if entry_atr is None:
+            logger.debug("No entry ATR; trailing skipped", extra=log_extra(ticket=ticket))
+            return "held"
+        intended = compute_trailing_stop(
+            entry=entry,
+            current=current,
+            direction=direction,
+            entry_atr=entry_atr,
+            excursion=excursion,
+            enabled=self._config.trailing_enabled,
+            atr_trail_multiplier=self._config.atr_trail_multiplier,
+            break_even_buffer_points=self._config.break_even_buffer_points,
+            point=self._config.point,
+            sl_distance=_sl_distance(leg),
+            current_sl=position.sl,
+        )
+        if intended is None or intended == position.sl:
+            logger.debug("Trailing holds", extra=log_extra(ticket=ticket))
+            return "held"
+        if direction == "long" and intended < position.sl:
+            logger.warning(
+                "Widening SL rejected",
+                extra=log_extra(ticket=ticket, intended_sl=intended, current_sl=position.sl),
+            )
+            return "widening"
+        if direction == "short" and intended > position.sl:
+            logger.warning(
+                "Widening SL rejected",
+                extra=log_extra(ticket=ticket, intended_sl=intended, current_sl=position.sl),
+            )
+            return "widening"
+        if direction == "long":
+            modify_reason = "break-even" if position.sl < entry <= intended else "trailing"
+        else:
+            modify_reason = "break-even" if position.sl > entry >= intended else "trailing"
+        try:
+            applied = await self._broker.modify_position(position.ticket, intended, position.tp)
+        except BrokerError as exc:
+            logger.warning(
+                "Trailing modify rejected",
+                extra=log_extra(ticket=ticket, intended_sl=intended, error=str(exc)),
+            )
+            await self._store.append_event(
+                ticket,
+                timestamp_ms=now_ms,
+                kind="note",
+                actor="loop",
+                price=current,
+                reason=f"modify-rejected: intended SL {intended}: {exc}",
+                sl=position.sl,
+                tp=position.tp,
+            )
+            return "failure"
+        if not applied:
+            logger.warning(
+                "Modify raced a broker close; next cycle resolves it",
+                extra=log_extra(ticket=ticket, intended_sl=intended),
+            )
+            return "failure"
+        await self._store.record_modify(
+            ticket,
+            sl=intended,
+            tp=position.tp,
+            timestamp_ms=now_ms,
+            actor="loop",
+            reason=modify_reason,
+            price=current,
+        )
+        logger.info(
+            "Trailing modify applied",
+            extra=log_extra(
+                ticket=ticket, intended_sl=intended, applied_sl=intended, reason=modify_reason
+            ),
+        )
+        return "modified"
+
+    def _current_price(
+        self, position: PositionData, prices: Mapping[str, tuple[float, float]]
+    ) -> float | None:
+        """Return the exit-side price for ``position`` (longs at bid, shorts at ask)."""
+        quote = prices.get(position.symbol)
+        if quote is None:
+            return None
+        bid, ask = quote
+        return bid if position.side == "long" else ask
+
+    async def _persist_excursion(self, ticket: str, excursion: float) -> None:
+        """Write the high-water mark through without disturbing the cycle.
+
+        Duck-typed (review §2.8): older stores without ``save_excursion``
+        keep working — the mark simply stays memory-only for them.
+        Failures log at debug and never break the trail cycle.
+        """
+        saver = getattr(self._store, "save_excursion", None)
+        if not callable(saver):
+            return
+        try:
+            await saver(ticket, excursion)
+        except Exception:
+            logger.debug("Excursion persist skipped", extra=log_extra(ticket=ticket))
+
+
+__all__ = [
+    "CycleResult",
+    "InMemoryTradeStore",
+    "LifecycleActor",
+    "LifecycleConfig",
+    "LifecycleKind",
+    "LifecycleManager",
+    "TradeDirection",
+    "TradeOutcome",
+    "TradeStore",
+]

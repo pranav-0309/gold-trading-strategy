@@ -209,6 +209,10 @@ class BrokerClient(Protocol):
         """Market-close one position; False when the ticket is not open."""
         ...
 
+    async def modify_position(self, ticket: int, sl: float, tp: float) -> bool:
+        """Move SL/TP on one position; False when the ticket is not open."""
+        ...
+
 
 # MT5 error codes. Positive 10000-10099 values are the trade-server return code
 # family (order/trade requests); the negative -100xx values are terminal/IPC

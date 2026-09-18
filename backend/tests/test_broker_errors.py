@@ -48,6 +48,7 @@ def test_broker_client_surface_is_frozen() -> None:
         "last_error",
         "order_send_market",
         "close_position",
+        "modify_position",
     }
 
 

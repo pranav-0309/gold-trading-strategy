@@ -137,6 +137,10 @@ class Mt5Client(BrokerClient):
         """Market-close one position; False when the ticket is not open."""
         return await _resolve(self._worker.close_position(ticket))
 
+    async def modify_position(self, ticket: int, sl: float, tp: float) -> bool:
+        """Move SL/TP on one position; False when the ticket is not open."""
+        return await _resolve(self._worker.modify_position(ticket, sl, tp))
+
     def drain_ticks(self) -> list[TickData]:
         """Return and clear every queued tick. Non-blocking."""
         return self._worker.drain_ticks()

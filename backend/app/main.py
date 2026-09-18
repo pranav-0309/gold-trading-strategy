@@ -14,17 +14,20 @@ broker failure degrades, so the API still serves DB-backed data and reports the
 degraded state on ``/health/ready``.
 """
 
+import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from datetime import datetime
+from typing import Any, Protocol
 from uuid import uuid4
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
+from app.agents.state import BarBundle, SetupBundle
 from app.api import (
     routes_account,
     routes_agents,
@@ -34,17 +37,20 @@ from app.api import (
     routes_control,
     routes_health,
     routes_history,
+    routes_loop,
     routes_positions,
     ws,
 )
 from app.api.deps import AppContext
 from app.api.errors import register_error_handlers
+from app.api.routes_loop import LoopController, build_disabled_controller, set_loop_controller
 from app.backtest.runner import BacktestRunner
-from app.broker.base import BrokerError, SymbolMissing, SymbolSpec
+from app.broker.base import Bar, BrokerError, PositionData, SymbolMissing, SymbolSpec
 from app.broker.mt5_client import Mt5Client
 from app.broker.symbols import SymbolMap, SymbolRegistry
-from app.db.client import close_db, connect_db, get_database
+from app.db.client import MongoDatabase, close_db, connect_db, get_database
 from app.db.collections import ensure_indexes
+from app.db.models import DEFAULT_RISK_CONFIG, RiskConfig
 from app.db.repositories import (
     ConfigRepository,
     ConfigVersionRepository,
@@ -52,15 +58,42 @@ from app.db.repositories import (
     RuntimeStateRepository,
     TickRepository,
 )
+from app.live.equity import EquityEngine
+from app.live.lifecycle import LifecycleConfig, LifecycleManager
+from app.live.orders import (
+    GateSnapshot,
+    OrderOutcome,
+    OrderProposal,
+    build_order_comment,
+    place_order,
+)
+from app.live.parity import ParityResult
+from app.live.recovery import recover
+from app.live.repository import (
+    EquityCurveRepository,
+    LoopStateRepository,
+    TradeLifecycleRepository,
+)
+from app.live.scheduler import DecisionRecord, LiveScheduler, SchedulerConfig
+from app.live.watchdog import Watchdog, WatchdogConfig, WatchdogDecision
 from app.logging_setup import configure_logging, log_extra, set_request_id
 from app.market.aggregator import BarAggregator
 from app.market.bar_warmup import warm_up
 from app.market.ingestion import IngestionPipeline
+from app.news.cache import NewsCache
+from app.news.calendar import CalendarConfig, parse_calendar_payload
+from app.news.windows import WindowsConfig, evaluate_calendar
+from app.risk import engine as risk_engine
+from app.risk.engine import TradeIdea
+from app.risk.session import BlockedWindow
 from app.services.account import AccountService
 from app.services.broadcaster import Broadcaster
 from app.services.config_service import ConfigService
 from app.services.runtime_state import RuntimeStateService
 from app.settings import Settings, get_settings
+from app.strategy.params import StrategyParams
+from app.timeframes import Timeframe
+from app.timeutil import now_utc, utc_to_epoch_ms
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +139,819 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
             ),
         )
         return response
+
+
+def _loop_enabled(settings: Settings) -> bool:
+    """Return False only when ``LOOP_ENABLED`` explicitly disables the loop.
+
+    Reads the consolidated ``Settings.loop_enabled`` knob (plan §11 step 13);
+    the default is enabled.
+    """
+    return settings.loop_enabled
+
+
+def _loop_poll_interval_s(settings: Settings) -> float:
+    """Return ``LOOP_POLL_INTERVAL_S`` from settings (default 5s)."""
+    value = settings.loop_poll_interval_s
+    return value if value > 0 else 5.0
+
+
+#: Stored M15 bars fetched per parity refresh (matches the scheduler's
+#: default ``window_bars`` so the compared windows are the same shape).
+PARITY_STORED_BARS = 200
+
+#: Parity stored-window refresh cadence in loop cycles (~60s at the 5s poll).
+#: Staleness bound for the parity check: ~60s + poll jitter. Refreshed in
+#: ``_recover_once`` too, so the first cycle already has stored truth.
+PARITY_REFRESH_CYCLES = 12
+
+#: Calendar blocked-window refresh cadence in loop cycles (~10min at the 5s
+#: poll). The feed itself refreshes every ``calendar_refresh_hours``; this
+#: only re-reads the last-good cache copy, so it stays cheap.
+CALENDAR_REFRESH_CYCLES = 120
+
+#: Gate-probe account snapshot refresh cadence in seconds. The probe is a
+#: pre-LLM filter only (the pipeline risk node + pre-trade revalidation stay
+#: authoritative), so a ≤30s stale probe is acceptable and avoids two broker
+#: reads per 5s cycle.
+GATE_PROBE_REFRESH_S = 30.0
+
+
+def _hhmm_token(value: str) -> str:
+    """Return the ``HH:MM`` head of a RiskConfig time field.
+
+    Phase 3 fields may carry a trailing label (``"21:45 Friday"``); the
+    scheduler/lifecycle seams want bare ``HH:MM``.
+    """
+    token = value.split()
+    return token[0] if token else value
+
+
+def resolve_strategy_params() -> StrategyParams:
+    """Return the live detector params.
+
+    No StrategyParams singleton exists in Mongo: backtests persist params per
+    run (``BacktestRunDoc.strategyParams`` sidecar; ``BacktestRunner.start``
+    defaults to ``StrategyParams()`` with an ``atrPeriod`` override). Live
+    resolves the same defaults path so backtest-to-live parity holds by
+    construction.
+    """
+    return StrategyParams()
+
+
+def lifecycle_config_from_risk(risk: RiskConfig) -> LifecycleConfig:
+    """Build the lifecycle tuning from the operator's risk config (no re-declared copies)."""
+    return LifecycleConfig(
+        trailing_enabled=risk.trailingStopEnabled,
+        atr_trail_multiplier=risk.atrTrailMultiplier,
+        break_even_buffer_points=risk.breakEvenBufferPoints,
+        weekend_flat_time=_hhmm_token(risk.weekendFlatTimeGMT),
+    )
+
+
+def scheduler_cutoffs_from_risk(risk: RiskConfig) -> tuple[str, str]:
+    """Return ``(friday_cutoff, sunday_reopen)`` from the operator's risk config."""
+    return (
+        _hhmm_token(risk.fridayEntryCutoffGMT),
+        _hhmm_token(risk.sundayReopenGMT),
+    )
+
+
+def build_trade_gates(
+    *,
+    equity: float,
+    gold_spec: SymbolSpec,
+    now: datetime,
+    risk: RiskConfig,
+    positions: Sequence[PositionData] = (),
+    registry: SymbolRegistry | None = None,
+    paused: bool = False,
+    day_baseline: float | None = None,
+    peak_equity: float | None = None,
+    calendar_windows: Sequence[BlockedWindow] = (),
+) -> GateSnapshot:
+    """Assemble one fresh GateSnapshot for an order attempt (per-trade granularity).
+
+    The risk config is resolved per trade (operator edits apply to the next
+    trade immediately; one single-doc read) while lifecycle/scheduler cutoffs
+    are resolved once at wiring (per-lifecycle-construction granularity):
+    trailing/weekend/session changes take effect on restart. The per-trade
+    snapshot also carries the cached calendar windows so pre-trade
+    revalidation gates on news even if the pre-check raced a refresh.
+    """
+    specs: dict[str, SymbolSpec] = {}
+    if registry is not None:
+        for position in positions:
+            if position.symbol not in specs and registry.has(position.symbol):
+                specs[position.symbol] = registry.get_spec(position.symbol)
+    specs.setdefault(gold_spec.symbol, gold_spec)
+    return GateSnapshot(
+        equity=equity,
+        spec=gold_spec,
+        now=now,
+        config=risk,
+        positions=tuple(positions),
+        specs=specs,
+        paused=paused,
+        day_baseline=day_baseline,
+        peak_equity=peak_equity,
+        blocked_windows=tuple(calendar_windows),
+    )
+
+
+class StoredBarCache:
+    """Async-refreshable stored M15 window with a sync reader for the parity seam.
+
+    ``OhlcRepository`` is async but ``stored_bars_fn`` is sync, so the
+    supervisor refreshes the window (every ``_recover_once`` + every
+    ``PARITY_REFRESH_CYCLES`` cycles) and the reader serves the last-good
+    copy. A refresh failure keeps last-good (logged); an empty cache (startup
+    with an unreachable DB) raises so the scheduler records a
+    ``parity: stored-bar read failed`` note and skips the check instead of
+    comparing against a vacuous window.
+    """
+
+    def __init__(
+        self, ohlc: OhlcRepository, *, symbol: str, count: int = PARITY_STORED_BARS
+    ) -> None:
+        self._ohlc = ohlc
+        self._symbol = symbol
+        self._count = count
+        self._bars: list[Bar] = []
+        self._filled = False
+
+    @property
+    def filled(self) -> bool:
+        """True once at least one refresh has succeeded."""
+        return self._filled
+
+    async def refresh(self) -> None:
+        """Re-read the stored M15 window; never raises (keeps last-good)."""
+        try:
+            bars = await self._ohlc.get_latest(self._symbol, "M15", self._count)
+        except Exception:
+            logger.warning("Parity stored-bar refresh failed; keeping last-good", exc_info=True)
+            return
+        self._bars = list(bars)
+        self._filled = True
+
+    def read(self, timeframe: Timeframe) -> Sequence[Bar]:
+        """Serve the last-good window (the scheduler only ever asks ``M15``)."""
+        if timeframe != "M15" or not self._filled:
+            raise RuntimeError(f"parity-cache-empty: no stored {timeframe} window yet")
+        return tuple(self._bars)
+
+
+class CalendarWindowCache:
+    """Async-refreshable news blocked windows with a sync fail-open reader.
+
+    Calendar outages must not halt trading (the pipeline risk node remains
+    authoritative), so ``read`` never raises — it serves last-good or ``()``
+    — and ``refresh`` never raises either (failures log and keep last-good).
+    Refreshed every ``_recover_once`` + every ``CALENDAR_REFRESH_CYCLES``
+    cycles from the Phase 4 news cache (last-good copy, no feed fetch here).
+    """
+
+    def __init__(self, db: MongoDatabase, settings: Settings) -> None:
+        self._db = db
+        self._settings = settings
+        self._windows: tuple[BlockedWindow, ...] = ()
+
+    def read(self) -> Sequence[BlockedWindow]:
+        """Serve the last-good blocked windows (fail-open: never raises)."""
+        return self._windows
+
+    async def refresh(self, now: datetime) -> None:
+        """Re-read the news cache and rebuild windows; never raises."""
+        try:
+            record = await NewsCache(self._db).load_calendar()
+        except Exception:
+            logger.warning("Calendar cache read failed; keeping last-good windows", exc_info=True)
+            return
+        try:
+            calendar_cfg = CalendarConfig.from_settings(self._settings)
+            windows_cfg = WindowsConfig.from_settings(self._settings)
+            events = parse_calendar_payload(record.payload).events if record is not None else ()
+            snapshot = evaluate_calendar(
+                events,
+                as_of=record.fetched_at if record is not None else None,
+                now=now,
+                max_age_hours=calendar_cfg.max_age_hours,
+                before_minutes=windows_cfg.block_minutes_before,
+                after_minutes=windows_cfg.block_minutes_after,
+            )
+        except Exception:
+            logger.warning("Calendar snapshot build failed; keeping last-good", exc_info=True)
+            return
+        self._windows = snapshot.windows
+
+
+#: Scheduler reasons whose ``gate`` field feeds the watchdog gate latch.
+_GATE_LATCH_REASONS = ("gate-veto", "veto", "gates-tripped")
+
+#: Probe veto gates that latch the watchdog. The probe runs on a dummy idea
+#: (fixed 1.0 sl-distance/price), so idea-dependent vetoes (sizing,
+#: open-risk, session, max-notional) are ignored by design — only the
+#: account-level gates that a dummy idea can faithfully report latch.
+_PROBE_LATCH_GATES = ("paused", "daily_loss", "drawdown")
+
+
+class GateProbeCache:
+    """Async-refreshable account snapshot with a sync cheap-gate probe.
+
+    The scheduler's ``gate_probe_fn`` is sync, but account/position/config
+    reads are async, so the supervisor refreshes a :class:`GateSnapshot`
+    every ``GATE_PROBE_REFRESH_S`` and ``probe`` evaluates the Phase 3 engine
+    against it. A missing snapshot (startup before the first refresh) raises
+    so the scheduler records a fail-closed ``probe-error`` skip; a failed
+    refresh keeps last-good (logged).
+    """
+
+    def __init__(self) -> None:
+        self._snapshot: GateSnapshot | None = None
+
+    @property
+    def has_snapshot(self) -> bool:
+        """True once at least one snapshot refresh has succeeded."""
+        return self._snapshot is not None
+
+    def update(self, snapshot: GateSnapshot) -> None:
+        """Install a freshly fetched snapshot."""
+        self._snapshot = snapshot
+
+    def probe(self) -> tuple[bool, str | None]:
+        """Return ``(tripped, gate)`` for paused/daily-loss/drawdown only."""
+        snapshot = self._snapshot
+        if snapshot is None:
+            raise RuntimeError("gate-probe snapshot unavailable")
+        sizing = risk_engine.evaluate(
+            TradeIdea(sl_distance=1.0, price=1.0, direction="long"),
+            equity=snapshot.equity,
+            config=snapshot.config,
+            spec=snapshot.spec,
+            now=now_utc(),
+            day_baseline=snapshot.day_baseline,
+            peak_equity=snapshot.peak_equity,
+            positions=snapshot.positions,
+            specs=snapshot.specs,
+            paused=snapshot.paused,
+            blocked_windows=(),
+        )
+        veto = sizing.veto
+        if veto is not None and veto.gate in _PROBE_LATCH_GATES:
+            return (True, veto.gate)
+        return (False, None)
+
+
+class _OpenTicketCounter(Protocol):
+    """The ``count_open`` shape the status seam needs (repository-compatible)."""
+
+    async def count_open(self) -> int:
+        """Return the number of open legs (the managed-ticket count)."""
+        ...
+
+
+class _ParityMarker(Protocol):
+    """The ``record_parity_mismatch`` shape the parity callback needs."""
+
+    async def record_parity_mismatch(self, count: int = ...) -> object:
+        """Increment the bar-parity-mismatch counter and return the marker."""
+        ...
+
+
+def gate_from_decisions(decisions: Sequence[DecisionRecord]) -> str | None:
+    """Return the first tripped gate id in ``decisions``, if any (watchdog input)."""
+    for record in decisions:
+        if record.reason in _GATE_LATCH_REASONS and record.gate:
+            return record.gate
+    return None
+
+
+def observe_loop_watchdog(
+    *,
+    watchdog: Watchdog,
+    scheduler: LiveScheduler,
+    engine: EquityEngine | None,
+    decisions: Sequence[DecisionRecord],
+    paused: bool,
+    now_ms: int,
+    last_parity_count: int,
+) -> tuple[WatchdogDecision, int]:
+    """Fold one scheduler cycle into the watchdog matrix and return its verdict.
+
+    Mapping: ``broker_unavailable`` from the scheduler's unavailable streak
+    (streak > 0 while the broker is flaky; the watchdog auto-resumes with
+    recovery-lite once the streak resets — gate/parity latches never
+    auto-resume, only an operator start clears them); ``parity_mismatch``
+    when the scheduler's cumulative counter moved since the last cycle;
+    ``equity_drift_warn`` from the engine; ``gate`` from the first gated
+    decision row; ``paused`` from runtime state. The second return value is
+    the current parity count for the next cycle's delta.
+    """
+    status = scheduler.status()
+    current_parity = status.parity_mismatch_count
+    decision = watchdog.observe(
+        now_ms=now_ms,
+        heartbeat_ms=status.last_heartbeat_ms,
+        broker_unavailable=scheduler.unavailable_streak > 0,
+        parity_mismatch=current_parity != last_parity_count,
+        equity_drift_warn=engine.drift_warn if engine is not None else False,
+        gate=gate_from_decisions(decisions),
+        paused=paused,
+    )
+    return (decision, current_parity)
+
+
+def _pipeline_busy() -> bool:
+    """Best-effort pipeline-busy peek for the status seam (never raises).
+
+    Lazily imported: ``services.pipeline`` pulls ``langgraph`` transitively,
+    which ``app.live`` (and this module's top level) must not import.
+    """
+    try:
+        from app.services.pipeline import is_pipeline_busy
+    except Exception:
+        return False
+    try:
+        return bool(is_pipeline_busy())
+    except Exception:
+        return False
+
+
+async def refresh_loop_status(
+    *,
+    controller: LoopController,
+    scheduler: LiveScheduler,
+    store: _OpenTicketCounter,
+    engine: EquityEngine | None,
+    now_ms: int,
+    last_fold_ms: int | None,
+    last_folds: int,
+) -> tuple[int | None, int]:
+    """Refresh the controller status seams once per cycle; return ``(fold_ms, folds)``.
+
+    Cadence: every cycle — every read is cheap (in-memory scheduler/engine
+    state, one ``count_open`` doc count, one busy-flag peek). The equity
+    snapshot age tracks the last cycle whose fold counter moved (``None``
+    until the first fold); drift fields mirror the engine directly.
+    """
+    closed = scheduler.last_closed_times()
+    for timeframe, stamped in closed.items():
+        controller.last_closed_bar[timeframe] = stamped
+    status = scheduler.status()
+    controller.open_tickets = await store.count_open()
+    controller.parity_mismatch_count = status.parity_mismatch_count
+    controller.pipeline_busy = _pipeline_busy()
+    if engine is not None:
+        controller.equity_drift_warned = engine.drift_warn
+        controller.equity_drift_pct = engine.drift_pct
+    folds = status.equity_folds
+    if folds != last_folds:
+        last_fold_ms = now_ms
+        last_folds = folds
+    controller.equity_snapshot_age_ms = (
+        None if last_fold_ms is None else max(0, now_ms - last_fold_ms)
+    )
+    return (last_fold_ms, last_folds)
+
+
+async def record_parity_mismatch(
+    *,
+    marker: _ParityMarker,
+    controller: LoopController,
+    scheduler: LiveScheduler,
+    result: ParityResult,
+) -> None:
+    """Record one parity mismatch: marker counter + immediate controller mirror.
+
+    The per-cycle status refresh mirrors the counter too; this immediate
+    mirror keeps ``GET /api/loop/status`` truthful between cycles. A broken
+    marker write logs and keeps the loop alive (the scheduler already counted
+    the mismatch in-memory).
+    """
+    _ = result
+    try:
+        await marker.record_parity_mismatch()
+    except Exception:
+        logger.warning("Parity-mismatch record failed; keeping in-memory count", exc_info=True)
+    controller.parity_mismatch_count = scheduler.status().parity_mismatch_count
+
+
+async def _loop_supervisor(
+    scheduler: LiveScheduler,
+    recover_once: Callable[[], Awaitable[None]],
+    run_forever: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Run recovery, then cycles forever; crash → backoff → recovery → restart.
+
+    Cancellation is always re-raised (shutdown ordering owns it). After five
+    consecutive crashes the loop is entry-halted instead of hot-spinning —
+    the watchdog-visible ``crash-loop`` reason requires an operator start.
+    ``run_forever`` defaults to the scheduler's own loop; production passes
+    the supervisor wrapper (watchdog/equity/status/parity/refresh wiring).
+    """
+    runner = run_forever if run_forever is not None else scheduler.run_forever
+    backoff_s = 5.0
+    crashes = 0
+    while True:
+        try:
+            await recover_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Loop recovery failed; retrying with backoff", exc_info=True)
+            await asyncio.sleep(backoff_s)
+            continue
+        try:
+            await runner()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            crashes += 1
+            logger.exception("Loop task crashed; restarting with recovery")
+            if crashes >= 5:
+                try:
+                    scheduler.stop("crash-loop")
+                except Exception:
+                    logger.warning("Loop stop after crash-loop failed", exc_info=True)
+                await asyncio.sleep(30.0)
+            else:
+                await asyncio.sleep(backoff_s)
+            continue
+        return
+
+
+async def _wire_live_loop(
+    app: FastAPI,
+    settings: Settings,
+    db: MongoDatabase,
+    broker: Mt5Client,
+    runtime: RuntimeStateService,
+    broadcaster: Broadcaster,
+    symbol_registry: SymbolRegistry,
+    *,
+    config_service: ConfigService,
+    aggregator: BarAggregator,
+) -> tuple[LoopController, asyncio.Task[None] | None]:
+    """Build the loop controller and, when enabled, its supervised task.
+
+    Recovery runs before the first cycle and before every operator start
+    (recovery-lite); a crash restarts the task with recovery (the watchdog
+    stall signal surfaces as heartbeat age on the status payload). Any wiring
+    failure degrades to a stopped controller so boot never fails because of
+    the loop — the API stays fully working.
+
+    Config granularity (review §1.1): the risk config is resolved per trade
+    (operator edits apply to the next order; one single-doc read) while the
+    scheduler cutoffs + lifecycle trailing/weekend values are resolved once
+    at wiring (per-lifecycle-construction) — those need a restart. Detector
+    params are ``resolve_strategy_params()`` defaults (no persisted
+    singleton exists; same path the backtest uses).
+    """
+    if not _loop_enabled(settings):
+        logger.info("Live loop disabled (LOOP_ENABLED=false); API serves loop-free")
+        controller = build_disabled_controller()
+        set_loop_controller(app, controller)
+        return controller, None
+    try:
+        marker = LoopStateRepository(db)
+        store = TradeLifecycleRepository(db)
+        ohlc_repo = OhlcRepository(db)
+        equity_writer = EquityCurveRepository(db)
+        try:
+            risk_initial = await config_service.get()
+        except Exception:
+            logger.warning(
+                "Live loop using default risk config; operator config unreadable",
+                exc_info=True,
+            )
+            risk_initial = DEFAULT_RISK_CONFIG
+        friday_cutoff, sunday_reopen = scheduler_cutoffs_from_risk(risk_initial)
+        lifecycle = LifecycleManager(store, broker, config=lifecycle_config_from_risk(risk_initial))
+        gold = settings.mt5_symbol_gold
+
+        engine = EquityEngine(
+            symbol_registry,
+            persist_interval_s=settings.equity_persist_interval_s,
+            reconcile_interval_s=settings.equity_reconcile_interval_s,
+            drift_warn_pct=settings.equity_drift_warn_pct,
+            broadcaster=broadcaster,
+        )
+        parity_cache = StoredBarCache(ohlc_repo, symbol=gold)
+        calendar_cache = CalendarWindowCache(db, settings)
+        probe_cache = GateProbeCache()
+
+        async def _pipeline_runner(setup: SetupBundle, bars: BarBundle, *, run_id: str) -> Any:
+            # Lazy import: services.pipeline pulls langgraph transitively.
+            from app.services.pipeline import run_pipeline_for_setup
+
+            return await run_pipeline_for_setup(setup, bars, run_id=run_id)
+
+        async def _trade_fn(proposal: OrderProposal, current_price: float) -> OrderOutcome:
+            try:
+                risk_cfg = await config_service.get()
+            except Exception:
+                logger.warning(
+                    "Trade using default risk config; operator config unreadable",
+                    exc_info=True,
+                )
+                risk_cfg = DEFAULT_RISK_CONFIG
+            try:
+                account_data = await broker.account_info()
+                positions = await broker.positions()
+            except Exception as exc:
+                return OrderOutcome(
+                    status="failed",
+                    setup_id=proposal.setup_id,
+                    run_id=proposal.run_id,
+                    ticket=None,
+                    reason=f"gates snapshot failed: {exc}",
+                    gate=None,
+                    attempts=0,
+                    comment=build_order_comment(proposal.setup_id),
+                    reconciled=False,
+                )
+            spec: SymbolSpec | None = None
+            if symbol_registry.has(gold):
+                spec = symbol_registry.get_spec(gold)
+            if spec is None:
+                spec = broker.spec_for(gold)
+            if spec is None:
+                return OrderOutcome(
+                    status="failed",
+                    setup_id=proposal.setup_id,
+                    run_id=proposal.run_id,
+                    ticket=None,
+                    reason=f"unknown symbol spec for {gold}",
+                    gate=None,
+                    attempts=0,
+                    comment=build_order_comment(proposal.setup_id),
+                    reconciled=False,
+                )
+            snapshot = await runtime.snapshot()
+            gates = build_trade_gates(
+                equity=account_data.equity,
+                gold_spec=spec,
+                now=now_utc(),
+                risk=risk_cfg,
+                positions=tuple(positions),
+                registry=symbol_registry,
+                paused=snapshot.systemState == "paused",
+                day_baseline=snapshot.dayBaseline,
+                peak_equity=snapshot.peakEquity,
+                calendar_windows=calendar_cache.read(),
+            )
+            return await place_order(
+                proposal,
+                broker=broker,
+                current_price=current_price,
+                gates=gates,
+                max_entry_slippage_points=settings.max_entry_slippage_points,
+            )
+
+        def _tick_fn() -> tuple[float, float] | None:
+            # Latest gold quote from the ingestion-fed aggregator (forming M1
+            # close), NOT broker.drain_ticks(): the tick queue is the
+            # ingestion pipeline's single-consumer food source — a second
+            # drainer would steal ticks from persistence/broadcast — and this
+            # read never touches the MT5 worker thread (pure in-memory, same
+            # event loop). bid=ask=close is a fold-only approximation for the
+            # display path; the periodic broker reconcile corrects it.
+            forming = aggregator.forming(gold, "M1")
+            if forming is None:
+                return None
+            return (forming.close, forming.close)
+
+        def _gate_probe() -> tuple[bool, str | None]:
+            # Probe failures raise → the scheduler seam records a fail-closed
+            # ``probe-error`` skip (never a task crash, never a silent pass).
+            return probe_cache.probe()
+
+        async def _on_parity_mismatch(result: ParityResult) -> None:
+            await record_parity_mismatch(
+                marker=marker, controller=controller, scheduler=scheduler, result=result
+            )
+
+        scheduler = LiveScheduler(
+            broker=broker,
+            marker=marker,
+            lifecycle=lifecycle,
+            run_pipeline=_pipeline_runner,
+            trade_fn=_trade_fn,
+            config=SchedulerConfig(
+                poll_interval_s=_loop_poll_interval_s(settings),
+                max_unavailable_cycles=settings.broker_unavailable_halt_cycles,
+                parity_halt_after=settings.parity_mismatch_halt_count,
+                symbol=gold,
+                friday_cutoff=friday_cutoff,
+                sunday_reopen=sunday_reopen,
+            ),
+            params=resolve_strategy_params(),
+            paused_fn=lambda: runtime.system_state == "paused",
+            calendar_fn=calendar_cache.read,
+            gate_probe_fn=_gate_probe,
+            tick_fn=_tick_fn,
+            equity=engine,
+            stored_bars_fn=parity_cache.read,
+            on_parity_mismatch=_on_parity_mismatch,
+        )
+        watchdog = Watchdog(
+            config=WatchdogConfig(
+                stall_ms=settings.loop_stall_ms,
+                broker_halt_cycles=settings.broker_unavailable_halt_cycles,
+                parity_halt_count=settings.parity_mismatch_halt_count,
+            )
+        )
+        controller = LoopController(scheduler, watchdog=watchdog)
+
+        # Supervisor wrapper state cells (bound before the nested defs below).
+        probe_last_m: float | None = None
+        last_reconcile_m: float | None = None
+        last_fold_ms: int | None = None
+        last_folds = 0
+        last_parity = 0
+
+        async def _refresh_gate_probe(force: bool = False) -> None:
+            """Refresh the probe snapshot when due; never raises (keeps last-good)."""
+            nonlocal probe_last_m
+            now_m = time.monotonic()
+            if (
+                not force
+                and probe_cache.has_snapshot
+                and probe_last_m is not None
+                and now_m - probe_last_m < GATE_PROBE_REFRESH_S
+            ):
+                return
+            try:
+                account = await broker.account_info()
+                positions = await broker.positions()
+                risk = await config_service.get()
+                snap = await runtime.snapshot()
+            except Exception:
+                logger.warning("Gate-probe refresh failed; probe keeps last-good", exc_info=True)
+                return
+            probe_spec: SymbolSpec | None = None
+            if symbol_registry.has(gold):
+                probe_spec = symbol_registry.get_spec(gold)
+            if probe_spec is None:
+                probe_spec = broker.spec_for(gold)
+            if probe_spec is None:
+                logger.warning("Gate-probe refresh skipped; unknown gold spec")
+                return
+            probe_cache.update(
+                build_trade_gates(
+                    equity=account.equity,
+                    gold_spec=probe_spec,
+                    now=now_utc(),
+                    risk=risk,
+                    positions=tuple(positions),
+                    registry=symbol_registry,
+                    paused=snap.systemState == "paused",
+                    day_baseline=snap.dayBaseline,
+                    peak_equity=snap.peakEquity,
+                    calendar_windows=(),
+                )
+            )
+            probe_last_m = now_m
+
+        async def _recover_once() -> None:
+            now = now_utc()
+            result = await recover(
+                runtime=runtime,
+                loop_state=marker,
+                store=store,
+                broker=broker,
+                now_ms=utc_to_epoch_ms(now),
+                now_utc=now,
+                broadcaster=broadcaster,
+            )
+            # Best-effort async-feed refresh (refreshers never raise; a
+            # missing cache just means the seams skip/note until it fills).
+            await parity_cache.refresh()
+            await calendar_cache.refresh(now)
+            await _refresh_gate_probe(force=True)
+            if result.entry_halt:
+                scheduler.stop("recovery entry-halt")
+            try:
+                marker_state = await marker.get()
+                controller.open_tickets = len(marker_state.activeTickets)
+                controller.parity_mismatch_count = marker_state.parityMismatchCount
+            except Exception:
+                logger.warning("Loop seam refresh failed; keeping idle defaults", exc_info=True)
+
+        async def _cycle_once() -> None:
+            """One supervised cycle: refresh feeds → run → watchdog → equity → status."""
+            nonlocal probe_last_m, last_reconcile_m, last_fold_ms, last_folds, last_parity
+            # Async feed refresh BEFORE the cycle so checks use fresh truth.
+            if scheduler.cycle % PARITY_REFRESH_CYCLES == 0:
+                await parity_cache.refresh()
+            if scheduler.cycle % CALENDAR_REFRESH_CYCLES == 0:
+                await calendar_cache.refresh(now_utc())
+            await _refresh_gate_probe()
+            # Managed tickets are INPUT to run_cycle (stamped on the
+            # heartbeat): previous-cycle DB truth, fetched before the cycle.
+            try:
+                open_legs = await store.list_open()
+            except Exception:
+                logger.warning("Open-leg list failed; stamping empty ticket list", exc_info=True)
+                open_legs = []
+            tickets = [
+                str(leg.get("ticket", "")) for leg in open_legs if str(leg.get("ticket", ""))
+            ]
+            report = await scheduler.run_cycle(active_tickets=tickets)
+            now_ms = utc_to_epoch_ms(now_utc())
+            # Watchdog observe + verdict wiring (no new scheduler params: wrapped here).
+            verdict, last_parity = observe_loop_watchdog(
+                watchdog=watchdog,
+                scheduler=scheduler,
+                engine=engine,
+                decisions=report.decisions,
+                paused=runtime.system_state == "paused",
+                now_ms=now_ms,
+                last_parity_count=last_parity,
+            )
+            if verdict.entries_halted and scheduler.status().state == "running":
+                scheduler.stop(verdict.halt_reason or "watchdog-halt")
+            # Never auto-resume gate latches: the watchdog latches gates and
+            # parity until an operator start; auto_resumed fires only for
+            # broker recovery, and recovery_lite_due only after resume().
+            if verdict.auto_resumed or verdict.recovery_lite_due:
+                await _recover_once()
+            if verdict.restart_task:
+                # A live task with a stale heartbeat is stalled: raise so the
+                # supervisor takes the crash path (backoff → recovery → restart).
+                raise RuntimeError(
+                    "watchdog heartbeat-stale: restarting loop task "
+                    f"(stall_ms={watchdog.config.stall_ms})"
+                )
+            # Equity persistence (time-throttled inside the engine + on every
+            # lifecycle event) and periodic broker-truth reconcile (feeds
+            # RuntimeStateService.observe_equity + the reconciled curve docs).
+            try:
+                transition = report.lifecycle
+                had_events = bool(
+                    transition.adopted
+                    or transition.broker_closed
+                    or transition.unknown_exits
+                    or transition.modified
+                    or transition.weekend_closed
+                    or transition.kill_closed
+                )
+                await engine.maybe_persist(
+                    equity_writer,
+                    now_ms,
+                    lifecycle_event=had_events,
+                    drawdown_pct=runtime.drawdown_pct(engine.equity),
+                )
+            except Exception:
+                logger.warning("Equity persist failed; continuing", exc_info=True)
+            try:
+                now_m = time.monotonic()
+                if (
+                    last_reconcile_m is None
+                    or now_m - last_reconcile_m >= settings.equity_reconcile_interval_s
+                ):
+                    await engine.reconcile(
+                        broker,
+                        runtime,
+                        equity_writer,
+                        now_ms=now_ms,
+                        drawdown_pct=runtime.drawdown_pct(engine.equity),
+                    )
+                    last_reconcile_m = time.monotonic()
+            except Exception:
+                logger.warning("Equity reconcile failed; continuing", exc_info=True)
+            # Status seams, every cycle (all cheap reads; failures keep last-good).
+            try:
+                last_fold_ms, last_folds = await refresh_loop_status(
+                    controller=controller,
+                    scheduler=scheduler,
+                    store=store,
+                    engine=engine,
+                    now_ms=now_ms,
+                    last_fold_ms=last_fold_ms,
+                    last_folds=last_folds,
+                )
+            except Exception:
+                logger.warning("Loop status refresh failed; keeping last-good", exc_info=True)
+
+        async def _run_forever() -> None:
+            poll = _loop_poll_interval_s(settings)
+            while True:
+                await _cycle_once()
+                await asyncio.sleep(poll)
+
+        controller.recovery_lite_fn = _recover_once
+        task: asyncio.Task[None] = asyncio.create_task(
+            _loop_supervisor(scheduler, _recover_once, _run_forever), name="live-loop"
+        )
+        set_loop_controller(app, controller)
+        return controller, task
+    except Exception:
+        logger.warning("Live loop wiring failed; API serves loop-free", exc_info=True)
+        controller = build_disabled_controller(reason="loop-wiring-failed")
+        set_loop_controller(app, controller)
+        return controller, None
 
 
 @asynccontextmanager
@@ -209,6 +1055,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     pipeline_holder["pipeline"] = pipeline
     await pipeline.start()
 
+    _, loop_task = await _wire_live_loop(
+        app,
+        settings,
+        db,
+        broker,
+        runtime,
+        broadcaster,
+        symbol_registry,
+        config_service=config,
+        aggregator=aggregator,
+    )
+
     app.state.ctx = AppContext(
         settings=settings,
         db=db,
@@ -230,6 +1088,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        if loop_task is not None:
+            loop_task.cancel()
+            try:
+                await loop_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning("Loop task shutdown failed", exc_info=True)
         await pipeline.stop()
         try:
             await broker.shutdown()
@@ -263,6 +1129,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_history.router)
     app.include_router(routes_config.router)
     app.include_router(routes_control.router)
+    app.include_router(routes_loop.router)
     app.include_router(routes_backtest.router)
     app.include_router(routes_agents.router)
     app.include_router(ws.router)

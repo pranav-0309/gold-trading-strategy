@@ -1,0 +1,402 @@
+"""Live-loop persistence: trades lifecycle, equity curve, loop-state marker.
+
+Phase 5 plan §4 + §11 step 2. Three repositories, one per concern:
+
+* :class:`TradeLifecycleRepository` — one ``trades`` document per MT5 ticket
+  (``status`` ``open`` → ``closed``) with every transition appended to its
+  ``lifecycle`` array (plan §7.2). The broker owns truth; these documents are
+  the audit mirror.
+* :class:`EquityCurveRepository` — ``equity_curve`` writes carrying the
+  ``live``/``reconciled`` provenance marker (plan §8). Implements the
+  :class:`app.live.equity.EquityCurveWriter` protocol structurally (``append``),
+  so the equity engine persists through it unchanged.
+* :class:`LoopStateRepository` — the ``loop_state`` singleton marker:
+  heartbeat stamp + cycle counter (the watchdog's stall signal, plan §9),
+  active tickets, in-flight setup/pipeline-run ids (crash recovery, plan
+  §9.1), and skip/parity counters (plan §10).
+
+Additive schema only (plan §11): the new keys are optional on
+:class:`~app.db.models.TradeDoc`/:class:`~app.db.models.EquityPointDoc`, so
+pre-Phase-5 documents validate unchanged. Open legs omit the close-side
+fields until :meth:`TradeLifecycleRepository.record_close` resolves them, so
+they are read back as raw documents; closed legs carry every legacy field and
+validate as ``TradeDoc`` exactly like older rows.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from typing import Any, Literal
+
+from pymongo import ASCENDING, DESCENDING
+
+from app.db.client import MongoDatabase
+from app.db.collections import EQUITY_CURVE, LOOP_STATE, LOOP_STATE_ID, TRADES
+from app.db.models import EquityPointDoc, LoopStateDoc
+from app.logging_setup import log_extra
+
+logger = logging.getLogger(__name__)
+
+LifecycleKind = Literal["open", "modify", "close", "adopt", "reconcile", "note"]
+LifecycleActor = Literal["loop", "broker", "operator", "weekend", "kill-switch"]
+TradeDirection = Literal["long", "short"]
+TradeOutcome = Literal["win", "loss", "breakeven"]
+EquityProvenance = Literal["live", "reconciled"]
+
+_OPEN = "open"
+_CLOSED = "closed"
+
+
+def _without_id(document: dict[str, Any]) -> dict[str, Any]:
+    """Return ``document`` without its server-side ``_id``."""
+    return {key: value for key, value in document.items() if key != "_id"}
+
+
+class TradeLifecycleRepository:
+    """Ticket-keyed lifecycle writes and reads over the ``trades`` collection."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[TRADES]
+
+    async def record_open(
+        self,
+        ticket: str,
+        *,
+        symbol: str,
+        direction: TradeDirection,
+        lots: float,
+        entry: float,
+        sl: float,
+        tp: float,
+        opened_at_ms: int,
+        session: str,
+        setup_id: str | None = None,
+        agent_run_id: str | None = None,
+        risk_inputs: dict[str, Any] | None = None,
+        externally_opened: bool = False,
+        actor: LifecycleActor = "loop",
+        reason: str | None = None,
+        excursion: float | None = None,
+    ) -> str:
+        """Insert the open leg for ``ticket`` and return the inserted id.
+
+        Externally-opened tickets (manual intervention, restart gap) are
+        recorded the same way but flagged and opened with an ``adopt`` event
+        (plan §7.2). Close-side fields are absent until :meth:`record_close`.
+
+        ``excursion`` is the trailing high-water mark (§2.8): stored on the
+        document when provided so a restarted process can reseed trailing
+        state instead of restarting from the entry price.
+        """
+        kind: LifecycleKind = "adopt" if externally_opened else "open"
+        document = {
+            "ticket": ticket,
+            "symbol": symbol,
+            "direction": direction,
+            "lots": lots,
+            "entry": entry,
+            "sl": sl,
+            "tp": tp,
+            "openedAt": opened_at_ms,
+            "session": session,
+            "setupId": setup_id,
+            "agentRunId": agent_run_id,
+            "riskInputs": risk_inputs,
+            "status": _OPEN,
+            "externallyOpened": externally_opened,
+            "lifecycle": [
+                {
+                    "timestamp": opened_at_ms,
+                    "kind": kind,
+                    "actor": actor,
+                    "price": entry,
+                    "reason": reason,
+                    "sl": sl,
+                    "tp": tp,
+                }
+            ],
+        }
+        if excursion is not None:
+            document["excursion"] = excursion
+        result = await self._collection.insert_one(document)
+        logger.info("Trade leg opened", extra=log_extra(ticket=ticket, symbol=symbol))
+        return str(result.inserted_id)
+
+    async def append_event(
+        self,
+        ticket: str,
+        *,
+        timestamp_ms: int,
+        kind: LifecycleKind,
+        actor: LifecycleActor,
+        price: float | None = None,
+        reason: str | None = None,
+        sl: float | None = None,
+        tp: float | None = None,
+    ) -> bool:
+        """Append one lifecycle event to an open leg. False when unknown."""
+        event = {
+            "timestamp": timestamp_ms,
+            "kind": kind,
+            "actor": actor,
+            "price": price,
+            "reason": reason,
+            "sl": sl,
+            "tp": tp,
+        }
+        result = await self._collection.update_one(
+            {"ticket": ticket, "status": _OPEN}, {"$push": {"lifecycle": event}}
+        )
+        return result.matched_count == 1
+
+    async def record_modify(
+        self,
+        ticket: str,
+        *,
+        sl: float,
+        tp: float,
+        timestamp_ms: int,
+        actor: LifecycleActor = "loop",
+        reason: str | None = None,
+        price: float | None = None,
+        excursion: float | None = None,
+    ) -> bool:
+        """Apply a trailing/BE stop move and append the ``modify`` event.
+
+        Returns False when the ticket has no open leg (already closed or
+        never recorded) — callers reconcile first, never blindly insert.
+        ``excursion`` refreshes the stored trailing high-water mark (§2.8)
+        on the same write when provided.
+        """
+        event = {
+            "timestamp": timestamp_ms,
+            "kind": "modify",
+            "actor": actor,
+            "price": price,
+            "reason": reason,
+            "sl": sl,
+            "tp": tp,
+        }
+        update: dict[str, Any] = {"$set": {"sl": sl, "tp": tp}, "$push": {"lifecycle": event}}
+        if excursion is not None:
+            set_clause = update["$set"]
+            assert isinstance(set_clause, dict)
+            set_clause["excursion"] = excursion
+        result = await self._collection.update_one(
+            {"ticket": ticket, "status": _OPEN},
+            update,
+        )
+        matched = result.matched_count == 1
+        if matched:
+            logger.info("Trade leg modified", extra=log_extra(ticket=ticket))
+        return matched
+
+    async def save_excursion(self, ticket: str, excursion: float) -> bool:
+        """Persist the trailing high-water mark without appending an event.
+
+        Lightweight per-cycle write (§2.8): ``$set`` only, so the
+        ``lifecycle`` array is not spammed. False when the ticket has no
+        open leg.
+        """
+        result = await self._collection.update_one(
+            {"ticket": ticket, "status": _OPEN}, {"$set": {"excursion": excursion}}
+        )
+        return result.matched_count == 1
+
+    async def record_close(
+        self,
+        ticket: str,
+        *,
+        exit_price: float,
+        closed_at_ms: int,
+        pnl: float,
+        outcome: TradeOutcome,
+        close_reason: str,
+        r_multiple: float = 0.0,
+        mfe: float = 0.0,
+        mae: float = 0.0,
+        actor: LifecycleActor = "loop",
+        reason: str | None = None,
+        price: float | None = None,
+    ) -> bool:
+        """Resolve an open leg: close-side fields plus the ``close`` event.
+
+        Missing tickets resolve to False (resolved via ``deals_by_time`` or
+        ``unknown-exit`` by the lifecycle layer, never auto-deleted). Closed
+        legs carry every legacy ``TradeDoc`` field and validate as such.
+        """
+        event = {
+            "timestamp": closed_at_ms,
+            "kind": "close",
+            "actor": actor,
+            "price": exit_price if price is None else price,
+            "reason": close_reason if reason is None else reason,
+            "sl": None,
+            "tp": None,
+        }
+        result = await self._collection.update_one(
+            {"ticket": ticket, "status": _OPEN},
+            {
+                "$set": {
+                    "exit": exit_price,
+                    "closedAt": closed_at_ms,
+                    "pnl": pnl,
+                    "rMultiple": r_multiple,
+                    "outcome": outcome,
+                    "mfe": mfe,
+                    "mae": mae,
+                    "closeReason": close_reason,
+                    "status": _CLOSED,
+                },
+                "$push": {"lifecycle": event},
+            },
+        )
+        matched = result.matched_count == 1
+        if matched:
+            logger.info("Trade leg closed", extra=log_extra(ticket=ticket))
+        return matched
+
+    async def get_by_ticket(self, ticket: str) -> dict[str, Any] | None:
+        """Return one leg by ticket (no ``_id``), or None when unknown."""
+        document = await self._collection.find_one({"ticket": ticket})
+        if document is None:
+            return None
+        return _without_id(document)
+
+    async def list_open(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Return open legs, oldest first. A non-positive limit yields []."""
+        if limit <= 0:
+            return []
+        cursor = self._collection.find({"status": _OPEN}).sort("openedAt", ASCENDING).limit(limit)
+        return [_without_id(doc) for doc in await cursor.to_list(length=limit)]
+
+    async def count_open(self) -> int:
+        """Return the number of open legs (the managed-ticket count)."""
+        return await self._collection.count_documents({"status": _OPEN})
+
+
+class EquityCurveRepository:
+    """``equity_curve`` writes with ``live|reconciled`` provenance (plan §8)."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[EQUITY_CURVE]
+
+    async def append(self, doc: EquityPointDoc) -> None:
+        """Persist one equity-curve document (the engine's writer seam)."""
+        await self._collection.insert_one(doc.model_dump(by_alias=True))
+
+    async def record_point(
+        self,
+        *,
+        timestamp_ms: int,
+        balance: float,
+        equity: float,
+        open_exposure: float,
+        drawdown_pct: float,
+        provenance: EquityProvenance,
+    ) -> str:
+        """Build, persist, and return the id of one equity-curve sample."""
+        doc = EquityPointDoc(
+            timestamp=timestamp_ms,
+            balance=balance,
+            equity=equity,
+            openExposure=open_exposure,
+            drawdownPct=drawdown_pct,
+            provenance=provenance,
+        )
+        result = await self._collection.insert_one(doc.model_dump(by_alias=True))
+        return str(result.inserted_id)
+
+    async def get_latest(
+        self, count: int, provenance: EquityProvenance | None = None
+    ) -> list[EquityPointDoc]:
+        """Return the newest ``count`` samples, oldest first.
+
+        ``provenance`` optionally restricts to ``live`` or ``reconciled``
+        points; a non-positive count yields [].
+        """
+        if count <= 0:
+            return []
+        query: dict[str, Any] = {} if provenance is None else {"provenance": provenance}
+        cursor = self._collection.find(query).sort("timestamp", DESCENDING).limit(count)
+        documents = await cursor.to_list(length=count)
+        return [EquityPointDoc.model_validate(doc) for doc in reversed(documents)]
+
+
+class LoopStateRepository:
+    """The ``loop_state`` singleton marker (plan §9.1, §11)."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[LOOP_STATE]
+
+    async def get(self) -> LoopStateDoc:
+        """Return the stored marker, or model defaults when absent."""
+        document = await self._collection.find_one({"_id": LOOP_STATE_ID})
+        if document is None:
+            return LoopStateDoc()
+        return LoopStateDoc.model_validate(document)
+
+    async def save(self, state: LoopStateDoc) -> None:
+        """Upsert ``state`` as the singleton loop-state document."""
+        await self._collection.update_one(
+            {"_id": LOOP_STATE_ID},
+            {"$set": state.model_dump(by_alias=True)},
+            upsert=True,
+        )
+
+    async def heartbeat(
+        self,
+        *,
+        heartbeat_ms: int,
+        cycle: int,
+        active_tickets: Sequence[str],
+        in_flight_setup_id: str | None = None,
+        in_flight_run_id: str | None = None,
+    ) -> LoopStateDoc:
+        """Stamp the cycle heartbeat (counters preserved) and return the marker.
+
+        ``None`` in-flight ids clear the previous claim (the run finished);
+        counters are only ever changed by the ``record_*`` methods below.
+        """
+        await self._collection.update_one(
+            {"_id": LOOP_STATE_ID},
+            {
+                "$set": {
+                    "heartbeatMs": heartbeat_ms,
+                    "cycle": cycle,
+                    "activeTickets": list(active_tickets),
+                    "inFlightSetupId": in_flight_setup_id,
+                    "inFlightRunId": in_flight_run_id,
+                }
+            },
+            upsert=True,
+        )
+        logger.debug("Loop heartbeat", extra=log_extra(cycle=cycle))
+        return await self.get()
+
+    async def record_skip(self, count: int = 1) -> LoopStateDoc:
+        """Increment the setup-skip counter and return the marker."""
+        await self._collection.update_one(
+            {"_id": LOOP_STATE_ID}, {"$inc": {"skipCount": count}}, upsert=True
+        )
+        return await self.get()
+
+    async def record_parity_mismatch(self, count: int = 1) -> LoopStateDoc:
+        """Increment the bar-parity-mismatch counter and return the marker."""
+        await self._collection.update_one(
+            {"_id": LOOP_STATE_ID}, {"$inc": {"parityMismatchCount": count}}, upsert=True
+        )
+        return await self.get()
+
+
+__all__ = [
+    "EquityCurveRepository",
+    "EquityProvenance",
+    "LifecycleActor",
+    "LifecycleKind",
+    "LoopStateRepository",
+    "TradeDirection",
+    "TradeLifecycleRepository",
+    "TradeOutcome",
+]

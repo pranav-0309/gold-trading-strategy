@@ -83,6 +83,7 @@ class FakeBroker(BrokerClient):
         self.last_error_value: tuple[int, str] | None = None
         self.pushed_ticks: list[TickData] = []
         self.closed_tickets: list[int] = []
+        self.modifies: list[tuple[int, float, float]] = []
         self.orders_sent: list[tuple[str, Literal["long", "short"], float, float, float, str]] = []
         self.order_rejection: tuple[int, str] | None = DEFAULT_ORDER_REJECTION
         self.connect_calls = 0
@@ -201,6 +202,15 @@ class FakeBroker(BrokerClient):
             if position.ticket == ticket:
                 del self.open_positions[index]
                 self.closed_tickets.append(ticket)
+                return True
+        return False
+
+    async def modify_position(self, ticket: int, sl: float, tp: float) -> bool:
+        self._check("modify_position")
+        for index, position in enumerate(self.open_positions):
+            if position.ticket == ticket:
+                self.open_positions[index] = replace(position, sl=sl, tp=tp)
+                self.modifies.append((ticket, sl, tp))
                 return True
         return False
 

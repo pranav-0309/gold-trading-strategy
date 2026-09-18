@@ -375,3 +375,36 @@ export interface LoginResponse {
 export interface AuthApi {
   login(req: LoginRequest): Promise<LoginResponse>;
 }
+
+// ---------------------------------------------------------------------------
+// Live loop (Phase 5 — additive only; every shape above is untouched)
+// ---------------------------------------------------------------------------
+
+/** Live-loop scheduler state. */
+export type LoopState = 'running' | 'halted' | 'stopped';
+
+export interface LoopStatus {
+  state: LoopState;
+  /** Halt/stop reason, or null while running. */
+  reason: string | null;
+  heartbeatAgeMs: number;
+  cycle: number;
+  /** Last closed-bar open time (Unix seconds) per timeframe, null when unseen. */
+  lastClosedBar: Record<Timeframe, number | null>;
+  openTickets: number;
+  parityMismatchCount: number;
+  skipCounts: Record<string, number>;
+  totalDecisions: number;
+  equityDriftWarned: boolean;
+  equityDriftPct: number | null;
+  pipelineBusy: boolean;
+  /** Null when no equity snapshot has been persisted yet. */
+  equitySnapshotAgeMs: number | null;
+  unavailableStreak: number;
+}
+
+export interface LoopApi {
+  getLoopStatus(): Promise<LoopStatus>;
+  startLoop(): Promise<LoopStatus>;
+  stopLoop(reason: string): Promise<LoopStatus>;
+}

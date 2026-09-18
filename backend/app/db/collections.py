@@ -20,10 +20,12 @@ CONFIG_VERSIONS = "config_versions"
 RUNTIME_STATE = "runtime_state"
 CONFIG = "config"
 BACKTEST_RUNS = "backtest_runs"
+LOOP_STATE = "loop_state"
 
 # Fixed ``_id`` values for the singleton documents.
 RUNTIME_STATE_ID = "runtime"
 CONFIG_ID = "risk"
+LOOP_STATE_ID = "loop"
 
 
 async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
@@ -60,8 +62,15 @@ async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
     await db[TRADES].create_index([("closedAt", ASCENDING)])
     await db[TRADES].create_index([("openedAt", ASCENDING)])
     await db[TRADES].create_index([("agentRunId", ASCENDING)])
+    # Phase 5 live legs are keyed by MT5 ticket (one document per ticket) and
+    # listed by open status; both indexes are additive (existing queries keep
+    # their plans).
+    await db[TRADES].create_index([("ticket", ASCENDING)])
+    await db[TRADES].create_index([("status", ASCENDING), ("openedAt", ASCENDING)])
 
     await db[EQUITY_CURVE].create_index([("timestamp", ASCENDING)])
+    # Phase 5 provenance filter for live-vs-reconciled reads (additive).
+    await db[EQUITY_CURVE].create_index([("provenance", ASCENDING), ("timestamp", ASCENDING)])
 
     await db[AGENT_LOGS].create_index([("runId", ASCENDING)])
     await db[AGENT_LOGS].create_index([("timestamp", ASCENDING)])
@@ -78,7 +87,8 @@ async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
     # backtest_runs: run history is scanned newest-first (plan §9).
     await db[BACKTEST_RUNS].create_index([("startedAt", DESCENDING)])
 
-    # runtime_state / config: singletons keyed by _id (implicit index) — nothing to add.
+    # runtime_state / config / loop_state: singletons keyed by _id (implicit
+    # index) — nothing to add.
 
 
 __all__ = [
@@ -88,6 +98,8 @@ __all__ = [
     "CONFIG_ID",
     "CONFIG_VERSIONS",
     "EQUITY_CURVE",
+    "LOOP_STATE",
+    "LOOP_STATE_ID",
     "NEWS_CACHE",
     "PREDICTIONS",
     "RUNTIME_STATE",

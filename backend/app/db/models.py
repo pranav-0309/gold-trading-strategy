@@ -223,6 +223,24 @@ class PredictionDoc(ContractModel):
     finalSignal: Any | None = None
 
 
+class TradeLifecycleEvent(ContractModel):
+    """One entry in a live trade's ``lifecycle`` array (Phase 5 plan §7.2).
+
+    Every transition (open → modify → close, plus adopt/reconcile notes)
+    appends one event with the actor that caused it; ``sl``/``tp`` carry the
+    applied stop levels on ``modify`` events so intended-vs-applied review is
+    possible without a second lookup.
+    """
+
+    timestamp: int
+    kind: Literal["open", "modify", "close", "adopt", "reconcile", "note"]
+    actor: Literal["loop", "broker", "operator", "weekend", "kill-switch"]
+    price: float | None = None
+    reason: str | None = None
+    sl: float | None = None
+    tp: float | None = None
+
+
 class TradeDoc(ContractModel):
     """One closed trade in ``trades``. Timestamps are Unix milliseconds."""
 
@@ -242,16 +260,36 @@ class TradeDoc(ContractModel):
     mae: float
     riskInputs: dict[str, Any] | None = None
     agentRunId: str | None = None
+    # --- Phase 5 live extensions (plan §11): all optional, so documents
+    # stored by earlier phases validate unchanged (``extra="ignore"`` drops
+    # nothing here; missing keys take the defaults below). Open legs are
+    # stored without the close-side fields above and therefore validate only
+    # as raw documents until ``record_close`` resolves them; closed live legs
+    # carry every legacy field plus these extras, so they validate as
+    # ``TradeDoc`` exactly like pre-Phase-5 rows.
+    ticket: str | None = None
+    symbol: str | None = None
+    setupId: str | None = None
+    status: Literal["open", "closed"] | None = None
+    lifecycle: list[TradeLifecycleEvent] = Field(default_factory=list)
+    closeReason: str | None = None
+    externallyOpened: bool = False
 
 
 class EquityPointDoc(ContractModel):
-    """One equity-curve sample in ``equity_curve``."""
+    """One equity-curve sample in ``equity_curve``.
+
+    ``provenance`` is additive (Phase 5 §8/§11): ``"live"`` for throttled
+    tick-fold writes, ``"reconciled"`` for periodic broker-truth writes.
+    ``None`` means a pre-Phase-5 document; readers must treat it as unknown.
+    """
 
     timestamp: int
     balance: float
     equity: float
     openExposure: float
     drawdownPct: float
+    provenance: Literal["live", "reconciled"] | None = None
 
 
 class AgentLogDoc(ContractModel):
@@ -291,6 +329,25 @@ class RuntimeStateDoc(ContractModel):
     pipelineClaimedAt: int | None = None
 
 
+class LoopStateDoc(ContractModel):
+    """The singleton loop-state marker in ``loop_state`` (Phase 5 plan §11).
+
+    Written every scheduler cycle (heartbeat stamp + cycle counter, the
+    watchdog's stall signal in plan §9) plus the active-ticket list, the
+    in-flight setup/pipeline-run ids for crash recovery (plan §9.1), and the
+    skip/parity counters surfaced on ``GET /api/loop/status`` (plan §10).
+    Addressed by its fixed ``_id`` and upserted, so it can never multiply.
+    """
+
+    heartbeatMs: int = 0
+    cycle: int = 0
+    activeTickets: list[str] = Field(default_factory=list)
+    inFlightSetupId: str | None = None
+    inFlightRunId: str | None = None
+    skipCount: int = 0
+    parityMismatchCount: int = 0
+
+
 __all__ = [
     "DEFAULT_RISK_CONFIG",
     "AccountSummary",
@@ -302,6 +359,7 @@ __all__ = [
     "ConfigVersionDoc",
     "ContractModel",
     "EquityPointDoc",
+    "LoopStateDoc",
     "OhlcBarDoc",
     "Position",
     "PredictionDoc",
@@ -311,4 +369,5 @@ __all__ = [
     "Tick",
     "TickDoc",
     "TradeDoc",
+    "TradeLifecycleEvent",
 ]

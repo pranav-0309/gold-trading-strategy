@@ -72,6 +72,7 @@ class Mt5Api(Protocol):
     POSITION_TYPE_SELL: int
     TRADE_RETCODE_DONE: int
     TRADE_ACTION_DEAL: int
+    TRADE_ACTION_SLTP: int
     ORDER_TYPE_BUY: int
     ORDER_TYPE_SELL: int
     ORDER_FILLING_IOC: int
@@ -313,6 +314,10 @@ class Mt5Worker:
         """Market-close one position; False when the ticket is not open."""
         return self.submit("close_position", ticket)
 
+    def modify_position(self, ticket: int, sl: float, tp: float) -> Future[bool]:
+        """Move SL/TP on one position; False when the ticket is not open."""
+        return self.submit("modify_position", ticket, sl, tp)
+
     def _run_loop(self) -> None:
         """Execute queued commands in order until the stop sentinel arrives."""
         while True:
@@ -356,6 +361,8 @@ class Mt5Worker:
                 return self._op_order_send_market(*args, **kwargs)
             case "close_position":
                 return self._op_close_position(*args)
+            case "modify_position":
+                return self._op_modify_position(*args)
             case _:
                 raise ValueError(f"Unknown MT5 worker operation: {op!r}")
 
@@ -498,6 +505,29 @@ class Mt5Worker:
         retcode = int(result.retcode)
         if retcode != api.TRADE_RETCODE_DONE:
             raise OrderRejected(retcode, str(result.comment), context=f"close_position {ticket}")
+        return True
+
+    def _op_modify_position(self, ticket: int, sl: float, tp: float) -> bool:
+        api = self._mt5
+        raw = api.positions_get()
+        if raw is None:
+            self._raise_last_error("positions_get")
+        position = next((item for item in raw if int(item.ticket) == ticket), None)
+        if position is None:
+            return False
+        request: dict[str, Any] = {
+            "action": api.TRADE_ACTION_SLTP,
+            "symbol": str(position.symbol),
+            "position": ticket,
+            "sl": sl,
+            "tp": tp,
+        }
+        result = api.order_send(request)
+        if result is None:
+            self._raise_last_error(f"modify_position {ticket}")
+        retcode = int(result.retcode)
+        if retcode != api.TRADE_RETCODE_DONE:
+            raise OrderRejected(retcode, str(result.comment), context=f"modify_position {ticket}")
         return True
 
     def _initialize_session(self) -> None:

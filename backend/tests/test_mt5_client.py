@@ -45,6 +45,7 @@ PROTOCOL_METHODS = (
     "last_error",
     "order_send_market",
     "close_position",
+    "modify_position",
 )
 
 EXTRA_METHODS = ("drain_ticks", "health", "spec_for")

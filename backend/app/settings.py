@@ -187,6 +187,46 @@ class Settings(BaseSettings):
         default=0.015, description="Estimated USD per 1K completion tokens."
     )
 
+    # --- Phase 5: live loop equity engine (plan §8, §11) ---
+    equity_persist_interval_s: float = Field(
+        default=5.0, gt=0, description="Throttled equity_curve write cadence, in seconds."
+    )
+    equity_reconcile_interval_s: float = Field(
+        default=60.0, gt=0, description="Broker-truth equity reconcile cadence, in seconds."
+    )
+    equity_drift_warn_pct: float = Field(
+        default=1.0, ge=0, description="Live-vs-broker equity drift warning threshold, in percent."
+    )
+
+    # --- Phase 5: live loop scheduler/watchdog/orders (plan §5, §9, §11) ---
+    # WEEKEND_FLAT/FRIDAY_CUTOFF intentionally not re-declared here: the loop
+    # reads the Phase 3 RiskConfig values, never its own copies.
+    loop_poll_interval_s: float = Field(
+        default=5.0, gt=0, description="Live-loop scheduler poll cadence, in seconds."
+    )
+    loop_enabled: bool = Field(
+        default=True,
+        description="False keeps the loop task installed but idle, so the API runs loop-free.",
+    )
+    max_entry_slippage_points: float = Field(
+        default=50.0,
+        ge=0,
+        description="Stale-entry budget in points: reject when current drifts past this.",
+    )
+    loop_stall_ms: int = Field(
+        default=30_000,
+        ge=1,
+        description="Heartbeat older than this (ms) means the loop task stalled.",
+    )
+    broker_unavailable_halt_cycles: int = Field(
+        default=3, ge=1, description="Consecutive BrokerUnavailable cycles before entries halt."
+    )
+    parity_mismatch_halt_count: int = Field(
+        default=3,
+        ge=1,
+        description="Consecutive bar-parity mismatches before entries halt.",
+    )
+
     @field_validator(*_OPTIONAL_FIELDS, mode="before")
     @classmethod
     def _blank_means_unset(cls, value: Any) -> Any:
