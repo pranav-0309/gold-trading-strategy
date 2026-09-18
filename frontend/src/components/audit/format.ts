@@ -12,6 +12,7 @@ export const SESSION_LABELS: Record<TradingSession, string> = {
   london: 'London',
   newyork: 'New York',
   rollover: 'Rollover',
+  unknown: 'Unknown',
 }
 
 export const OUTCOME_LABELS: Record<Trade['outcome'], string> = {

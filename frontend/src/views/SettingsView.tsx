@@ -5,6 +5,7 @@ import { Toaster } from '@/components/ui/sonner'
 import { ErrorState } from '@/components/audit/bits'
 import { RiskEditor } from '@/components/settings/RiskEditor'
 import { KillSwitchCard } from '@/components/settings/KillSwitchCard'
+import { LoopControlCard } from '@/components/settings/LoopControlCard'
 import { AgentConfigCard } from '@/components/settings/AgentConfigCard'
 import { VersionLog } from '@/components/settings/VersionLog'
 import { useAppStore } from '@/store/app'
@@ -81,7 +82,22 @@ export default function SettingsView() {
         </Card>
       </section>
 
-      {/* 4. Config change history */}
+      {/* 4. Live loop — entries on/off, positions stay managed */}
+      <section data-view-card>
+        <Card className="border-0">
+          <CardContent className="p-0">
+            <div className="mb-4">
+              <h2 className="font-serif text-xl">Live Loop</h2>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Scheduler control — stops new entries, keeps managing positions.
+              </p>
+            </div>
+            <LoopControlCard />
+          </CardContent>
+        </Card>
+      </section>
+
+      {/* 5. Config change history */}
       <section data-view-card>
         <Card>
           <CardHeader>

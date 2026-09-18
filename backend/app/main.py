@@ -39,6 +39,7 @@ from app.api import (
     routes_history,
     routes_loop,
     routes_positions,
+    routes_trades,
     ws,
 )
 from app.api.deps import AppContext
@@ -1132,6 +1133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_loop.router)
     app.include_router(routes_backtest.router)
     app.include_router(routes_agents.router)
+    app.include_router(routes_trades.router)
     app.include_router(ws.router)
     return app
 

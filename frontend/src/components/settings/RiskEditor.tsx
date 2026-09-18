@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { RotateCcw } from 'lucide-react'
 import { gsap, prefersReducedMotion } from '@/lib/gsap'
@@ -86,9 +86,11 @@ function NumberField<K extends NumericRiskKey>({
 
   // Keep the draft in sync when the config changes externally (e.g. reset),
   // but never while the user is editing this input.
-  if (!focusedRef.current && draft !== String(value)) {
-    setDraft(String(value))
-  }
+  useEffect(() => {
+    if (!focusedRef.current && draft !== String(value)) {
+      setDraft(String(value))
+    }
+  }, [draft, value])
 
   const commit = () => {
     const parsed = Number(draft)

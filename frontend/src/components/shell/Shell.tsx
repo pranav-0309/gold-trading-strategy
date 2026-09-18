@@ -1,4 +1,5 @@
 import { Dock } from '@/components/shell/Dock'
+import { ConnectionBanner } from '@/components/shell/ConnectionBanner'
 import { TopBar } from '@/components/shell/TopBar'
 import { ViewContainer } from '@/components/shell/ViewContainer'
 import { useAppStore } from '@/store/app'
@@ -16,7 +17,7 @@ const VIEWS = {
 } as const
 
 export function Shell() {
-  // Subscribe the mock stream to the market store — ONCE, at the shell root.
+  // Subscribe the live stream to the market store — ONCE, at the shell root.
   useMarketStream()
 
   const activeView = useAppStore((s) => s.activeView)
@@ -31,6 +32,7 @@ export function Shell() {
         </ViewContainer>
       </main>
       <Dock />
+      <ConnectionBanner />
     </div>
   )
 }

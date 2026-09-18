@@ -1,10 +1,12 @@
 /**
  * TradesTab — searchable + filterable table of closed trades.
- * All filtering/sorting is client-side over the parent-cached trade list.
+ * Direction/outcome/session/closedAt-window filters are server-side (pushed
+ * to the audit store debounced, over the `from`/`to` closedAt window);
+ * text search + sorting stay client-side over the fetched server list.
  */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ChevronDown, ChevronUp, Inbox, Search } from 'lucide-react'
-import type { Trade, TradingSession } from '@/api/contract'
+import type { Trade, TradeFilter, TradingSession } from '@/api/contract'
 import { cn } from '@/lib/utils'
 import { Input } from '@/components/ui/input'
 import {
@@ -25,6 +27,7 @@ import {
 import { StaggerIn } from './StaggerIn'
 import { DirectionBadge, EmptyState, OutcomeBadge, ResultCount, TableSkeleton } from './bits'
 import { SESSION_LABELS, fmtDateTime, fmtDuration, fmtPrice, fmtUsd } from './format'
+import { useAuditStore } from '@/store/audit'
 
 type SortKey = 'pnl' | 'openedAt'
 type SortDir = 'asc' | 'desc'
@@ -98,22 +101,35 @@ export function TradesTab({ trades, loading, onSelect }: TradesTabProps) {
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir } | null>(null)
+  const setTradeFilter = useAuditStore((s) => s.setTradeFilter)
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
+  // Server-side filters (debounced): direction/outcome/session plus the
+  // closedAt window — the server `from`/`to` bounds closedAt, so the date
+  // inputs select closed trades ("Closed from/to"), not opened ones.
+  useEffect(() => {
     const fromMs = dateInputToMs(dateFrom)
     const toMs = dateInputToMs(dateTo) // inclusive: allow whole end day
     const toEnd = toMs != null ? toMs + 86_400_000 - 1 : null
+    const filter: TradeFilter = {}
+    if (direction !== ALL) filter.direction = direction as Trade['direction']
+    if (outcome !== ALL) filter.outcome = outcome as Trade['outcome']
+    if (session !== ALL) filter.session = session as TradingSession
+    if (fromMs != null) filter.from = fromMs
+    if (toEnd != null) filter.to = toEnd
+    const id = setTimeout(() => {
+      void setTradeFilter(filter)
+    }, 350)
+    return () => clearTimeout(id)
+  }, [direction, outcome, session, dateFrom, dateTo, setTradeFilter])
+
+  // Client-side: text search + sort over the fetched server list only.
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
 
     const rows = trades.filter((t) => {
-      if (direction !== ALL && t.direction !== direction) return false
-      if (outcome !== ALL && t.outcome !== outcome) return false
-      if (session !== ALL && t.session !== session) return false
-      if (fromMs != null && t.openedAt < fromMs) return false
-      if (toEnd != null && t.openedAt > toEnd) return false
       if (q) {
         const haystack =
-          `${t.id} ${t.direction} ${t.session} ${SESSION_LABELS[t.session]} ${fmtDateTime(t.openedAt)}`.toLowerCase()
+          `${t.id} ${t.direction} ${t.session} ${SESSION_LABELS[t.session]} ${t.closeReason ?? ''} ${fmtDateTime(t.openedAt)} ${fmtDateTime(t.closedAt)}`.toLowerCase()
         if (!haystack.includes(q)) return false
       }
       return true
@@ -127,7 +143,7 @@ export function TradesTab({ trades, loading, onSelect }: TradesTabProps) {
       })
     }
     return rows
-  }, [trades, query, direction, outcome, session, dateFrom, dateTo, sort])
+  }, [trades, query, sort])
 
   const toggleSort = (key: SortKey) => {
     setSort((prev) => {
@@ -185,11 +201,13 @@ export function TradesTab({ trades, loading, onSelect }: TradesTabProps) {
           ]}
         />
         <div className="flex items-center gap-1.5">
+          <span className="text-xs text-muted-foreground">Closed</span>
           <Input
             type="date"
             value={dateFrom}
             onChange={(e) => setDateFrom(e.target.value)}
-            aria-label="From date"
+            aria-label="Closed from date"
+            title="Closed from date"
             className="w-36"
           />
           <span className="text-xs text-muted-foreground">→</span>
@@ -197,7 +215,8 @@ export function TradesTab({ trades, loading, onSelect }: TradesTabProps) {
             type="date"
             value={dateTo}
             onChange={(e) => setDateTo(e.target.value)}
-            aria-label="To date"
+            aria-label="Closed to date"
+            title="Closed to date"
             className="w-36"
           />
         </div>
@@ -238,6 +257,7 @@ export function TradesTab({ trades, loading, onSelect }: TradesTabProps) {
                   <TableHead className="text-right">R</TableHead>
                   <TableHead>Outcome</TableHead>
                   <TableHead>Session</TableHead>
+                  <TableHead>Close reason</TableHead>
                   <TableHead className="text-right">Duration</TableHead>
                 </TableRow>
               </TableHeader>
@@ -282,23 +302,42 @@ export function TradesTab({ trades, loading, onSelect }: TradesTabProps) {
                       {fmtUsd(t.pnl)}
                     </TableCell>
                     <TableCell
+                      title={
+                        t.rMultiple === 0 && t.mfe === 0 && t.mae === 0
+                          ? 'The live loop does not compute R multiples — showing n/a instead of a fabricated zero'
+                          : undefined
+                      }
                       className={cn(
                         'text-right font-numeric font-mono text-xs',
-                        t.rMultiple > 0.05
-                          ? 'text-profit'
-                          : t.rMultiple < -0.05
-                            ? 'text-loss'
-                            : 'text-muted-foreground',
+                        t.rMultiple === 0 && t.mfe === 0 && t.mae === 0
+                          ? 'text-muted-foreground'
+                          : t.rMultiple > 0.05
+                            ? 'text-profit'
+                            : t.rMultiple < -0.05
+                              ? 'text-loss'
+                              : 'text-muted-foreground',
                       )}
                     >
-                      {t.rMultiple > 0 ? '+' : t.rMultiple < 0 ? '\u2212' : ''}
-                      {Math.abs(t.rMultiple).toFixed(2)}
+                      {t.rMultiple === 0 && t.mfe === 0 && t.mae === 0 ? (
+                        'n/a (live)'
+                      ) : (
+                        <>
+                          {t.rMultiple > 0 ? '+' : t.rMultiple < 0 ? '\u2212' : ''}
+                          {Math.abs(t.rMultiple).toFixed(2)}
+                        </>
+                      )}
                     </TableCell>
                     <TableCell>
                       <OutcomeBadge outcome={t.outcome} />
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground">
                       {SESSION_LABELS[t.session]}
+                    </TableCell>
+                    <TableCell
+                      className="max-w-40 truncate text-xs text-muted-foreground"
+                      title={t.closeReason ?? undefined}
+                    >
+                      {t.closeReason ?? '—'}
                     </TableCell>
                     <TableCell className="text-right font-numeric font-mono text-xs text-muted-foreground">
                       {fmtDuration(t.openedAt, t.closedAt)}

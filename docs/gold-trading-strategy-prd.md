@@ -11,7 +11,7 @@ The system splits into four layers: a Python trading core (data ingestion, featu
 | Broker connectivity | MetaTrader 5 (MT5) + `MetaTrader5` Python package | Live/demo tick data, order execution, position and history retrieval[^1][^2] |
 | Trading engine | Python (FastAPI backend, asyncio scheduler) | Runs 24/7 loop, signal generation, risk sizing, order dispatch |
 | Forecasting/AI | TimesFM 3.0, LLM agents (LangGraph, via OpenRouter), technical indicators | Price/volatility forecasts and decision reasoning |
-| Backtesting | NautilusTrader (event-driven, shared backtest/live code) | Historical strategy validation with equity curve visualization |
+| Backtesting | Backtrader (event-driven, shared detector/risk code paths via app/backtest/ runner) | Historical strategy validation with equity curve visualization |
 | Database | MongoDB | Trade audit log, predictions, equity curve, config, agent reasoning traces |
 | Frontend | React.js + TypeScript + Vite, charting via TradingView Lightweight Charts or Recharts | Dashboard, backtest visualizer, live trade monitor, controls |
 | Real-time transport | WebSocket (Socket.IO or native) | Push live price/PnL/prediction updates to UI |
@@ -65,7 +65,7 @@ This gives a layered "de-risking after losses / cautious re-scaling after wins" 
 
 ## Backtesting Layer
 
-NautilusTrader is the chosen backtesting engine: free and open source (LGPL 3), actively maintained, event-driven, and — critically — the same strategy code runs in both backtest and live execution, which eliminates the backtest-to-live parity gap that unmaintained Backtrader (since 2023) makes risky. The path-dependent logic here ("adjust lot/SL/TP based on prior trade outcomes") is inherently stateful, which NautilusTrader's event-driven model handles naturally. VectorBT may optionally be used later for rapid parameter sweeps once the core logic is validated.
+Backtrader is the chosen backtesting engine: free and open source, pure-Python, event-driven, runs natively on the Windows dev machine, and — critically — the shared setup-detector/risk-engine code paths preserved between live and backtest via the app/backtest/ runner maintain backtest-to-live parity. The path-dependent logic here ("adjust lot/SL/TP based on prior trade outcomes") is inherently stateful, which Backtrader's event-driven model handles naturally. VectorBT may optionally be used later for rapid parameter sweeps once the core logic is validated.
 
 Historical data for backtesting comes from the MT5 broker's own price history (same feed as live execution). Because broker history depth is limited (typically months to a couple of years of M15 bars), the available range must be checked during Foundation phase, and backtest conclusions treated with that limitation in mind.
 
@@ -101,7 +101,7 @@ The build order is **frontend-first**: most of the frontend is built initially (
 1. **Frontend UI (mock data)**: React/TypeScript dashboard with all four views (live monitoring, backtest lab, audit/history, settings/risk controls) rendered against mock data — validate look and feel before wiring anything real.
 2. **Foundation backend**: MT5 demo account connection, MongoDB schema, basic FastAPI backend, price ingestion pipeline; check available broker history depth.
 3. **Risk engine**: Build the volatility/Kelly-based position sizing, daily-loss/drawdown gates, and total-open-risk cap as a standalone, unit-tested component, since this governs account safety.
-4. **Backtesting core**: NautilusTrader strategy skeleton with the H4/M15 setup-detector rules (EMA trend + levels + RSI + candle patterns) and equity curve output — validate the pipeline before adding AI.
+4. **Backtesting core**: Backtrader strategy skeleton (app/backtest/ runner) with the H4/M15 setup-detector rules (EMA trend + levels + RSI + candle patterns) and equity curve output — validate the pipeline before adding AI.
 5. **AI integration**: TimesFM forecasting service (XAU/USD + DXY), economic calendar + Currents API news ingestion, then the LangGraph multi-agent pipeline (technical, forecast, macro, trader, risk-gate agents) feeding into the existing risk engine — firing only on flagged setups.
 6. **Live execution loop**: 24/5 scheduler polling MT5 (rollover and news windows blocked), running the event-driven agent pipeline, and sending orders through the same risk gate used in backtesting to preserve backtest-to-live parity.
 7. **Integration**: Connect the frontend to real backend APIs (REST + WebSocket), replacing all mock data.
@@ -109,7 +109,7 @@ The build order is **frontend-first**: most of the frontend is built initially (
 
 ## Key Risks and Practical Cautions
 
-Gold is highly sensitive to USD strength, real yields, and geopolitical/news shocks, so any forecasting model (including TimesFM) should be treated as probabilistic input, not ground truth, and combined with hard news-event filters (deterministic no-trade windows around NFP/FOMC/CPI releases from the economic calendar) rather than relying purely on statistical forecasts[^14]. LLM agents introduce latency and non-determinism, so the deterministic risk-gate must remain pure code, not an LLM call, to guarantee consistent enforcement of drawdown and position limits even if an agent's reasoning is flawed[^10]. Finally, since backtest-to-live parity is the biggest execution risk, NautilusTrader's shared backtest/live strategy code is the primary mitigation — but parity must still be verified explicitly during the integration and paper-trading phases.
+Gold is highly sensitive to USD strength, real yields, and geopolitical/news shocks, so any forecasting model (including TimesFM) should be treated as probabilistic input, not ground truth, and combined with hard news-event filters (deterministic no-trade windows around NFP/FOMC/CPI releases from the economic calendar) rather than relying purely on statistical forecasts[^14]. LLM agents introduce latency and non-determinism, so the deterministic risk-gate must remain pure code, not an LLM call, to guarantee consistent enforcement of drawdown and position limits even if an agent's reasoning is flawed[^10]. Finally, since backtest-to-live parity is the biggest execution risk, Backtrader's shared setup-detector/risk-engine code paths via the app/backtest/ runner are the primary mitigation — but parity must still be verified explicitly during the integration and paper-trading phases.
 
 ---
 

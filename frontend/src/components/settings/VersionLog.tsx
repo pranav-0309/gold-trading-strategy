@@ -55,8 +55,10 @@ interface VersionLogProps {
 }
 
 /**
- * Version log — newest first (mockApi prepends). When the newest version id
- * changes, the first row slides in with a GSAP tween; the rest stay put.
+ * Version log — newest first (the store prepends server-minted versions).
+ * Display-only: diff params render opaquely, never mapped to form fields.
+ * When the newest version id changes, the first row slides in with a GSAP
+ * tween; the rest stay put.
  */
 export function VersionLog({ versions, loading }: VersionLogProps) {
   const tbodyRef = useRef<HTMLTableSectionElement>(null)

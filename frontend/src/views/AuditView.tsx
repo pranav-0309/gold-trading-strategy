@@ -1,30 +1,39 @@
 /**
  * Audit / History — "Every decision, every trade — fully traceable."
  *
- * Two tabs over one client-side cache (fetched once from the audit store, so
- * filter changes never refetch):
- *  - Trades: closed trades with search + filters + sorting, click → detail.
+ * Two tabs over the real REST transport (via the audit store):
+ *  - Trades: closed trades newest-first (open legs excluded server-side),
+ *    click → detail.
  *  - Agent Runs: every pipeline run (traded or not), click → detail.
  *
- * The detail Sheet joins trades ↔ runs client-side via `trade.agentRunId`.
+ * Each panel loads, fails, and retries independently and names its surface.
+ * The store holds the server-filtered lists, so an empty list here means
+ * genuinely empty (no closed trades yet / no runs before the first setup) —
+ * rendered with an honest empty state and a next action. Text search/sort
+ * inside the tabs stays client-side over the fetched server list.
  */
 import { useEffect, useMemo, useState } from 'react'
 import type { AgentRun, Trade } from '@/api/contract'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { ScrollText } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { Inbox, ScrollText } from 'lucide-react'
 import { TradesTab } from '@/components/audit/TradesTab'
 import { RunsTab } from '@/components/audit/RunsTab'
 import { DetailSheet, type AuditSelection } from '@/components/audit/DetailSheet'
-import { ErrorState, SheetSkeleton } from '@/components/audit/bits'
+import { EmptyState, ErrorState, SheetSkeleton } from '@/components/audit/bits'
 import { makeEquityAtEntry } from '@/components/audit/format'
 import { useAuditStore } from '@/store/audit'
 
 export default function AuditView() {
   const trades = useAuditStore((s) => s.trades)
   const runs = useAuditStore((s) => s.runs)
-  const loading = useAuditStore((s) => s.loading)
-  const error = useAuditStore((s) => s.error)
+  const tradesLoading = useAuditStore((s) => s.tradesLoading)
+  const runsLoading = useAuditStore((s) => s.runsLoading)
+  const tradesError = useAuditStore((s) => s.tradesError)
+  const runsError = useAuditStore((s) => s.runsError)
   const load = useAuditStore((s) => s.load)
+  const retryTrades = useAuditStore((s) => s.retryTrades)
+  const retryRuns = useAuditStore((s) => s.retryRuns)
 
   const [selection, setSelection] = useState<AuditSelection | null>(null)
   const [tab, setTab] = useState('trades')
@@ -33,17 +42,15 @@ export default function AuditView() {
     void load()
   }, [load])
 
-  // Join map + equity model, recomputed only when data lands.
+  // Join map + equity model, recomputed when the fetched lists change identity.
+  // Rows are ≤50, so the recompute cost is negligible.
   const runsById = useMemo(() => {
     const map = new Map<string, AgentRun>()
     for (const r of runs) map.set(r.id, r)
     return map
-  }, [runs.length, loading]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [runs])
 
-  const equityAtEntry = useMemo(
-    () => makeEquityAtEntry(trades),
-    [trades.length, loading], // eslint-disable-line react-hooks/exhaustive-deps
-  )
+  const equityAtEntry = useMemo(() => makeEquityAtEntry(trades), [trades])
 
   const openTrade = (trade: Trade) => {
     const run = trade.agentRunId ? runsById.get(trade.agentRunId) : undefined
@@ -53,8 +60,6 @@ export default function AuditView() {
   const openRun = (run: AgentRun) => {
     setSelection({ kind: 'run', run })
   }
-
-  const retry = () => void load()
 
   return (
     <div className="mx-auto flex h-full max-w-7xl flex-col gap-4 px-4 py-6">
@@ -76,21 +81,43 @@ export default function AuditView() {
         </TabsList>
 
         <TabsContent value="trades" className="min-h-0 flex-1">
-          {error ? (
-            <ErrorState label="audit data" onRetry={retry} />
-          ) : loading ? (
+          {tradesError ? (
+            <ErrorState label="trades" onRetry={() => void retryTrades()} />
+          ) : tradesLoading && trades.length === 0 ? (
             <SheetSkeleton />
+          ) : trades.length === 0 ? (
+            <EmptyState
+              icon={Inbox}
+              title="No closed trades yet"
+              hint="Loop-closed trades appear here newest-first once positions close — open legs are excluded."
+              action={
+                <Button variant="outline" size="sm" onClick={() => setTab('runs')}>
+                  View agent runs
+                </Button>
+              }
+            />
           ) : (
-            <TradesTab trades={trades} loading={false} onSelect={openTrade} />
+            <TradesTab trades={trades} loading={tradesLoading} onSelect={openTrade} />
           )}
         </TabsContent>
         <TabsContent value="runs" className="min-h-0 flex-1">
-          {error ? (
-            <ErrorState label="audit data" onRetry={retry} />
-          ) : loading ? (
+          {runsError ? (
+            <ErrorState label="agent runs" onRetry={() => void retryRuns()} />
+          ) : runsLoading && runs.length === 0 ? (
             <SheetSkeleton />
+          ) : runs.length === 0 ? (
+            <EmptyState
+              icon={Inbox}
+              title="No agent runs yet"
+              hint="Runs appear here after the first setup triggers the pipeline."
+              action={
+                <Button variant="outline" size="sm" onClick={() => setTab('trades')}>
+                  View trades
+                </Button>
+              }
+            />
           ) : (
-            <RunsTab runs={runs} loading={false} onSelect={openRun} />
+            <RunsTab runs={runs} loading={runsLoading} onSelect={openRun} />
           )}
         </TabsContent>
       </Tabs>

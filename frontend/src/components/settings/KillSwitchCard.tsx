@@ -12,6 +12,8 @@ import { useAppStore } from '@/store/app'
  */
 export function KillSwitchCard() {
   const paused = useAppStore((s) => s.systemState === 'paused')
+  const killWarning = useAppStore((s) => s.killWarning)
+  const failedCount = killWarning?.length ?? 0
   const [open, setOpen] = useState(false)
 
   return (
@@ -39,7 +41,11 @@ export function KillSwitchCard() {
               )}
             />
             <span className="font-mono text-sm font-medium tracking-wide">
-              {paused ? 'PAUSED — ALL POSITIONS FLATTENED, ENTRIES BLOCKED' : 'ACTIVE — SYSTEM TRADING'}
+              {paused
+                ? failedCount > 0
+                  ? `PAUSED — ENTRIES BLOCKED, ${failedCount} POSITION(S) FAILED TO CLOSE`
+                  : 'PAUSED — ALL POSITIONS FLATTENED, ENTRIES BLOCKED'
+                : 'ACTIVE — SYSTEM TRADING'}
             </span>
           </div>
           <p className="mt-2 text-xs text-muted-foreground">
@@ -57,6 +63,22 @@ export function KillSwitchCard() {
       >
         {paused ? 'Resume trading' : 'Trigger kill switch'}
       </Button>
+
+      {paused && failedCount > 0 && killWarning ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-loss/40 bg-loss/5 px-3 py-2.5 text-xs text-foreground/80"
+        >
+          <p className="font-medium">
+            Paused, but {failedCount} position(s) failed to close:
+          </p>
+          <ul className="mt-1 flex max-h-24 flex-col gap-0.5 overflow-y-auto font-mono text-[11px]">
+            {killWarning.map((ticket) => (
+              <li key={ticket}>{ticket}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       <KillSwitchDialog open={open} onOpenChange={setOpen} />
     </div>

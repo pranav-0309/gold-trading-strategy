@@ -5,19 +5,14 @@ import { CountUp } from '@/components/motion/CountUp'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ThemeToggle } from '@/components/shell/ThemeToggle'
 import { useAppStore } from '@/store/app'
+import { useConnectionStore } from '@/store/connection'
 import { useMarketStore } from '@/store/market'
 import { sessionForHourUtc } from '@/lib/session'
 import { ThresholdBar, exportLossRatio } from '@/lib/threshold'
 import type { TradingSession } from '@/api/contract'
+import { SESSION_LABELS } from '@/components/audit/format'
 
 type SessionInfo = { session: TradingSession; label: string }
-
-const SESSION_LABELS: Record<TradingSession, string> = {
-  asian: 'Asian',
-  london: 'London',
-  newyork: 'New York',
-  rollover: 'Rollover',
-}
 
 function gmtClock(d: Date): string {
   const p = (n: number) => String(n).padStart(2, '0')
@@ -30,9 +25,18 @@ const usd = (v: number) =>
     maximumFractionDigits: 2,
   })}`
 
+/** Human data-age for the stream readout — ms-granular when fresh. */
+function fmtAge(ageMs: number): string {
+  if (ageMs < 1000) return `${Math.max(0, Math.round(ageMs))}ms`
+  if (ageMs < 60_000) return `${(ageMs / 1000).toFixed(1)}s`
+  return `${Math.floor(ageMs / 60_000)}m ${Math.floor((ageMs % 60_000) / 1000)}s`
+}
+
 export function TopBar() {
   const systemState = useAppStore((s) => s.systemState)
   const account = useMarketStore((s) => s.account)
+  const connStatus = useConnectionStore((s) => s.status)
+  const lastEventAt = useConnectionStore((s) => s.lastEventAt)
   const [clock, setClock] = useState(() => new Date())
 
   useEffect(() => {
@@ -49,6 +53,9 @@ export function TopBar() {
     ? exportLossRatio(dailyPnl, account.equity * (account.dailyLossCapPct / 100))
     : 0
   const ddRatio = account ? account.drawdownPct / account.drawdownGatePct : 0
+
+  const dataAgeMs = lastEventAt == null ? null : clock.getTime() - lastEventAt
+  const stale = dataAgeMs != null && dataAgeMs > 5000
 
   return (
     <header
@@ -80,6 +87,28 @@ export function TopBar() {
       </div>
 
       <div className="flex-1" />
+
+      {/* data-age readout — a stalled stream is visible even while "live" */}
+      <div
+        className="hidden shrink-0 items-center gap-1.5 text-xs sm:flex"
+        title={
+          connStatus === 'live'
+            ? 'Time since the last stream event'
+            : `Stream ${connStatus} — last event shown`
+        }
+      >
+        <span
+          aria-hidden
+          className={cn(
+            'size-1.5 rounded-full',
+            connStatus === 'live' && !stale && 'bg-profit motion-safe:animate-pulse',
+            (connStatus !== 'live' || stale) && 'bg-loss',
+          )}
+        />
+        <span className="leading-none font-numeric tabular-nums text-muted-foreground">
+          {dataAgeMs == null ? 'no data yet' : `data ${fmtAge(dataAgeMs)} old`}
+        </span>
+      </div>
 
       {/* (c) daily P&L + (d) drawdown + (e) equity/balance */}
       {account ? (

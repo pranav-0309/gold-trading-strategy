@@ -1,20 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Ban, Timer } from 'lucide-react'
-import { stageMessages } from '@/store/backtest'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 
 interface RunProgressProps {
   progress: number
+  status: 'queued' | 'running'
+  /** Server run start, UTC epoch ms — elapsed is measured from here. Falls
+   * back to mount time when the run object isn't selected yet. */
+  startedAt?: number
   onCancel: () => void
-}
-
-function stageMessage(progress: number): string {
-  const idx = Math.min(
-    stageMessages.length - 1,
-    Math.floor(Math.max(0, Math.min(1, progress)) * stageMessages.length),
-  )
-  return stageMessages[idx]
 }
 
 function fmtElapsed(seconds: number): string {
@@ -23,17 +18,18 @@ function fmtElapsed(seconds: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-export function RunProgress({ progress, onCancel }: RunProgressProps) {
-  const startRef = useRef(0)
-  const [elapsed, setElapsed] = useState(0)
+export function RunProgress({ progress, status, startedAt, onCancel }: RunProgressProps) {
+  const [elapsed, setElapsed] = useState(() =>
+    startedAt != null ? Math.max(0, (Date.now() - startedAt) / 1000) : 0,
+  )
 
   useEffect(() => {
-    startRef.current = Date.now()
+    const anchor = startedAt ?? Date.now()
     const id = setInterval(() => {
-      setElapsed((Date.now() - startRef.current) / 1000)
+      setElapsed(Math.max(0, (Date.now() - anchor) / 1000))
     }, 200)
     return () => clearInterval(id)
-  }, [])
+  }, [startedAt])
 
   const pct = Math.round(Math.max(0, Math.min(1, progress)) * 100)
 
@@ -46,7 +42,9 @@ export function RunProgress({ progress, onCancel }: RunProgressProps) {
               <span className="absolute inline-flex size-full rounded-full bg-foreground/40 motion-safe:animate-ping" />
               <span className="relative inline-flex size-2 rounded-full bg-foreground/70" />
             </span>
-            <p className="text-sm text-foreground">{stageMessage(progress)}</p>
+            <p className="text-sm text-foreground">
+              {status === 'queued' ? 'Run queued…' : 'Run running…'}
+            </p>
           </div>
           <span className="font-mono font-numeric text-xs text-muted-foreground">{pct}%</span>
         </div>

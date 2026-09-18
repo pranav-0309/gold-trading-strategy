@@ -9,7 +9,7 @@ Phase 0 ──► Phase 1 ──► Phase 2 ──► Phase 3 ──► Phase 4 
 Project     Frontend    Backend      Risk +      AI          Live loop   Frontend/
 setup       (mock)      foundation   backtest    agents                  integration
             (look &     (MT5, DB,    core        (TimesFM,   + demo      + demo
-             feel)       API)         (Nautilus)  LangGraph)  trading     validation
+              feel)       API)         (Backtrader)  LangGraph)  trading     validation
 ```
 
 ---
@@ -97,10 +97,10 @@ setup       (mock)      foundation   backtest    agents                  integra
 - [ ] ATR-based trailing stop option (configurable)
 - [ ] Time-based exit rule: close stale positions before weekend close (configurable)
 
-**Backtesting (NautilusTrader)**
+**Backtesting (Backtrader)**
 - [ ] Setup detector as shared, pure-Python component (used identically in backtest & live): H4 20/50 EMA bias, H1 key levels, M15 RSI + rejection candle patterns
-- [ ] NautilusTrader strategy wiring: feed setup detector + risk engine, simulate fills with realistic spread/slippage
-- [ ] Load MT5 history (from Phase 0 depth check) into NautilusTrader
+- [ ] Backtrader strategy wiring via the app/backtest/ runner (bt_strategy.py): feed setup detector + risk engine, simulate fills with realistic spread/slippage
+- [ ] Load MT5 history (from Phase 0 depth check) into Backtrader
 - [ ] Backtest runner service: accept parameters, run, persist results + per-trade risk-model inputs to MongoDB
 - [ ] Results JSON matching the Phase 1 backtest-lab contract (equity curve, drawdown, trade list, Sharpe/Sortino/max-DD/win rate)
 
@@ -159,7 +159,7 @@ setup       (mock)      foundation   backtest    agents                  integra
 **Tasks**
 - [ ] WebSocket wiring: live price/PnL/agent-feed streams to the live dashboard
 - [ ] REST wiring: positions, trades, predictions, audit history, config, kill switch, backtest lab (run + results)
-- [ ] Backtest lab live: launch real NautilusTrader runs from the UI and render persisted results
+- [ ] Backtest lab live: launch real Backtrader runs from the UI and render persisted results
 - [ ] Kill-switch end-to-end: dashboard button → flatten + pause → manual re-enable
 - [ ] Remove all mock data layers
 - [ ] Cross-cutting: loading/error/empty states, reconnection handling, latency indicators for agent runs

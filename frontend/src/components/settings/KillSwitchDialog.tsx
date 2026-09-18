@@ -23,6 +23,7 @@ interface KillSwitchDialogProps {
  */
 export function KillSwitchDialog({ open, onOpenChange }: KillSwitchDialogProps) {
   const paused = useAppStore((s) => s.systemState === 'paused')
+  const killWarning = useAppStore((s) => s.killWarning)
   const triggerKillSwitch = useAppStore((s) => s.triggerKillSwitch)
   const resumeTrading = useAppStore((s) => s.resumeTrading)
   const [pending, setPending] = useState(false)
@@ -36,9 +37,18 @@ export function KillSwitchDialog({ open, onOpenChange }: KillSwitchDialogProps) 
         toast.success('Trading resumed — entries permitted again')
       } else {
         await triggerKillSwitch()
-        toast.error('Kill switch triggered — positions flattened, entries blocked')
+        const warning = useAppStore.getState().killWarning
+        if (warning && warning.length > 0) {
+          toast.warning(
+            `Kill switch paused trading, but ${warning.length} position(s) failed to close — see Settings for the ticket list.`,
+          )
+        } else {
+          toast.error('Kill switch triggered — positions flattened, entries blocked')
+        }
       }
       onOpenChange(false)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Kill switch request failed.')
     } finally {
       setPending(false)
     }
@@ -55,6 +65,21 @@ export function KillSwitchDialog({ open, onOpenChange }: KillSwitchDialogProps) 
               : 'All open positions are flattened at market and the system pauses. New agent runs are blocked. This cannot be undone — hold the button to confirm.'}
           </DialogDescription>
         </DialogHeader>
+        {paused && killWarning && killWarning.length > 0 ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-loss/40 bg-loss/5 px-3 py-2.5 text-xs text-foreground/80"
+          >
+            <p className="font-medium">
+              Paused, but {killWarning.length} position(s) failed to close:
+            </p>
+            <ul className="mt-1 flex max-h-24 flex-col gap-0.5 overflow-y-auto font-mono text-[11px]">
+              {killWarning.map((ticket) => (
+                <li key={ticket}>{ticket}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
         <HoldToConfirmButton
           variant={paused ? 'default' : 'destructive'}
           onConfirm={() => void confirm()}

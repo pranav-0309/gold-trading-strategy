@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Ban, FlaskConical } from 'lucide-react'
+import { Ban, FlaskConical, TriangleAlert } from 'lucide-react'
 import type { BacktestParams } from '@/api/contract'
 import { DEFAULT_RISK_CONFIG, TRADING_SESSIONS } from '@/api/contract'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
-import { EmptyState } from '@/components/audit/bits'
+import { Skeleton } from '@/components/ui/skeleton'
+import { EmptyState, ErrorState } from '@/components/audit/bits'
 import { StaggerIn } from '@/components/audit/StaggerIn'
 import { ParamsForm } from '@/components/backtest/ParamsForm'
 import { RunProgress } from '@/components/backtest/RunProgress'
@@ -53,9 +55,16 @@ export default function BacktestView() {
   const running = useBacktestStore((s) => s.running)
   const progress = useBacktestStore((s) => s.progress)
   const displayed = useBacktestStore((s) => s.displayed)
+  const detailLoading = useBacktestStore((s) => s.detailLoading)
+  const detailError = useBacktestStore((s) => s.detailError)
+  const startError = useBacktestStore((s) => s.startError)
+  const conflictRunId = useBacktestStore((s) => s.conflictRunId)
   const start = useBacktestStore((s) => s.start)
   const cancel = useBacktestStore((s) => s.cancel)
   const select = useBacktestStore((s) => s.select)
+  const retryDisplayed = useBacktestStore((s) => s.retryDisplayed)
+  const clearStartError = useBacktestStore((s) => s.clearStartError)
+  const clearConflict = useBacktestStore((s) => s.clearConflict)
   const teardown = useBacktestStore((s) => s.teardown)
 
   useEffect(() => {
@@ -71,17 +80,33 @@ export default function BacktestView() {
     return null
   }, [params.dateFrom, params.dateTo])
 
+  const conflictRun = useMemo(
+    () => historyRows.find((r) => r.id === conflictRunId) ?? null,
+    [historyRows, conflictRunId],
+  )
+
   const xDomain = useMemo<[number, number] | undefined>(() => {
     const curve = displayed?.equityCurve
     if (!curve || curve.length < 2) return undefined
     return [curve[0].t, curve[curve.length - 1].t]
   }, [displayed])
 
+  const run = () => {
+    if (dateError == null) void start(params)
+  }
+
   const completed =
-    !running && displayed?.status === 'complete' && displayed.stats
+    !running && !detailLoading && !detailError && displayed?.status === 'complete' && displayed.stats
       ? { run: displayed, stats: displayed.stats }
       : null
-  const cancelled = !running && displayed?.status === 'cancelled' ? displayed : null
+  const failed = !running && !detailLoading && displayed?.status === 'failed' ? displayed : null
+  const cancelled =
+    !running && !detailLoading && !detailError && displayed?.status === 'cancelled'
+      ? displayed
+      : null
+  const showEmpty = completed == null && failed == null && cancelled == null
+  const neverRan =
+    showEmpty && !historyLoading && !historyError && historyRows.length === 0
 
   return (
     <div className="mx-auto max-w-[1600px] px-4 py-6">
@@ -90,27 +115,80 @@ export default function BacktestView() {
         <div className="col-span-12 flex flex-col gap-4 lg:col-span-4">
           <ParamsForm
             params={params}
-            onChange={setParams}
-            onRun={() => {
-              if (dateError == null) start(params)
+            onChange={(next) => {
+              if (startError) clearStartError()
+              setParams(next)
             }}
+            onRun={run}
             running={running}
             dateError={dateError}
           />
+          {startError ? (
+            <p role="alert" className="text-[11px] text-loss">
+              {startError}
+            </p>
+          ) : null}
           <RunHistory
             runs={historyRows}
             loading={historyLoading}
             error={historyError}
             onRetry={() => void loadHistory()}
             selectedId={displayed?.id ?? null}
-            onSelect={select}
+            onSelect={(r) => void select(r)}
           />
         </div>
 
         {/* Right — results */}
         <div className="col-span-12 flex flex-col gap-4 lg:col-span-8">
+          {conflictRunId ? (
+            <Card data-view-card>
+              <CardContent className="flex flex-col gap-2">
+                <p className="text-sm text-foreground">A backtest is already running</p>
+                <p className="text-xs text-muted-foreground">
+                  The server runs one backtest at a time — there is no queue.
+                  {conflictRun ? ' Pick up the in-progress run below.' : ''}
+                </p>
+                <div className="flex gap-2">
+                  {conflictRun ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => {
+                        clearConflict()
+                        void select(conflictRun)
+                      }}
+                    >
+                      View in-progress run
+                    </Button>
+                  ) : null}
+                  <Button type="button" variant="outline" size="sm" onClick={clearConflict}>
+                    Dismiss
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          ) : null}
           {running ? (
-            <RunProgress progress={progress} onCancel={cancel} />
+            <RunProgress
+              progress={progress}
+              status={displayed?.status === 'queued' ? 'queued' : 'running'}
+              startedAt={displayed?.startedAt}
+              onCancel={() => void cancel()}
+            />
+          ) : detailLoading ? (
+            <Card data-view-card>
+              <CardContent className="flex flex-col gap-2">
+                <Skeleton className="h-8 w-1/3" />
+                <Skeleton className="h-40 w-full" />
+                <Skeleton className="h-40 w-full" />
+              </CardContent>
+            </Card>
+          ) : detailError ? (
+            <Card data-view-card>
+              <CardContent>
+                <ErrorState label="run details" onRetry={() => void retryDisplayed()} />
+              </CardContent>
+            </Card>
           ) : completed ? (
             <StaggerIn className="flex flex-col gap-4" stagger={0.05}>
               <StatsPanel
@@ -142,6 +220,16 @@ export default function BacktestView() {
 
               <TradeList trades={completed.run.trades ?? []} />
             </StaggerIn>
+          ) : failed ? (
+            <Card data-view-card>
+              <CardContent>
+                <EmptyState
+                  icon={TriangleAlert}
+                  title={failed.error?.message ? `Run failed — ${failed.error.message}` : 'Run failed'}
+                  hint="The run failed before producing results."
+                />
+              </CardContent>
+            </Card>
           ) : cancelled ? (
             <Card data-view-card>
               <CardContent>
@@ -152,7 +240,22 @@ export default function BacktestView() {
                 />
               </CardContent>
             </Card>
-          ) : (
+          ) : showEmpty && neverRan ? (
+            <Card data-view-card>
+              <CardContent>
+                <EmptyState
+                  icon={FlaskConical}
+                  title="No backtests yet"
+                  hint="Run a backtest to see the equity curve, drawdown and the full trade ledger"
+                  action={
+                    <Button type="button" size="sm" onClick={run} disabled={dateError != null}>
+                      Run a backtest
+                    </Button>
+                  }
+                />
+              </CardContent>
+            </Card>
+          ) : showEmpty ? (
             <Card data-view-card>
               <CardContent>
                 <EmptyState
@@ -162,7 +265,7 @@ export default function BacktestView() {
                 />
               </CardContent>
             </Card>
-          )}
+          ) : null}
         </div>
       </div>
     </div>

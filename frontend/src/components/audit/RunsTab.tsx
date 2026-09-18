@@ -1,10 +1,13 @@
 /**
  * RunsTab — chronological log of every agent run (traded or not), newest
- * first. Outcome filter + setup-description search, both client-side.
+ * first. Outcome filter is server-side (pushed to the audit store
+ * debounced); setup-description search stays client-side over the fetched
+ * server list.
  */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Inbox, Search } from 'lucide-react'
-import type { AgentRun } from '@/api/contract'
+import type { AgentRun, AgentRunFilter } from '@/api/contract'
+import { useAuditStore } from '@/store/audit'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -36,15 +39,27 @@ const ALL = 'all'
 export function RunsTab({ runs, loading, onSelect }: RunsTabProps) {
   const [query, setQuery] = useState('')
   const [outcome, setOutcome] = useState(ALL)
+  const setRunFilter = useAuditStore((s) => s.setRunFilter)
 
+  // Server-side filter (debounced): outcome only — clear/empty omits the
+  // param so the server returns all outcomes. Text search stays client-side.
+  useEffect(() => {
+    const filter: AgentRunFilter = {}
+    if (outcome !== ALL) filter.outcome = outcome as AgentRun['outcome']
+    const id = setTimeout(() => {
+      void setRunFilter(filter)
+    }, 350)
+    return () => clearTimeout(id)
+  }, [outcome, setRunFilter])
+
+  // Client-side: text search over the fetched server list only.
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return runs.filter((r) => {
-      if (outcome !== ALL && r.outcome !== outcome) return false
       if (q && !r.setup.description.toLowerCase().includes(q)) return false
       return true
     })
-  }, [runs, query, outcome])
+  }, [runs, query])
 
   return (
     <div className="flex flex-col gap-3">

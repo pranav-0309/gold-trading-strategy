@@ -63,4 +63,5 @@ function Button({
   )
 }
 
+// eslint-disable-next-line react/only-export-components -- variant map co-located with its component by design (shadcn pattern)
 export { Button, buttonVariants }

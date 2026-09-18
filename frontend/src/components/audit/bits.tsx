@@ -120,6 +120,7 @@ export interface AgentMeta {
   role: string
 }
 
+// eslint-disable-next-line react/only-export-components -- static agent metadata shared by the audit components in this file
 export const AGENT_META: Record<AgentName, AgentMeta> = {
   technical: { icon: ChartLine, label: 'Technical', role: 'Structure & momentum' },
   forecast: { icon: BrainCircuit, label: 'Forecast', role: 'TimesFM quantiles' },

@@ -27,7 +27,10 @@ function StepRow({ step }: { step: AgentRun['steps'][number] }) {
         <Icon strokeWidth={1.5} className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="text-xs font-medium">{meta.label}</span>
         <span className="font-mono text-[10px] text-muted-foreground">{step.model}</span>
-        <span className="ml-auto font-mono text-[10px] text-muted-foreground/70">
+        <span
+          title={`${meta.label} step latency`}
+          className="ml-auto rounded-full border px-1.5 py-0.5 font-mono text-[10px] whitespace-nowrap text-muted-foreground"
+        >
           {fmtMs(step.latencyMs)}
         </span>
       </div>
@@ -112,6 +115,9 @@ export function AgentFeed({ runs, loading }: AgentFeedProps) {
                     </AccordionTrigger>
                     <AccordionContent>
                       <div className="flex flex-col gap-1.5 pb-2">
+                        <p className="text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
+                          Agent debate · {fmtMs(runLatencyMs(run))} total
+                        </p>
                         {run.steps.length === 0 ? (
                           <p className="text-xs text-muted-foreground">
                             No agent steps recorded for this run.

@@ -47,10 +47,78 @@ EquityProvenance = Literal["live", "reconciled"]
 _OPEN = "open"
 _CLOSED = "closed"
 
+#: Contract ``TradingSession`` values accepted as a ``session`` filter (mirrors
+#: ``TradingSession`` in ``app.backtest.runner``). ``"unknown"`` is stored on
+#: adopted/externally-opened legs and passed through on reads, but it is NOT a
+#: valid filter value.
+KNOWN_TRADE_SESSIONS = ("asian", "london", "newyork", "rollover")
+
+#: Valid ``direction`` / ``outcome`` filter values (the ``TradeDoc`` unions).
+TRADE_DIRECTIONS = ("long", "short")
+TRADE_OUTCOMES = ("win", "loss", "breakeven")
+
 
 def _without_id(document: dict[str, Any]) -> dict[str, Any]:
     """Return ``document`` without its server-side ``_id``."""
     return {key: value for key, value in document.items() if key != "_id"}
+
+
+def _stored_float(value: Any, default: float = 0.0, *, field: str = "value") -> float:
+    """Return ``value`` as float when it is a stored number, else ``default``.
+
+    Log-and-coerce on unexpected types (anything neither int/float nor None):
+    the row still maps to ``default``, but the coercion leaves a signal in the
+    logs instead of rendering silently (e.g. a corrupt ``lots`` as ``0.0``).
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if value is not None:
+        logger.warning(
+            "Coercing non-numeric stored value",
+            extra=log_extra(field=field, value_type=type(value).__name__),
+        )
+    return default
+
+
+def to_contract_trade(document: dict[str, Any]) -> dict[str, Any]:
+    """Reshape one ``trades`` document to the contract ``Trade`` (field-for-field).
+
+    ``id`` is the MT5 ticket as a string (stable, unique, consistent with
+    ``Position.id = str(ticket)``); pre-ticket legacy rows without a ticket
+    fall back to the server-side ``_id`` so ``id`` is never empty. The
+    ``session`` value passes through as stored — including ``"unknown"`` on
+    adopted/externally-opened legs. ``rMultiple``/``mfe``/``mae`` pass the
+    stored values through (``0.0`` when absent, e.g. loop-closed trades) and
+    are never computed here.
+    """
+    ticket_raw = document.get("ticket")
+    ticket = str(ticket_raw) if ticket_raw is not None else None
+    raw_id = document.get("_id")
+    trade_id = ticket if ticket is not None else (str(raw_id) if raw_id is not None else "")
+    lifecycle_raw = document.get("lifecycle")
+    lifecycle = list(lifecycle_raw) if isinstance(lifecycle_raw, list) else []
+    return {
+        "id": trade_id,
+        "ticket": ticket,
+        "direction": document.get("direction"),
+        "lots": _stored_float(document.get("lots"), field="lots"),
+        "entry": _stored_float(document.get("entry"), field="entry"),
+        "exit": _stored_float(document.get("exit"), field="exit"),
+        "sl": _stored_float(document.get("sl"), field="sl"),
+        "tp": _stored_float(document.get("tp"), field="tp"),
+        "openedAt": document.get("openedAt"),
+        "closedAt": document.get("closedAt"),
+        "pnl": _stored_float(document.get("pnl"), field="pnl"),
+        "rMultiple": _stored_float(document.get("rMultiple"), field="rMultiple"),
+        "outcome": document.get("outcome"),
+        "session": document.get("session"),
+        "mfe": _stored_float(document.get("mfe"), field="mfe"),
+        "mae": _stored_float(document.get("mae"), field="mae"),
+        "closeReason": document.get("closeReason"),
+        "agentRunId": document.get("agentRunId"),
+        "lifecycle": lifecycle,
+        "riskInputs": document.get("riskInputs"),
+    }
 
 
 class TradeLifecycleRepository:
@@ -275,6 +343,42 @@ class TradeLifecycleRepository:
         """Return the number of open legs (the managed-ticket count)."""
         return await self._collection.count_documents({"status": _OPEN})
 
+    async def list_closed(
+        self,
+        *,
+        direction: str | None = None,
+        outcome: str | None = None,
+        session: str | None = None,
+        from_ms: int | None = None,
+        to_ms: int | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return newest-first closed trades reshaped to the contract ``Trade``.
+
+        Open legs (``status`` ``"open"``) are excluded; rows without a
+        ``status`` (pre-Phase-5 documents) are included. The ``from``/``to``
+        window bounds ``closedAt``. A non-positive limit yields [].
+        """
+        query: dict[str, Any] = {"status": {"$ne": _OPEN}}
+        if direction is not None:
+            query["direction"] = direction
+        if outcome is not None:
+            query["outcome"] = outcome
+        if session is not None:
+            query["session"] = session
+        window: dict[str, Any] = {}
+        if from_ms is not None:
+            window["$gte"] = from_ms
+        if to_ms is not None:
+            window["$lte"] = to_ms
+        if window:
+            query["closedAt"] = window
+        if limit <= 0:
+            return []
+        cursor = self._collection.find(query).sort("closedAt", DESCENDING).limit(limit)
+        documents = await cursor.to_list(length=limit)
+        return [to_contract_trade(doc) for doc in documents]
+
 
 class EquityCurveRepository:
     """``equity_curve`` writes with ``live|reconciled`` provenance (plan §8)."""
@@ -393,10 +497,14 @@ class LoopStateRepository:
 __all__ = [
     "EquityCurveRepository",
     "EquityProvenance",
+    "KNOWN_TRADE_SESSIONS",
     "LifecycleActor",
     "LifecycleKind",
     "LoopStateRepository",
+    "TRADE_DIRECTIONS",
+    "TRADE_OUTCOMES",
     "TradeDirection",
     "TradeLifecycleRepository",
     "TradeOutcome",
+    "to_contract_trade",
 ]

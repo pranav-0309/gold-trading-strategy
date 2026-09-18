@@ -1,28 +1,30 @@
 /**
- * XAU/USD Trading System — API Contract (Phase 6 integration target).
+ * XAU/USD Trading System — API Contract.
  *
  * This file is the SINGLE SOURCE OF TRUTH for the interface between the
- * React dashboard and the future Python backend. In Phase 6 the backend
- * (FastAPI + WebSocket) implements `TradingApi` and emits the `StreamEvent`
- * shapes defined below; the entire `api/mock/` directory is deleted and
- * nothing else changes.
+ * React dashboard and the Python backend (FastAPI + WebSocket), which
+ * implements `TradingApi` and emits the `StreamEvent` shapes defined below.
  *
  * Auth: the real client attaches `Authorization: Bearer <token>` to every REST
  * call and passes `?token=` on the WebSocket URL.
  *
  * RULES:
  * - Frontend components must ONLY import types from this file.
- * - Components must NEVER import from `api/mock/*` directly — all mock data
- *   flows through the zustand stores (`store/market.ts`, `store/app.ts`),
- *   which are the only modules allowed to touch the mock layer.
  */
 
 // ---------------------------------------------------------------------------
 // Market
 // ---------------------------------------------------------------------------
 
-/** Intraday trading sessions (GMT-based). */
-export type TradingSession = 'asian' | 'london' | 'newyork' | 'rollover';
+/**
+ * Intraday trading sessions (GMT-based).
+ *
+ * `'unknown'` is honest passthrough, not a real session: adopted /
+ * externally-opened legs are stored with session `"unknown"` because the
+ * opening session was never observed (metadata loss). Never offer it as a
+ * session-window choice.
+ */
+export type TradingSession = 'asian' | 'london' | 'newyork' | 'rollover' | 'unknown';
 
 export const TRADING_SESSIONS: readonly TradingSession[] = [
   'asian',
@@ -172,6 +174,11 @@ export interface Trade {
   mfe: number;
   /** Maximum adverse excursion (USD). */
   mae: number;
+  /**
+   * Why the position closed (served by the backend). Absent on older
+   * payloads — render "—".
+   */
+  closeReason?: string;
 }
 
 export interface TradeFilter {
@@ -303,12 +310,25 @@ export interface TradingApi {
   getHistory(timeframe: Timeframe): Promise<Candle[]>;
   getTrades(filter?: TradeFilter): Promise<Trade[]>;
   getAgentRuns(filter?: AgentRunFilter): Promise<AgentRun[]>;
+  /**
+   * Full run detail for one agent run (GET /api/agent-runs/{id}).
+   * The server returns the contract fields plus audit extras (forecast ref,
+   * provenance, totals) — passed through, not reshaped. Optional: transports
+   * that only serve lists (e.g. the mock) omit it.
+   */
+  getAgentRun?(id: string): Promise<AgentRun>;
   getRiskConfig(): Promise<RiskConfig>;
   saveRiskConfig(cfg: RiskConfig, reason: string): Promise<ConfigVersion>;
   getConfigVersions(): Promise<ConfigVersion[]>;
   startBacktest(params: BacktestParams): Promise<BacktestRun>;
   getBacktestRun(id: string): Promise<BacktestRun>;
   getBacktestHistory(): Promise<BacktestRun[]>;
+  /**
+   * Cancel a queued/running backtest (DELETE /api/backtests/{id}).
+   * Returns the updated run. 409 when the run is already terminal, 404 when
+   * unknown. Optional: list-only transports omit it.
+   */
+  cancelBacktest?(id: string): Promise<BacktestRun>;
   triggerKillSwitch(): Promise<void>;
   resumeTrading(): Promise<void>;
 }

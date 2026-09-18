@@ -13,7 +13,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 
-/** Plausible OpenRouter model identifiers (mock list). */
+/** Plausible OpenRouter model identifiers (static list). */
 const MODELS = [
   'anthropic/claude-sonnet-4.6',
   'openai/gpt-5.2',
@@ -32,7 +32,7 @@ const AGENT_ROWS: { agent: AgentName; label: string; defaultModel: (typeof MODEL
   { agent: 'risk', label: 'Risk Manager', defaultModel: 'anthropic/claude-sonnet-4.6' },
 ]
 
-/** Static mock estimate — fine-print readout, muted mono. */
+/** Static spend estimate — fine-print readout, muted mono. */
 const SPEND_ESTIMATE = '$1.20/day · ~$36/month'
 
 export function AgentConfigCard() {
@@ -54,10 +54,10 @@ export function AgentConfigCard() {
   const testConnection = async () => {
     if (testing) return
     setTesting(true)
-    // Mock: pretend to hit the OpenRouter /models endpoint.
+    // Simulated check: pretend to hit the OpenRouter /models endpoint.
     await new Promise((resolve) => setTimeout(resolve, 1200))
     setTesting(false)
-    toast.success('Connection test passed — OpenRouter reachable, key valid')
+    toast.success('Simulated check passed — no request sent')
   }
 
   return (
@@ -139,7 +139,7 @@ export function AgentConfigCard() {
           ) : (
             <Plug className="size-3.5" strokeWidth={1.5} />
           )}
-          {testing ? 'Testing…' : 'Test connection'}
+          {testing ? 'Simulating…' : 'Simulated check'}
         </Button>
       </div>
     </div>

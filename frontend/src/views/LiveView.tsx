@@ -12,9 +12,12 @@ import { TIMEFRAMES } from '@/api/contract'
 import { useMarketStore } from '@/store/market'
 import { sessionForHourUtc } from '@/lib/session'
 import { Card, CardContent } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { ErrorState } from '@/components/audit/bits'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PriceChart, type SetupMarker } from '@/components/charts/PriceChart'
 import { HeroPrice } from '@/components/live/HeroPrice'
+import { LoopStatusPill } from '@/components/live/LoopStatusPill'
 import { AccountCard } from '@/components/live/AccountCard'
 import { PositionsTable } from '@/components/live/PositionsTable'
 import { AgentFeed } from '@/components/live/AgentFeed'
@@ -50,6 +53,10 @@ export default function LiveView() {
   const positions = useMarketStore((s) => s.positions)
   const account = useMarketStore((s) => s.account)
   const agentRuns = useMarketStore((s) => s.agentRuns)
+  const initError = useMarketStore((s) => s.initError)
+  const candlesError = useMarketStore((s) => s.candlesError)
+  const init = useMarketStore((s) => s.init)
+  const refreshCandles = useMarketStore((s) => s.refreshCandles)
 
   useEffect(() => {
     const id = setInterval(() => setClock(new Date()), 1000)
@@ -65,6 +72,13 @@ export default function LiveView() {
 
   const activeCandles = candles[timeframe]
   const loading = account === null
+  // First tick-or-snapshot gates the hero price: until then bid/ask stay 0 so
+  // HeroPrice renders its built-in placeholder instead of flashing 0.00.
+  const priceHydrated = tick !== null || account !== null
+  // Initial hydration failed and nothing has arrived since (no REST snapshot,
+  // no socket account_snapshot): name the surface with a retry instead of
+  // eternal skeletons. init() is idempotent — safe to re-run.
+  const showInitError = initError !== null && account === null
 
   const setups = useMemo<SetupMarker[]>(() => {
     const times = activeCandles.map((c) => c.time)
@@ -91,9 +105,9 @@ export default function LiveView() {
       <Card data-view-card className="gap-0 py-4">
         <CardContent>
           <HeroPrice
-            bid={tick?.bid ?? 0}
-            ask={tick?.ask ?? 0}
-            spread={spread}
+            bid={priceHydrated ? (tick?.bid ?? 0) : 0}
+            ask={priceHydrated ? (tick?.ask ?? 0) : 0}
+            spread={priceHydrated ? spread : 0}
             h4Candles={candles.H4}
             session={session}
           />
@@ -101,12 +115,30 @@ export default function LiveView() {
       </Card>
 
       <div className="grid grid-cols-12 gap-3">
+        {/* Loop status — indicator only; start/stop lives in Settings. */}
+        <div className="col-span-12 flex">
+          <LoopStatusPill />
+        </div>
+
+        {showInitError ? (
+          <div className="col-span-12">
+            <Card data-view-card>
+              <CardContent>
+                <ErrorState label="live data" onRetry={() => void init()} />
+              </CardContent>
+            </Card>
+          </div>
+        ) : null}
+
         {/* Price chart */}
         <div className="col-span-12 lg:col-span-8">
           <div data-view-chart className="h-full rounded-xl bg-card ring-1 ring-foreground/10">
             <Tabs
               value={timeframe}
-              onValueChange={(v) => setTimeframe(v as Timeframe)}
+              onValueChange={(v) => {
+                setTimeframe(v as Timeframe)
+                useMarketStore.setState({ candlesError: null })
+              }}
               className="gap-0"
             >
               <div className="flex items-center justify-between px-4 pt-3">
@@ -121,6 +153,24 @@ export default function LiveView() {
                   ))}
                 </TabsList>
               </div>
+              {candlesError !== null ? (
+                <div className="flex items-center justify-between gap-2 px-4 pt-2">
+                  <p
+                    role="alert"
+                    className="font-mono text-[11px] text-muted-foreground"
+                  >
+                    Couldn&apos;t refresh {timeframe} candles — showing
+                    last-known bars
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void refreshCandles(timeframe)}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              ) : null}
               {TIMEFRAMES.map((tf) => (
                 <TabsContent key={tf} value={tf} className="px-2 pb-2">
                   {tf === timeframe ? (
