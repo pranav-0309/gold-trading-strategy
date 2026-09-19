@@ -30,9 +30,6 @@ MACRO_OK = {
 TRADER_OK = {
     "decision": "trade",
     "direction": "long",
-    "entry": 2650.0,
-    "sl": 2645.0,
-    "tp": 2660.0,
     "confidence": 0.7,
     "rationale": "Analysts agree.",
 }
@@ -128,10 +125,17 @@ def test_macro_truncated() -> None:
 
 
 def test_trader_trade_and_pass() -> None:
-    out, _ = parse_trader(_fenced(TRADER_OK))
-    assert (out.decision, out.entry, out.sl, out.tp) == ("trade", 2650.0, 2645.0, 2660.0)
+    out, dropped = parse_trader(_fenced(TRADER_OK))
+    assert (out.decision, out.direction, out.confidence) == ("trade", "long", 0.7)
+    assert dropped == []
+    # Legacy price fields are stripped, never parsed: the engine owns levels.
+    legacy, dropped_legacy = parse_trader(
+        json.dumps(dict(TRADER_OK, entry=2650.0, sl=2645.0, tp=2660.0))
+    )
+    assert (legacy.decision, legacy.direction) == ("trade", "long")
+    assert dropped_legacy == ["entry", "sl", "tp"]
     passed, _ = parse_trader(json.dumps(TRADER_PASS))
-    assert (passed.decision, passed.entry) == ("pass", None)
+    assert (passed.decision, passed.direction) == ("pass", "none")
 
 
 def test_trader_wrong_enum() -> None:
@@ -139,8 +143,8 @@ def test_trader_wrong_enum() -> None:
         parse_trader(json.dumps(dict(TRADER_OK, decision="maybe")))
 
 
-def test_trader_trade_missing_prices() -> None:
-    bad = {key: value for key, value in TRADER_OK.items() if key != "sl"}
+def test_trader_trade_missing_confidence() -> None:
+    bad = {key: value for key, value in TRADER_OK.items() if key != "confidence"}
     with pytest.raises(MalformedResponse):
         parse_trader(json.dumps(bad))
 

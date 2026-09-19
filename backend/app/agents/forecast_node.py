@@ -14,8 +14,8 @@ to an ``unavailable`` slot like every other analyst.
 from __future__ import annotations
 
 import os
-from dataclasses import asdict, dataclass
-from typing import Any
+from dataclasses import asdict, dataclass, replace
+from typing import TYPE_CHECKING, Any
 
 from app.agents.state import AnalystResult, LLMClient, StepRecord, now_ms, sha256_hex
 from app.forecast.interface import ForecastResult
@@ -23,6 +23,17 @@ from app.llm.client import LLMError
 from app.llm.config import AgentLLMConfig
 from app.llm.parsing import ForecastOutput, MalformedResponse, parse_forecast
 from app.llm.prompts import build_forecast_prompt
+from app.llm.tools import (
+    FORECAST_TOOL_SPECS,
+    CalcToolExecutor,
+)
+from app.llm.tools import (
+    compute_expected_move_pct as _tools_expected_move_pct,
+)
+
+if TYPE_CHECKING:
+    from app.llm.tools import ToolExecutor
+    from app.settings import Settings
 
 
 def _env_int(name: str, default: int) -> int:
@@ -42,14 +53,40 @@ class ForecastNodeConfig:
 
     v1 carries a single knob: how many horizon steps are quoted into the
     prompt summary. Interpretation behaviour itself is prompt-pinned.
+    Wave 5 adds the agentic calculator-tool loop budget (plan §5 C2).
     """
 
     summary_steps: int = 12
+    max_tool_iters: int = 2
 
     @classmethod
     def from_env(cls) -> ForecastNodeConfig:
-        """Build from ``FORECAST_NODE_*`` env vars, falling back to defaults."""
-        return cls(summary_steps=_env_int("FORECAST_NODE_SUMMARY_STEPS", 12))
+        """Build from ``FORECAST_NODE_*``/``FORECAST_*`` env vars, falling back to defaults."""
+        return cls(
+            summary_steps=_env_int("FORECAST_NODE_SUMMARY_STEPS", 12),
+            max_tool_iters=_env_int("FORECAST_MAX_TOOL_ITERS", 2),
+        )
+
+    @classmethod
+    def from_settings(cls, settings: Settings | None = None) -> ForecastNodeConfig:
+        """Build from ``Settings`` (Wave 2 wiring); missing attrs fall back, never raises."""
+        try:
+            max_tool_iters = int(getattr(settings, "forecast_max_tool_iters", 2))
+        except (TypeError, ValueError):
+            max_tool_iters = 2
+        return cls(max_tool_iters=max_tool_iters)
+
+
+def compute_expected_move_pct(last_close: float, point_last: float) -> float:
+    """Deterministic pct validator (plan §5 C2).
+
+    Exact math lives in :mod:`app.llm.tools` (reused, not duplicated);
+    this wrapper only guards the non-positive-``last_close`` edge the
+    executor rejects, pinning it to ``0.0`` so the validator never raises.
+    """
+    if last_close <= 0:
+        return 0.0
+    return _tools_expected_move_pct(last_close, point_last)
 
 
 def build_forecast_summary(result: ForecastResult, max_steps: int = 12) -> str:
@@ -116,8 +153,18 @@ async def run_forecast(
     llm: LLMClient,
     llm_config: AgentLLMConfig,
     config: ForecastNodeConfig | None = None,
+    *,
+    tools: ToolExecutor | None = None,
 ) -> AnalystResult:
-    """Run the Forecast node over an injected ``ForecastResult``."""
+    """Run the Forecast node over an injected ``ForecastResult``.
+
+    Wave 5 (plan §5 C2): the model must call ``calculate_expected_move_pct``
+    via :meth:`chat_with_tools`; ``tools`` defaults to a local
+    :class:`CalcToolExecutor` so the tool works with no network. Legacy LLM
+    clients without ``chat_with_tools`` fall back to single-shot ``chat_json``.
+    After parsing, ``expected_move_pct`` is validated against the deterministic
+    recompute and overridden (flagged ``move_pct_corrected``) on drift.
+    """
     resolved = config if config is not None else ForecastNodeConfig()
     summary = build_forecast_summary(result, resolved.summary_steps)
     system, user = build_forecast_prompt(summary)
@@ -148,17 +195,59 @@ async def run_forecast(
             ),
         )
     model = llm_config.model_for("forecast")
+    executor: ToolExecutor = tools if tools is not None else CalcToolExecutor()
     try:
-        chat = await llm.chat_json("forecast", system, user)
+        chat_with_tools = getattr(llm, "chat_with_tools", None)
+        if callable(chat_with_tools):
+            chat = await chat_with_tools(
+                "forecast",
+                system,
+                user,
+                tools=FORECAST_TOOL_SPECS,
+                execute=executor.execute,
+                max_iters=resolved.max_tool_iters,
+            )
+        else:
+            chat = await llm.chat_json("forecast", system, user)
     except LLMError as exc:
         return _unavailable(user, model, llm_config.prompt_version, exc.code, str(exc))
+    except MalformedResponse as exc:
+        return _unavailable(user, model, llm_config.prompt_version, "malformed", str(exc))
     except Exception as exc:  # noqa: BLE001 -- transport surprises degrade, never leak
         return _unavailable(user, model, llm_config.prompt_version, "transport-error", str(exc))
     try:
         output, _dropped = parse_forecast(chat.raw)
     except MalformedResponse as exc:
         return _unavailable(user, chat.model, llm_config.prompt_version, "malformed", str(exc))
+    llm_pct = output.expected_move_pct
+    try:
+        last_close = result.last_closes[0]
+        point_last = result.point[0][-1] if result.point is not None else last_close
+        truth = compute_expected_move_pct(last_close, point_last)
+    except (IndexError, TypeError):
+        truth = llm_pct
+    corrected = abs(llm_pct - truth) > 1e-6
+    if corrected:
+        output = replace(output, expected_move_pct=truth)
+    records = list(getattr(chat, "tool_calls", ()) or ())
+    tool_calls = [
+        {
+            "name": record.name,
+            "args": record.args,
+            "preview": record.result_preview,
+            "latency": record.latency_ms,
+        }
+        for record in records
+    ]
     parsed: dict[str, Any] = asdict(output)
+    parsed.update(
+        {
+            "move_pct_source": "deterministic-fallback" if corrected else "tool",
+            "llm_move_pct": llm_pct,
+            "move_pct_corrected": corrected,
+            "tool_calls": tool_calls,
+        }
+    )
     return AnalystResult(
         output=output,
         error_code=None,
@@ -178,4 +267,9 @@ async def run_forecast(
     )
 
 
-__all__ = ["ForecastNodeConfig", "build_forecast_summary", "run_forecast"]
+__all__ = [
+    "ForecastNodeConfig",
+    "build_forecast_summary",
+    "compute_expected_move_pct",
+    "run_forecast",
+]

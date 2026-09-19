@@ -106,8 +106,8 @@ def expected_sl_tp(
     """SL/TP implied by the ATR math (pure; what the prompt instructs).
 
     Long: ``sl = entry - atr*mult``, ``tp = entry + (entry-sl)*rr`` (mirrored
-    for short). Used by tests to assert the contract; the node itself passes
-    the numbers through from the parsed LLM output.
+    for short). Used by tests to assert the contract; the node computes
+    levels deterministically via this function; the LLM outputs direction only.
     """
     sl_distance = atr * config.atr_sl_multiplier
     tp_distance = sl_distance * config.risk_reward
@@ -289,12 +289,15 @@ async def run_trader(
     else:
         direction = "none"
     if decision == "trade" and direction in ("long", "short"):
-        # I2/I3: the ATR math is prompt-only unless enforced here — a
-        # hallucinating model proposing a 650-wide stop or a wrong-side TP
-        # must abstain fail-closed, never flow to sizing.
-        assert output.entry is not None and output.sl is not None and output.tp is not None
+        # Deterministic levels: the LLM outputs direction/conviction only;
+        # the engine owns entry/SL/TP from trigger price + ATR math. The
+        # cross-check below is a side + tolerance sanity guard (fail-closed).
+        computed_entry = float(setup.trigger_price)
+        computed_sl, computed_tp = expected_sl_tp(
+            direction, computed_entry, setup.atr, resolved
+        )
         invalid = validate_trader_levels(
-            direction, output.entry, output.sl, output.tp, setup.atr, resolved
+            direction, computed_entry, computed_sl, computed_tp, setup.atr, resolved
         )
         if invalid is not None:
             return _pass_result(
@@ -305,17 +308,26 @@ async def run_trader(
                 f"Trader proposal failed ATR/TP validation ({invalid}); abstaining.",
                 error_code="invalid-sltp",
             )
+        entry, sl, tp = computed_entry, computed_sl, computed_tp
+    else:
+        entry, sl, tp = None, None, None
     proposal = TraderProposal(
         decision=decision,
         direction=direction,
-        entry=output.entry,
-        sl=output.sl,
-        tp=output.tp,
+        entry=entry,
+        sl=sl,
+        tp=tp,
         confidence=output.confidence,
         rationale=output.rationale,
         reason=None if output.decision == "trade" else "trader-pass",
     )
-    payload: dict[str, Any] = asdict(proposal)
+    payload: dict[str, Any] = {
+        **asdict(proposal),
+        "levels_source": "deterministic",
+        "atr_used": setup.atr,
+        "mult_used": resolved.atr_sl_multiplier,
+        "rr_used": resolved.risk_reward,
+    }
     return TraderResult(
         proposal=proposal,
         step=StepRecord(

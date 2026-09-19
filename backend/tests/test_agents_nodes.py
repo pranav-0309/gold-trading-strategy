@@ -9,11 +9,16 @@ all LLM traffic goes through ``FakeLLM``.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from app.agents.forecast_node import build_forecast_summary, run_forecast
+from app.agents.forecast_node import (
+    build_forecast_summary,
+    compute_expected_move_pct,
+    run_forecast,
+)
 from app.agents.macro import build_calendar_status, build_headlines_text, run_macro
 from app.agents.risk_node import RiskInputs, run_risk
 from app.agents.state import BarBundle, SetupBundle
@@ -24,6 +29,7 @@ from app.forecast.interface import ForecastResult
 from app.llm.config import PROMPT_VERSION, AgentLLMConfig
 from app.llm.fake import FakeLLM
 from app.llm.parsing import ForecastOutput, TechnicalOutput
+from app.llm.tools import CALC_TOOL_NAME
 from app.news.currents import Headline, NewsResult
 from app.news.windows import CalendarSnapshot
 from app.risk.engine import TradeIdea, evaluate
@@ -224,12 +230,65 @@ async def test_technical_timeout_maps_to_unavailable() -> None:
 # --- forecast --------------------------------------------------------------
 
 
+def script_forecast_ok(
+    llm: FakeLLM, result: ForecastResult | None = None, *, llm_pct: float | None = None
+) -> float:
+    """Script one calculator call + final JSON for ``llm``; returns truth pct.
+
+    ``run_forecast`` executes the call via the real ``CalcToolExecutor``, so
+    the recorded tool result is exact math, not a canned string. Pass
+    ``llm_pct`` to make the final JSON disagree with the tool (drift case).
+    """
+    target = result if result is not None else make_forecast_ok()
+    last_close = target.last_closes[0]
+    point_last = target.point[0][-1] if target.point is not None else last_close
+    truth = compute_expected_move_pct(last_close, point_last)
+    final = json.dumps(
+        {
+            "direction": "up",
+            "expected_move_pct": truth if llm_pct is None else llm_pct,
+            "uncertainty": 0.3,
+            "rationale": "Calc tool value used verbatim.",
+        }
+    )
+    llm.script_tools(
+        "forecast",
+        [
+            {
+                "tool_calls": [
+                    {
+                        "name": CALC_TOOL_NAME,
+                        "args": {"last_close": last_close, "point_last": point_last},
+                    }
+                ]
+            },
+            {"final": final},
+        ],
+    )
+    return truth
+
+
 async def test_forecast_success_calls_llm() -> None:
     llm = FakeLLM()
+    truth = script_forecast_ok(llm)
     result = await run_forecast(make_forecast_ok(), llm, AgentLLMConfig())
     assert isinstance(result.output, ForecastOutput)
     assert result.error_code is None
     assert [call[0] for call in llm.calls] == ["forecast"]
+    assert result.output.expected_move_pct == truth
+    assert result.step.output["move_pct_corrected"] is False
+    assert result.step.output["move_pct_source"] == "tool"
+    assert result.step.output["llm_move_pct"] == truth
+
+
+async def test_forecast_wrong_pct_is_corrected_to_truth() -> None:
+    llm = FakeLLM()
+    truth = script_forecast_ok(llm, llm_pct=0.99)
+    result = await run_forecast(make_forecast_ok(), llm, AgentLLMConfig())
+    assert result.output is not None
+    assert result.output.expected_move_pct == truth
+    assert result.step.output["move_pct_corrected"] is True
+    assert result.step.output["llm_move_pct"] == 0.99
 
 
 def test_forecast_summary_names_bands() -> None:
@@ -291,6 +350,7 @@ async def test_macro_headlines_render_into_prompt() -> None:
 
 async def test_trader_happy_carries_no_lots() -> None:
     llm = FakeLLM()
+    script_forecast_ok(llm)
     technical = await run_technical(make_bar_bundle(), llm, AgentLLMConfig())
     forecast = await run_forecast(make_forecast_ok(), llm, AgentLLMConfig())
     macro = await run_macro(make_calendar(), make_news(), llm, AgentLLMConfig())
@@ -298,6 +358,10 @@ async def test_trader_happy_carries_no_lots() -> None:
     assert result.proposal.decision == "trade"
     assert result.proposal.direction == "long"
     assert result.proposal.entry == 2650.0
+    # Deterministic engine levels: exact ATR math, never LLM numbers.
+    expected_sl, expected_tp = expected_sl_tp("long", 2650.0, 2.0, TraderConfig())
+    assert (result.proposal.sl, result.proposal.tp) == (expected_sl, expected_tp)
+    assert result.step.output["levels_source"] == "deterministic"
     assert not hasattr(result.proposal, "lots")
     assert "lots" not in result.step.output
 
@@ -319,6 +383,7 @@ async def test_trader_all_analysts_down_abstains_without_llm_call() -> None:
 async def test_trader_malformed_maps_to_trader_unavailable() -> None:
     llm = FakeLLM()
     llm.script_malformed("trader")
+    script_forecast_ok(llm)
     technical = await run_technical(make_bar_bundle(), llm, AgentLLMConfig())
     forecast = await run_forecast(make_forecast_ok(), llm, AgentLLMConfig())
     macro = await run_macro(make_calendar(), make_news(), llm, AgentLLMConfig())

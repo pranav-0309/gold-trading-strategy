@@ -24,6 +24,7 @@ from test_agents_nodes import (
     make_news,
     make_risk_inputs,
     make_setup,
+    script_forecast_ok,
 )
 
 from app.agents.state import BarBundle, SetupBundle
@@ -118,6 +119,10 @@ def _harness(**overrides: Any) -> dict[str, Any]:
         "risk_inputs": make_risk_inputs(),
     }
     kwargs.update(overrides)
+    if isinstance(kwargs.get("llm"), FakeLLM):
+        # Forecast runs the calculator tool loop: script one exact call so
+        # the node stays valid (fail_with timeouts still take precedence).
+        script_forecast_ok(kwargs["llm"])
     return kwargs
 
 
@@ -148,6 +153,8 @@ async def test_happy_path_trades_with_sized_lots_and_persists() -> None:
 async def test_cost_rollup_matches_pricing_table() -> None:
     summary = await run_pipeline_for_setup(make_setup(), make_bar_bundle(), **_harness())
     # Four LLM steps × (10 prompt + 20 completion) tokens at 0.003/0.015 USD/1K.
+    # FakeLLM reports one usage round per node; the real client sums usage
+    # across tool-loop rounds (covered in test_tool_loop.py).
     assert summary.prompt_tokens == 40
     assert summary.completion_tokens == 80
     assert summary.cost_usd == pytest.approx(40 / 1000 * 0.003 + 80 / 1000 * 0.015)

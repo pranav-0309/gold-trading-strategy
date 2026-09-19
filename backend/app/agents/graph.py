@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import operator
 from dataclasses import asdict, dataclass
-from typing import Annotated, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -38,8 +38,14 @@ from app.agents.technical import TechnicalConfig, run_technical
 from app.agents.trader import TraderConfig, TraderResult, run_trader
 from app.forecast.interface import ForecastResult
 from app.llm.config import AgentLLMConfig
+from app.llm.tools import CalcToolExecutor
 from app.news.currents import NewsResult
 from app.news.windows import CalendarSnapshot
+
+if TYPE_CHECKING:
+    # ToolExecutor is typing-only here: importing exa_tools at runtime would
+    # pull httpx/NewsCache into the graph module (import cycle risk).
+    from app.llm.tools import ToolExecutor
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +66,11 @@ class GraphDeps:
     forecast_config: ForecastNodeConfig | None = None
     macro_config: MacroConfig | None = None
     trader_config: TraderConfig | None = None
+    # Wave 6 (plan §5 B3): tool executors for the agentic nodes. ``None``
+    # means the legacy single-shot path — macro falls back to ``chat_json``
+    # on Currents context, forecast falls back to a local calculator.
+    exa_tools: ToolExecutor | None = None  # ExaMCPToolExecutor for macro
+    forecast_tools: ToolExecutor | None = None  # CalcToolExecutor for forecast
 
 
 class TradingState(TypedDict, total=False):
@@ -126,12 +137,21 @@ def build_graph(deps: GraphDeps) -> Any:
         return {"technical": result, "steps": [result.step]}
 
     async def forecast_branch(state: TradingState) -> dict[str, Any]:
-        result = await run_forecast(deps.forecast, deps.llm, llm_config, deps.forecast_config)
+        forecast_tools: ToolExecutor = (
+            deps.forecast_tools if deps.forecast_tools is not None else CalcToolExecutor()
+        )
+        result = await run_forecast(
+            deps.forecast, deps.llm, llm_config, deps.forecast_config,
+            tools=forecast_tools,
+        )
         degraded = not deps.forecast.success
         return {"forecast_out": result, "steps": [result.step], "forecast_degraded": degraded}
 
     async def macro_node(state: TradingState) -> dict[str, Any]:
-        result = await run_macro(deps.calendar, deps.news, deps.llm, llm_config, deps.macro_config)
+        result = await run_macro(
+            deps.calendar, deps.news, deps.llm, llm_config, deps.macro_config,
+            tools=deps.exa_tools,
+        )
         return {"macro_out": result, "steps": [result.step]}
 
     async def trader_node(state: TradingState) -> dict[str, Any]:

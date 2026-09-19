@@ -8,15 +8,21 @@ twice on 429/5xx/timeout with backoff, and maps every failure to a typed error
 """
 
 import asyncio
+import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from app.llm.config import AGENT_NAMES, AgentLLMConfig
 from app.llm.parsing import MalformedResponse
+from app.llm.tools import ToolCallRecord
+
+if TYPE_CHECKING:
+    from app.llm.tools import ToolExecutor  # noqa: F401 -- boundary doc; avoids runtime cycle
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +69,13 @@ class ChatResult:
     def cost_usd(self, config: AgentLLMConfig) -> float:
         """Estimate this call's USD cost via the config pricing table."""
         return config.cost_usd(self.model, self.prompt_tokens, self.completion_tokens)
+
+
+@dataclass(frozen=True, slots=True)
+class ChatResultWithCalls(ChatResult):
+    """``ChatResult`` plus the executed tool-call audit trail (plan §5 A2)."""
+
+    tool_calls: tuple[ToolCallRecord, ...] = ()
 
 
 class OpenRouterClient:
@@ -151,6 +164,230 @@ class OpenRouterClient:
                 return self._result_from_response(agent, resolved_model, response, latency_ms)
         raise AssertionError("unreachable")  # pragma: no cover
 
+    async def chat_with_tools(
+        self,
+        agent: str,
+        system: str,
+        user: str,
+        *,
+        tools: list[dict],
+        execute: Callable[[str, dict[str, Any]], Awaitable[str]],
+        max_iters: int = 4,
+        model: str | None = None,
+        timeout_s: float | None = 120.0,
+    ) -> ChatResultWithCalls:
+        """Run an agentic tool loop for ``agent`` (plan §5 A2).
+
+        POSTs ``tools=`` + ``tool_choice="auto"`` (no ``response_format`` —
+        OpenRouter rejects tools+strict-json combos on some models). When the
+        model returns ``tool_calls``, each call is executed via ``execute``
+        (exceptions become ``"error: executor-<Type>"`` strings), the
+        assistant + tool messages are appended, and the loop re-POSTs. When
+        no ``tool_calls`` come back, the content is the final JSON string.
+
+        Total loop budget ``timeout_s`` seconds (default 120s, inside the
+        300s graph budget; ``None`` disables the budget). Each round's POST
+        is clamped to ``min(remaining, openrouter_timeout_s)``; exceeding
+        the budget before/after a round raises ``LLMTimeout``.
+
+        Raises ``LLMTimeout`` / ``LLMProviderError`` / ``MalformedResponse``.
+        """
+        if agent not in AGENT_NAMES:
+            raise ValueError(f"Unknown agent {agent!r}; expected one of {AGENT_NAMES}")
+        resolved_model = model or self._config.model_for(agent)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+        headers = {"Authorization": f"Bearer {self._config.openrouter_api_key or ''}"}
+        if self._config.http_referer:
+            headers["HTTP-Referer"] = self._config.http_referer
+        if self._config.x_title:
+            headers["X-Title"] = self._config.x_title
+        url = self._config.openrouter_base_url.rstrip("/") + CHAT_COMPLETIONS_PATH
+
+        records: list[ToolCallRecord] = []
+        total_prompt = 0
+        total_completion = 0
+        last_text = ""
+        started = time.perf_counter()
+        deadline = time.monotonic() + timeout_s if timeout_s is not None else None
+        async with httpx.AsyncClient(
+            transport=self._transport, timeout=self._config.openrouter_timeout_s
+        ) as http:
+            for _ in range(max_iters):
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise LLMTimeout(agent, "tool loop budget exceeded")
+                    request_timeout = min(remaining, self._config.openrouter_timeout_s)
+                else:
+                    request_timeout = self._config.openrouter_timeout_s
+                payload = {
+                    "model": resolved_model,
+                    "messages": messages,
+                    "temperature": self._config.temperature_for(agent),
+                    "tools": tools,
+                    "tool_choice": "auto",
+                }
+                response = await self._post_with_retry(
+                    http, url, headers, payload, agent, timeout=request_timeout
+                )
+                last_text = response.text
+                try:
+                    body: Any = response.json()
+                except ValueError as exc:
+                    raise MalformedResponse(
+                        agent, f"response is not JSON: {exc}", response.text
+                    ) from exc
+                content, raw_calls = _dig_message(body)
+                usage = body.get("usage", {}) if isinstance(body, dict) else {}
+                prompt_tokens = usage.get("prompt_tokens", 0) if isinstance(usage, dict) else 0
+                completion_tokens = (
+                    usage.get("completion_tokens", 0) if isinstance(usage, dict) else 0
+                )
+                try:
+                    total_prompt += int(prompt_tokens)
+                    total_completion += int(completion_tokens)
+                except (TypeError, ValueError) as exc:
+                    raise MalformedResponse(
+                        agent, f"non-integer usage: {usage!r}", response.text
+                    ) from exc
+                if not raw_calls:
+                    if not isinstance(content, str) or not content:
+                        raise MalformedResponse(
+                            agent, "missing final content", response.text
+                        )
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise LLMTimeout(agent, "tool loop budget exceeded")
+                    latency_ms = (time.perf_counter() - started) * 1000.0
+                    return ChatResultWithCalls(
+                        agent=agent,
+                        model=resolved_model,
+                        raw=content,
+                        prompt_tokens=total_prompt,
+                        completion_tokens=total_completion,
+                        latency_ms=latency_ms,
+                        tool_calls=tuple(records),
+                    )
+                executed: list[tuple[str, str, str, str]] = []
+                for index, call in enumerate(raw_calls):
+                    fn = call.get("function", {}) if isinstance(call, dict) else {}
+                    if not isinstance(fn, dict):
+                        fn = {}
+                    name = fn.get("name", "")
+                    if not isinstance(name, str):
+                        name = ""
+                    raw_args = fn.get("arguments", "{}")
+                    if isinstance(raw_args, dict):
+                        args = raw_args
+                        args_str = json.dumps(raw_args)
+                    elif isinstance(raw_args, str):
+                        args_str = raw_args
+                        try:
+                            args = json.loads(raw_args) if raw_args.strip() else {}
+                        except ValueError:
+                            args = {}
+                        if not isinstance(args, dict):
+                            args = {}
+                    else:
+                        args = {}
+                        args_str = "{}"
+                    call_id = (
+                        call.get("id") if isinstance(call, dict) else None
+                    ) or f"call_{len(records) + index}"
+                    if not isinstance(call_id, str):
+                        call_id = f"call_{len(records) + index}"
+                    call_started = time.perf_counter()
+                    try:
+                        result = await execute(name, args)
+                    except Exception as exc:  # noqa: BLE001 -- executor fault in-loop
+                        result = f"error: executor-{type(exc).__name__}"
+                    if not isinstance(result, str):
+                        result = str(result)
+                    call_latency_ms = (time.perf_counter() - call_started) * 1000.0
+                    records.append(
+                        ToolCallRecord(
+                            name=name,
+                            args=args,
+                            result_preview=result[:2000],
+                            latency_ms=call_latency_ms,
+                        )
+                    )
+                    executed.append((call_id, name, args_str, result))
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": args_str},
+                        }
+                        for call_id, name, args_str, _ in executed
+                    ],
+                }
+                messages.append(assistant_msg)
+                for call_id, _, _, result in executed:
+                    messages.append(
+                        {"role": "tool", "tool_call_id": call_id, "content": result}
+                    )
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise LLMTimeout(agent, "tool loop budget exceeded")
+        raise MalformedResponse(agent, "tool loop exhausted", last_text)
+
+    async def _post_with_retry(
+        self,
+        http: httpx.AsyncClient,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        agent: str,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        """POST one chat payload with the same retry policy as ``chat_json``."""
+        attempts = self._max_retries + 1
+        for attempt in range(1, attempts + 1):
+            try:
+                kwargs: dict[str, Any] = {"headers": headers, "json": payload}
+                if timeout is not None:
+                    kwargs["timeout"] = timeout
+                response = await http.post(url, **kwargs)
+            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                logger.warning(
+                    "llm.chat transport error",
+                    extra={"agent": agent, "attempt": attempt, "error": str(exc)},
+                )
+                if attempt == attempts:
+                    raise LLMTimeout(agent, f"attempt {attempt}: {exc}") from exc
+                await asyncio.sleep(self._backoff_base_s * (2 ** (attempt - 1)))
+                continue
+            if response.status_code in RETRYABLE_STATUS:
+                logger.warning(
+                    "llm.chat retryable status",
+                    extra={
+                        "agent": agent,
+                        "attempt": attempt,
+                        "status": response.status_code,
+                    },
+                )
+                if attempt == attempts:
+                    raise LLMProviderError(
+                        agent,
+                        f"status {response.status_code} after {attempts} attempts",
+                        response.status_code,
+                    )
+                await asyncio.sleep(self._backoff_base_s * (2 ** (attempt - 1)))
+                continue
+            if response.status_code >= 400:
+                raise LLMProviderError(
+                    agent,
+                    f"status {response.status_code}: {response.text[:200]}",
+                    response.status_code,
+                )
+            return response
+        raise AssertionError("unreachable")  # pragma: no cover
+
     @staticmethod
     def _result_from_response(
         agent: str, model: str, response: httpx.Response, latency_ms: float
@@ -196,10 +433,35 @@ def _dig_content(body: Any) -> str | None:
     return content if isinstance(content, str) else None
 
 
+def _dig_message(body: Any) -> tuple[str | None, list[dict[str, Any]] | None]:
+    """Return ``(content, tool_calls)`` from an OpenAI-style response body."""
+    if not isinstance(body, dict):
+        return (None, None)
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return (None, None)
+    first = choices[0]
+    if not isinstance(first, dict):
+        return (None, None)
+    message = first.get("message")
+    if not isinstance(message, dict):
+        return (None, None)
+    content = message.get("content")
+    tool_calls = message.get("tool_calls")
+    return (
+        content if isinstance(content, str) else None,
+        tool_calls
+        if isinstance(tool_calls, list)
+        and all(isinstance(call, dict) for call in tool_calls)
+        else None,
+    )
+
+
 __all__ = [
     "CHAT_COMPLETIONS_PATH",
     "MAX_RETRIES",
     "ChatResult",
+    "ChatResultWithCalls",
     "LLMError",
     "LLMProviderError",
     "LLMTimeout",

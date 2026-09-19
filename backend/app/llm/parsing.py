@@ -70,9 +70,6 @@ class MacroOutput:
 class TraderOutput:
     decision: str
     direction: str
-    entry: float | None
-    sl: float | None
-    tp: float | None
     confidence: float
     rationale: str
 
@@ -209,18 +206,6 @@ def parse_macro(raw: str) -> tuple[MacroOutput, list[str]]:
     )
 
 
-def _optional_price(fields: dict[str, object], agent: str, raw: str, name: str) -> float | None:
-    value = fields.get(name)
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise MalformedResponse(agent, f"{name!r} must be a number, got {value!r}", raw)
-    result = float(value)
-    if result <= 0:
-        raise MalformedResponse(agent, f"{name!r} must be positive, got {result}", raw)
-    return result
-
-
 def parse_trader(raw: str) -> tuple[TraderOutput, list[str]]:
     """Parse a Trader agent body. Returns ``(output, dropped_fields)``."""
     agent = "trader"
@@ -228,25 +213,16 @@ def parse_trader(raw: str) -> tuple[TraderOutput, list[str]]:
         agent,
         raw,
         _extract_object(_strip_fences(raw), agent, raw),
-        {"decision", "direction", "entry", "sl", "tp", "confidence", "rationale"},
+        {"decision", "direction", "confidence", "rationale"},
     )
     decision = _require_enum(fields, agent, raw, "decision", TRADER_DECISIONS)
     direction = _require_enum(fields, agent, raw, "direction", TRADER_DIRECTIONS)
-    entry = _optional_price(fields, agent, raw, "entry")
-    sl = _optional_price(fields, agent, raw, "sl")
-    tp = _optional_price(fields, agent, raw, "tp")
-    if decision == "trade":
-        if direction == "none":
-            raise MalformedResponse(agent, "trade decision requires a long/short direction", raw)
-        if entry is None or sl is None or tp is None:
-            raise MalformedResponse(agent, "trade decision requires entry/sl/tp", raw)
+    if decision == "trade" and direction not in ("long", "short"):
+        raise MalformedResponse(agent, "trade decision requires a long/short direction", raw)
     return (
         TraderOutput(
             decision=decision,
             direction=direction,
-            entry=entry,
-            sl=sl,
-            tp=tp,
             confidence=_require_number(fields, agent, raw, "confidence", 0.0, 1.0),
             rationale=_require_rationale(fields, agent, raw),
         ),

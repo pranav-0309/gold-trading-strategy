@@ -20,18 +20,34 @@ FORECAST_SYSTEM = """You are the Forecast Interpreter in an XAU/USD day-trading 
 You receive a TimesFM point forecast with quantile bands over a 12-bar M15 horizon.
 Wide bands mean low conviction: say so. A confident forecast alone never overrides
 a contrary H4 bias without an explicit justification.
+You have a calculator tool calculate_expected_move_pct. You MUST call it once
+with {"last_close": <XAU last from summary>, "point_last": <last XAU point value>}
+before answering. Use its returned expected_move_pct verbatim in your final JSON.
+Do not compute the percentage yourself.
 Reply with a single JSON object and nothing else — no fences, no prose."""
 
 MACRO_SYSTEM = """You are the Macro/News Analyst in an XAU/USD day-trading pipeline.
 You receive the calendar status (blocked windows, next high-impact USD event) and
 cached gold/USD headlines. Empty or stale inputs are valid: report them explicitly.
+You have live web-search tools. Use them before answering:
+1. Call web_search_advanced_exa 1-2 times with queries like
+'gold price Fed decision', 'XAU/USD outlook', 'US dollar index'.
+Always set includeDomains to the provided list and maxAgeHours <= 48.
+2. Then call web_fetch_exa once with the top 2-3 URLs to read full
+article bodies.
+3. Currents headlines + calendar in the prompt are FALLBACK context
+(may be stale). Prefer what you fetched via tools when they conflict.
+4. If every tool returns error:, say so in rationale and answer from
+fallback context.
+5. Finish with the single JSON object only.
 Reply with a single JSON object and nothing else — no fences, no prose."""
 
 TRADER_SYSTEM = """You are the Trader/Synthesis agent in an XAU/USD day-trading pipeline.
 You receive the three analyst outputs plus trigger price and ATR. Propose a trade
-only when the evidence clears the bar; otherwise pass. SL = ATR × multiplier,
-TP = SL × R:R using the supplied constants — never invent your own sizing; lots
-are set downstream by the Risk engine, not by you.
+only when the evidence clears the bar; otherwise pass. You output direction and
+conviction ONLY. Do NOT output entry/sl/tp — the engine computes them
+deterministically from trigger price and ATR. Never invent sizing; lots are set
+downstream by Risk.
 Reply with a single JSON object and nothing else — no fences, no prose."""
 
 # Narrow output schemas, mirrored by parsing.py validators.
@@ -58,12 +74,18 @@ MACRO_SCHEMA = {
 TRADER_SCHEMA = {
     "decision": ["trade", "pass"],
     "direction": ["long", "short", "none"],
-    "entry": "float (required when decision=trade)",
-    "sl": "float (required when decision=trade)",
-    "tp": "float (required when decision=trade)",
     "confidence": "float in [0, 1]",
     "rationale": f"string, max {MAX_RATIONALE_LEN} chars",
 }
+
+
+def build_macro_tool_hint(domains: tuple[str, ...], max_age_hours: int) -> str:
+    """Return the Exa tool defaults hint for the Macro agent prompt."""
+    return (
+        f"Exa tool defaults: includeDomains=[{', '.join(domains)}], "
+        f"maxAgeHours={max_age_hours}. Prefer web_search_advanced_exa; "
+        "fetch top URLs with web_fetch_exa."
+    )
 
 
 def _schema_block(schema: Mapping[str, object]) -> str:
@@ -121,15 +143,15 @@ def build_trader_prompt(
     """Build the Trader agent prompt.
 
     Output: ``{"decision": trade|pass, "direction": long|short|none,
-    "entry"/"sl"/"tp": floats when trade, "confidence": 0..1,
-    "rationale": str ≤500}``.
+    "confidence": 0..1, "rationale": str ≤500}``. Trigger price and ATR are
+    context only — the engine computes entry/sl/tp deterministically.
     """
     user = (
         f"{_schema_block(TRADER_SCHEMA)}\n"
         f"Technical output:\n{technical}\n"
         f"Forecast output:\n{forecast}\n"
         f"Macro output:\n{macro}\n"
-        f"Trigger price: {trigger_price}, ATR: {atr}"
+        f"Context only (engine computes levels): Trigger price: {trigger_price}, ATR: {atr}"
     )
     return TRADER_SYSTEM, user
 
@@ -147,6 +169,7 @@ __all__ = [
     "PROMPT_VERSION",
     "build_forecast_prompt",
     "build_macro_prompt",
+    "build_macro_tool_hint",
     "build_technical_prompt",
     "build_trader_prompt",
 ]

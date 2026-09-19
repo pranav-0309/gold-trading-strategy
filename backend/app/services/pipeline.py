@@ -23,8 +23,10 @@ from uuid import uuid4
 
 import httpx
 
+from app.agents.forecast_node import ForecastNodeConfig
 from app.agents.graph import GraphDeps, PipelineRunResult
 from app.agents.graph import run_pipeline as run_graph
+from app.agents.macro import MacroConfig
 from app.agents.repository import AgentRunsRepository, RunProvenance, StoredRun
 from app.agents.risk_node import RiskInputs
 from app.agents.state import BarBundle, LLMClient, RunTotals, SetupBundle, StepRecord
@@ -38,6 +40,7 @@ from app.forecast.timesfm_service import get_singleton as get_forecaster
 from app.forecast.windows import ForecastConfig, OhlcReader, build_forecast_window
 from app.llm.client import OpenRouterClient
 from app.llm.config import AgentLLMConfig
+from app.llm.tools import CalcToolExecutor
 from app.logging_setup import log_extra
 from app.news.cache import NewsCache
 from app.news.calendar import (
@@ -49,6 +52,7 @@ from app.news.calendar import (
     should_refresh,
 )
 from app.news.currents import CurrentsClient, CurrentsConfig, NewsResult
+from app.news.exa_tools import ExaMCPToolExecutor, ExaToolConfig
 from app.news.windows import CalendarSnapshot, WindowsConfig, evaluate_calendar
 from app.services.config_service import ConfigService
 from app.services.runtime_state import RuntimeStateService
@@ -94,6 +98,11 @@ class PipelineSummary:
     calendar_stale: bool
     news_degraded: bool
     steps: tuple[StepRecord, ...] = ()
+    # Wave 6 (plan §5 B3): Exa tool usage read off the macro step extras
+    # after the graph completes. Defaulted so old readers/constructors
+    # (incl. _backstop) keep working unchanged.
+    exa_tools_used: bool = False
+    exa_tool_calls: int = 0
 
 
 _Flight: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
@@ -178,6 +187,40 @@ def resolve_phase4_configs(settings: Settings) -> tuple[
         WindowsConfig.from_settings(settings),
         CurrentsConfig.from_settings(settings),
     )
+
+
+def resolve_phase4_configs_with_exa(settings: Settings) -> tuple[
+    AgentLLMConfig,
+    ForecastConfig,
+    CalendarConfig,
+    WindowsConfig,
+    CurrentsConfig,
+    ExaToolConfig,
+]:
+    """Build every Phase 4 config plus the Exa tool config (Wave 6, plan §5 B3).
+
+    Kept separate from :func:`resolve_phase4_configs` (which stays a 5-tuple)
+    so existing unpacking callers outside this module keep working.
+    """
+    llm_cfg, fc_cfg, cal_cfg, win_cfg, cur_cfg = resolve_phase4_configs(settings)
+    return (llm_cfg, fc_cfg, cal_cfg, win_cfg, cur_cfg, ExaToolConfig.from_settings(settings))
+
+
+def _exa_usage_from_steps(steps: list[StepRecord] | tuple[StepRecord, ...]) -> tuple[bool, int]:
+    """Read Exa tool usage off the macro step extras (plan §5 B3).
+
+    ``run_macro`` records ``tools_used: bool`` and ``tool_calls: list`` in
+    ``StepRecord.output`` when the tool loop ran; the legacy ``chat_json``
+    path records neither. Missing keys mean "no tools" — never raise here.
+    """
+    for step in steps:
+        if step.agent != "macro" or not isinstance(step.output, dict):
+            continue
+        tools_used = bool(step.output.get("tools_used", False))
+        tool_calls = step.output.get("tool_calls", [])
+        count = len(tool_calls) if isinstance(tool_calls, (list, tuple)) else 0
+        return tools_used, count
+    return False, 0
 
 
 def default_trader_config() -> TraderConfig:
@@ -375,6 +418,7 @@ def _summarize(
     wall_latency_ms: float,
 ) -> PipelineSummary:
     """Map the graph result to the caller-facing summary."""
+    exa_tools_used, exa_tool_calls = _exa_usage_from_steps(result.steps)
     return PipelineSummary(
         run_id=result.run_id,
         triggered_at_ms=result.triggered_at_ms,
@@ -390,6 +434,8 @@ def _summarize(
         calendar_stale=result.calendar_stale,
         news_degraded=result.news_degraded,
         steps=tuple(result.steps),
+        exa_tools_used=exa_tools_used,
+        exa_tool_calls=exa_tool_calls,
     )
 
 
@@ -411,6 +457,8 @@ async def run_pipeline_for_setup(
     news: NewsResult | None = None,
     currents_config: CurrentsConfig | None = None,
     trader_config: TraderConfig | None = None,
+    macro_config: MacroConfig | None = None,
+    forecast_node_config: ForecastNodeConfig | None = None,
     risk_inputs: RiskInputs | None = None,
     equity: float | None = None,
     spec: SymbolSpec | None = None,
@@ -438,7 +486,7 @@ async def run_pipeline_for_setup(
     triggered_at_ms = utc_to_epoch_ms(now)
     setup_id = _setup_id(setup)
     if settings is not None:
-        wired = resolve_phase4_configs(settings)
+        wired = resolve_phase4_configs_with_exa(settings)
         resolved_llm_config = llm_config if llm_config is not None else wired[0]
         resolved_forecast_config = forecast_config if forecast_config is not None else wired[1]
         resolved_calendar_config = (
@@ -450,6 +498,7 @@ async def run_pipeline_for_setup(
         resolved_currents_config = (
             currents_config if currents_config is not None else wired[4]
         )
+        resolved_exa_config: ExaToolConfig | None = wired[5]
         # I4: PIPELINE_MAX_CONCURRENT is the documented single-flight cap —
         # v1 supports exactly 1; anything else is a config error or a
         # deliberate future extension point, never silent.
@@ -480,7 +529,30 @@ async def run_pipeline_for_setup(
         resolved_currents_config = (
             currents_config if currents_config is not None else CurrentsConfig.from_env()
         )
+        resolved_exa_config = ExaToolConfig.from_env()
     resolved_trader_config = trader_config  # bound to live risk config in _run_once
+    # M2: operator tool-iteration budgets reach the agentic nodes via
+    # GraphDeps (which already carries macro_config/forecast_config fields).
+    # Explicit injection wins (tests); else Settings; else env defaults.
+    # from_settings takes Settings|None and never raises (getattr guards).
+    resolved_macro_config = (
+        macro_config
+        if macro_config is not None
+        else (
+            MacroConfig.from_settings(settings)
+            if settings is not None
+            else MacroConfig.from_env()
+        )
+    )
+    resolved_forecast_node_config = (
+        forecast_node_config
+        if forecast_node_config is not None
+        else (
+            ForecastNodeConfig.from_settings(settings)
+            if settings is not None
+            else ForecastNodeConfig.from_env()
+        )
+    )
     if risk_inputs is None and equity is None and spec is None:
         # Fail fast with a clear error before touching the single-flight guard.
         # (Tests and scripts pass risk_inputs or equity+spec explicitly.)
@@ -532,7 +604,10 @@ async def run_pipeline_for_setup(
                 windows_config=resolved_windows_config,
                 news=news,
                 currents_config=resolved_currents_config,
+                exa_config=resolved_exa_config,
                 trader_config=resolved_trader_config,
+                macro_config=resolved_macro_config,
+                forecast_node_config=resolved_forecast_node_config,
                 risk_inputs=risk_inputs,
                 equity=equity,
                 spec=spec,
@@ -572,6 +647,9 @@ async def _run_guarded(
     config_service: ConfigService | None,
     runtime: RuntimeStateService | None,
     graph_timeout_s: float,
+    exa_config: ExaToolConfig | None = None,
+    macro_config: MacroConfig | None = None,
+    forecast_node_config: ForecastNodeConfig | None = None,
 ) -> PipelineSummary:
     """Guarded body: every unexpected failure still persists a ``pass``."""
     wall_started = time.perf_counter()
@@ -594,7 +672,10 @@ async def _run_guarded(
             windows_config=windows_config,
             news=news,
             currents_config=currents_config,
+            exa_config=exa_config,
             trader_config=trader_config,
+            macro_config=macro_config,
+            forecast_node_config=forecast_node_config,
             risk_inputs=risk_inputs,
             equity=equity,
             spec=spec,
@@ -701,6 +782,9 @@ async def _run_once(
     runtime: RuntimeStateService | None,
     graph_timeout_s: float,
     wall_started: float,
+    exa_config: ExaToolConfig | None = None,
+    macro_config: MacroConfig | None = None,
+    forecast_node_config: ForecastNodeConfig | None = None,
 ) -> PipelineSummary:
     """Freeze inputs → graph → persist → summarize (plan §9, steps 2–6)."""
     now = now_utc()
@@ -805,6 +889,33 @@ async def _run_once(
         )
 
     # Step 4: graph with a wall-clock budget.
+    # Wave 6 (plan §5 B3): build the Exa tool executor once per run — no
+    # pre-fetch (v1 _load_exa deleted by design). ``None`` api_key means the
+    # legacy fallback path: macro runs single-shot on Currents context.
+    exa_executor: ExaMCPToolExecutor | None = None
+    if exa_config is not None and exa_config.api_key is not None:
+        exa_executor = ExaMCPToolExecutor(
+            exa_config, cache=NewsCache(db) if db is not None else None
+        )
+    # M2: operator tool-iteration budgets reach the agentic nodes via
+    # GraphDeps (which carries macro_config/forecast_config fields).
+    # Explicit injection wins (tests / run_pipeline_for_setup resolution);
+    # direct _run_once callers fall back to env defaults (never bare
+    # dataclass defaults, so MACRO_MAX_TOOL_ITERS / FORECAST_MAX_TOOL_ITERS
+    # env overrides still apply).
+    resolved_macro = macro_config if macro_config is not None else MacroConfig.from_env()
+    resolved_forecast_node = (
+        forecast_node_config
+        if forecast_node_config is not None
+        else ForecastNodeConfig.from_env()
+    )
+    logger.debug(
+        "pipeline: agentic tool budgets",
+        extra=log_extra(
+            macro_max_tool_iters=resolved_macro.max_tool_iters,
+            forecast_max_tool_iters=resolved_forecast_node.max_tool_iters,
+        ),
+    )
     deps = GraphDeps(
         llm=resolved_llm,
         llm_config=llm_config,
@@ -816,7 +927,11 @@ async def _run_once(
         risk_inputs=frozen_risk,
         run_id=run_id,
         triggered_at_ms=triggered_at_ms,
+        forecast_config=resolved_forecast_node,
+        macro_config=resolved_macro,
         trader_config=resolved_trader_config,
+        exa_tools=exa_executor,
+        forecast_tools=CalcToolExecutor(),
     )
     result = await asyncio.wait_for(run_graph(deps), timeout=graph_timeout_s)
 
@@ -853,6 +968,7 @@ __all__ = [
     "default_trader_config",
     "is_pipeline_busy",
     "resolve_phase4_configs",
+    "resolve_phase4_configs_with_exa",
     "run_pipeline_for_setup",
     "try_reserve_run_slot",
 ]

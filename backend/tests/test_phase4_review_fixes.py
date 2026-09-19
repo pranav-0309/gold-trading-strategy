@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -23,11 +24,12 @@ from test_agents_nodes import (
     make_news,
     make_risk_inputs,
     make_setup,
+    script_forecast_ok,
 )
 from test_pipeline_runner import FakeDB
 
 from app.agents.risk_node import run_risk
-from app.agents.trader import TraderConfig, validate_trader_levels
+from app.agents.trader import TraderConfig, expected_sl_tp, validate_trader_levels
 from app.agents.trader import run_trader as _run_trader
 from app.forecast.timesfm_service import get_singleton, reset_singleton
 from app.forecast.windows import ForecastConfig
@@ -54,6 +56,10 @@ def _harness(**overrides: Any) -> dict[str, Any]:
         "risk_inputs": make_risk_inputs(),
     }
     kwargs.update(overrides)
+    if isinstance(kwargs.get("llm"), FakeLLM):
+        # Forecast runs the calculator tool loop: script one exact call so
+        # the node stays valid (fail_with timeouts still take precedence).
+        script_forecast_ok(kwargs["llm"])
     return kwargs
 
 
@@ -123,39 +129,63 @@ def test_default_trader_config_matches_strategy_params() -> None:
 
 
 async def test_trader_node_rejects_atr_deviation_fail_closed() -> None:
-    """A 650-wide hallucinated stop sizes tiny but must still abstain (I2)."""
+    """A degenerate detector ATR (<= 0) breaks engine levels → abstain (I2).
+
+    The LLM no longer sends prices (deterministic engine levels), so the
+    fail-closed path is exercised via a bad ATR: ``sl == entry`` fails the
+    side check. The pure guard still rejects hallucinated LLM-style numbers
+    when checked directly.
+    """
     from app.agents.forecast_node import run_forecast
     from app.agents.macro import run_macro
     from app.agents.technical import run_technical
 
     llm = FakeLLM()
+    script_forecast_ok(llm)
     technical = await run_technical(make_bar_bundle(), llm, AgentLLMConfig())
     forecast = await run_forecast(make_forecast_ok(), llm, AgentLLMConfig())
     macro = await run_macro(make_calendar(), make_news(), llm, AgentLLMConfig())
-    llm.script("trader", _trade_body(2650.0, 2000.0, 2656.0))
-    result = await _run_trader(technical, forecast, macro, make_setup(), llm, AgentLLMConfig())
+    bad_setup = replace(make_setup(), atr=0.0)
+    result = await _run_trader(technical, forecast, macro, bad_setup, llm, AgentLLMConfig())
     assert result.proposal.decision == "pass"
     assert result.proposal.reason == "trader-unavailable"
     assert result.step.error_code == "invalid-sltp"
+    # The pure cross-check is unchanged: a 650-wide hallucinated stop fails it.
+    assert (
+        validate_trader_levels("long", 2650.0, 2000.0, 2656.0, 2.0, TraderConfig())
+        is not None
+    )
 
 
 # --- I3: TP-side validity -----------------------------------------------------
 
 
-async def test_trader_node_rejects_wrong_side_tp() -> None:
-    """Long with TP below entry must abstain even with a sane stop (I3)."""
+async def test_trader_node_ignores_llm_levels_uses_engine() -> None:
+    """LLM-sent prices (even a wrong-side TP) never flow through (I3).
+
+    The engine owns entry/SL/TP from trigger price + ATR math; the LLM body
+    contributes direction/conviction only. The pure guard still rejects such
+    numbers when checked directly, and the risk node re-checks TP side.
+    """
     from app.agents.forecast_node import run_forecast
     from app.agents.macro import run_macro
     from app.agents.technical import run_technical
 
     llm = FakeLLM()
+    script_forecast_ok(llm)
     technical = await run_technical(make_bar_bundle(), llm, AgentLLMConfig())
     forecast = await run_forecast(make_forecast_ok(), llm, AgentLLMConfig())
     macro = await run_macro(make_calendar(), make_news(), llm, AgentLLMConfig())
     llm.script("trader", _trade_body(2650.0, 2647.0, 2640.0))
     result = await _run_trader(technical, forecast, macro, make_setup(), llm, AgentLLMConfig())
-    assert result.proposal.decision == "pass"
-    assert result.proposal.reason == "trader-unavailable"
+    assert result.proposal.decision == "trade"
+    expected_sl, expected_tp = expected_sl_tp("long", 2650.0, 2.0, TraderConfig())
+    assert (result.proposal.sl, result.proposal.tp) == (expected_sl, expected_tp)
+    assert result.step.output["levels_source"] == "deterministic"
+    assert (
+        validate_trader_levels("long", 2650.0, 2647.0, 2640.0, 2.0, TraderConfig())
+        is not None
+    )
 
 
 def test_risk_node_rejects_wrong_side_tp_defense_in_depth() -> None:
@@ -179,6 +209,20 @@ def test_risk_node_rejects_wrong_side_tp_defense_in_depth() -> None:
 
 
 # --- I4: Settings wiring ------------------------------------------------------
+
+
+def test_resolve_phase4_configs_with_exa_appends_exa_config() -> None:
+    """The 6-tuple carries the Exa tool config; the 5-tuple stays for compat."""
+    from app.services.pipeline import resolve_phase4_configs_with_exa
+
+    settings = Settings(_env_file=None)
+    wired = resolve_phase4_configs_with_exa(settings)
+    assert len(wired) == 6
+    exa_cfg = wired[5]
+    assert exa_cfg.max_results == settings.exa_max_results
+    assert exa_cfg.max_age_hours == settings.exa_max_age_hours
+    assert exa_cfg.max_fetch_urls == settings.exa_max_fetch_urls
+    assert exa_cfg.cache_minutes == settings.exa_cache_minutes
 
 
 def test_resolve_phase4_configs_reads_settings_not_env(

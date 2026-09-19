@@ -35,6 +35,24 @@ CURRENTS_QUERIES: tuple[str, ...] = (
 # Default `pageSize` per Currents query (plan §6.2: capped, default 20).
 CURRENTS_PAGE_SIZE_DEFAULT = 20
 
+# Allowlisted Exa include-domains for macro ingestion (plan §5 A4).
+EXA_INCLUDE_DOMAINS: tuple[str, ...] = (
+    "reuters.com",
+    "bloomberg.com",
+    "federalreserve.gov",
+    "bls.gov",
+    "forexfactory.com",
+    "wsj.com",
+    "ft.com",
+    "cnbc.com",
+    "marketwatch.com",
+    "investing.com",
+    "kitco.com",
+    "fxstreet.com",
+    "dailyfx.com",
+    "goldprice.org",
+)
+
 
 def is_gold_critical(title: str) -> bool:
     """True when a calendar event title belongs to the gold-critical subset."""
@@ -50,6 +68,7 @@ def is_usd_high_impact(country: str, impact: str) -> bool:
 __all__ = [
     "CURRENTS_PAGE_SIZE_DEFAULT",
     "CURRENTS_QUERIES",
+    "EXA_INCLUDE_DOMAINS",
     "GOLD_CRITICAL_TITLE_KEYWORDS",
     "is_gold_critical",
     "is_usd_high_impact",

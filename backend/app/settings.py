@@ -28,6 +28,7 @@ _OPTIONAL_FIELDS = (
     "agent_model_macro",
     "agent_model_trader",
     "currents_api_key",
+    "exa_api_key",
 )
 
 
@@ -134,6 +135,37 @@ class Settings(BaseSettings):
     )
     currents_cache_minutes: int = Field(
         default=60, description="Headline cache window, in minutes."
+    )
+
+    # Macro ingestion via Exa MCP (plan §4 Phase A, §5 A4).
+    exa_api_key: str | None = Field(
+        default=None, repr=False, description="Exa API key; absent means degraded macro path."
+    )
+    exa_mcp_url: str = Field(
+        default="https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa,web_search_advanced_exa",
+        description=(
+            "Exa MCP endpoint URL. Operator-owned SSRF knob: "
+            "only the default endpoint or an explicitly allowlisted mirror may be "
+            "configured here (Phase 6 UI must enforce the allowlist)."
+        ),
+    )
+    exa_cache_minutes: int = Field(
+        default=30, description="Macro result cache window, in minutes."
+    )
+    exa_max_results: int = Field(
+        default=10, description="Max Exa search results per query."
+    )
+    exa_max_age_hours: int = Field(
+        default=48, description="Max age of Exa search results, in hours."
+    )
+    exa_max_fetch_urls: int = Field(
+        default=3, description="Max URLs fetched per Exa macro run."
+    )
+    macro_max_tool_iters: int = Field(
+        default=4, description="Max tool iterations for the Macro agent."
+    )
+    forecast_max_tool_iters: int = Field(
+        default=2, description="Max tool iterations for the Forecast agent."
     )
 
     # Economic calendar (Faireconomy weekly feed, file+Mongo cached, plan §6.1).
