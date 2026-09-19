@@ -99,6 +99,9 @@ async def test_one_tool_call_then_final_json_sums_usage() -> None:
     first_payload = json.loads(seen[0].content.decode("utf-8"))
     assert first_payload["tool_choice"] == "auto"
     assert first_payload["tools"] == FORECAST_TOOL_SPECS
+    assert first_payload["reasoning"] == {"effort": "high"}
+    assert first_payload["reasoning_effort"] == "high"
+    assert first_payload["thinking"] == {"type": "enabled"}
     # The tool result is fed back as a tool message on the second POST.
     second_payload = json.loads(seen[1].content.decode("utf-8"))
     roles = [msg["role"] for msg in second_payload["messages"]]

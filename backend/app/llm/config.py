@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from app.settings import Settings
 
-DEFAULT_MODEL = "anthropic/claude-sonnet-4"
+DEFAULT_MODEL = "zai/glm-5.3-flash"
+AI_GATEWAY_BASE_URL = "https://ai-gateway.vercel.sh/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_TIMEOUT_S = 60.0
 PROMPT_VERSION = "phase4-v1"
@@ -26,6 +27,8 @@ PRICE_PER_1K_PROMPT_USD = 0.003
 PRICE_PER_1K_COMPLETION_USD = 0.015
 
 AGENT_NAMES = ("technical", "forecast", "macro", "trader")
+
+REASONING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 _DEFAULT_TEMPERATURES = {
     "technical": 0.2,
@@ -62,6 +65,12 @@ class AgentLLMConfig:
     temperature_trader: float = _DEFAULT_TEMPERATURES["trader"]
     openrouter_api_key: str | None = None
     openrouter_base_url: str = OPENROUTER_BASE_URL
+    ai_gateway_api_key: str | None = None
+    ai_gateway_base_url: str = AI_GATEWAY_BASE_URL
+    reasoning_effort_technical: str = "high"
+    reasoning_effort_forecast: str = "high"
+    reasoning_effort_macro: str = "high"
+    reasoning_effort_trader: str = "high"
     openrouter_timeout_s: float = OPENROUTER_TIMEOUT_S
     http_referer: str | None = None
     x_title: str | None = None
@@ -85,6 +94,10 @@ class AgentLLMConfig:
             raw = os.environ.get(name)
             return raw if raw and raw.strip() else None
 
+        def reasoning(name: str) -> str:
+            raw = os.environ.get(name)
+            return raw if raw and raw.strip() else "high"
+
         return cls(
             default_model=default_model,
             model_technical=override("AGENT_MODEL_TECHNICAL"),
@@ -103,6 +116,15 @@ class AgentLLMConfig:
             ),
             openrouter_api_key=override("OPENROUTER_API_KEY"),
             openrouter_base_url=os.environ.get("OPENROUTER_BASE_URL") or OPENROUTER_BASE_URL,
+            ai_gateway_api_key=override("AI_GATEWAY_API_KEY")
+            or override("OPENROUTER_API_KEY"),
+            ai_gateway_base_url=os.environ.get("AI_GATEWAY_BASE_URL")
+            or os.environ.get("OPENROUTER_BASE_URL")
+            or AI_GATEWAY_BASE_URL,
+            reasoning_effort_technical=reasoning("AGENT_REASONING_TECHNICAL"),
+            reasoning_effort_forecast=reasoning("AGENT_REASONING_FORECAST"),
+            reasoning_effort_macro=reasoning("AGENT_REASONING_MACRO"),
+            reasoning_effort_trader=reasoning("AGENT_REASONING_TRADER"),
             openrouter_timeout_s=_env_float("OPENROUTER_TIMEOUT_S", OPENROUTER_TIMEOUT_S),
             http_referer=override("OPENROUTER_HTTP_REFERER"),
             x_title=override("OPENROUTER_X_TITLE"),
@@ -127,6 +149,9 @@ class AgentLLMConfig:
         def override(value: str | None) -> str | None:
             return value if value and value.strip() else None
 
+        def reasoning(value: str | None) -> str:
+            return value if value and value.strip() else "high"
+
         return cls(
             default_model=settings.agent_default_model,
             model_technical=override(settings.agent_model_technical),
@@ -135,6 +160,13 @@ class AgentLLMConfig:
             model_trader=override(settings.agent_model_trader),
             openrouter_api_key=override(settings.openrouter_api_key),
             openrouter_base_url=settings.openrouter_base_url,
+            ai_gateway_api_key=override(settings.ai_gateway_api_key)
+            or override(settings.openrouter_api_key),
+            ai_gateway_base_url=settings.ai_gateway_base_url,
+            reasoning_effort_technical=reasoning(settings.agent_reasoning_technical),
+            reasoning_effort_forecast=reasoning(settings.agent_reasoning_forecast),
+            reasoning_effort_macro=reasoning(settings.agent_reasoning_macro),
+            reasoning_effort_trader=reasoning(settings.agent_reasoning_trader),
             openrouter_timeout_s=settings.openrouter_timeout_s,
             prompt_version=PROMPT_VERSION,
             price_per_1k_prompt_usd=settings.llm_price_per_1k_prompt,
@@ -155,6 +187,15 @@ class AgentLLMConfig:
         value: float = getattr(self, f"temperature_{agent}")
         return value
 
+    def reasoning_for(self, agent: str) -> str:
+        """Return the effective reasoning effort for ``agent``."""
+        if agent not in AGENT_NAMES:
+            raise ValueError(f"Unknown agent {agent!r}; expected one of {AGENT_NAMES}")
+        value: str = getattr(self, f"reasoning_effort_{agent}")
+        if value not in REASONING_LEVELS:
+            raise ValueError(f"Unknown reasoning effort {value!r}; expected one of {REASONING_LEVELS}")
+        return value
+
     def cost_usd(self, model: str, prompt_tokens: int, completion_tokens: int) -> float:
         """Estimate the USD cost of one call (plan §9 cost rollup)."""
         prompt_rate, completion_rate = self.price_table.get(
@@ -167,11 +208,13 @@ class AgentLLMConfig:
 
 __all__ = [
     "AGENT_NAMES",
+    "AI_GATEWAY_BASE_URL",
     "DEFAULT_MODEL",
     "OPENROUTER_BASE_URL",
     "OPENROUTER_TIMEOUT_S",
     "PRICE_PER_1K_COMPLETION_USD",
     "PRICE_PER_1K_PROMPT_USD",
     "PROMPT_VERSION",
+    "REASONING_LEVELS",
     "AgentLLMConfig",
 ]

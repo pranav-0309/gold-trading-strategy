@@ -94,6 +94,18 @@ class OpenRouterClient:
         self._backoff_base_s = backoff_base_s
         self._max_retries = max_retries
 
+    def _api_key(self) -> str:
+        return getattr(self._config, "ai_gateway_api_key", None) or self._config.openrouter_api_key or ""
+
+    def _base_url(self) -> str:
+        return getattr(self._config, "ai_gateway_base_url", None) or self._config.openrouter_base_url
+
+    def _reasoning_effort(self, agent: str) -> str:
+        try:
+            return self._config.reasoning_for(agent)
+        except AttributeError:
+            return "high"
+
     async def chat_json(
         self, agent: str, system: str, user: str, *, model: str | None = None
     ) -> ChatResult:
@@ -104,6 +116,7 @@ class OpenRouterClient:
         if agent not in AGENT_NAMES:
             raise ValueError(f"Unknown agent {agent!r}; expected one of {AGENT_NAMES}")
         resolved_model = model or self._config.model_for(agent)
+        effort = self._reasoning_effort(agent)
         payload = {
             "model": resolved_model,
             "messages": [
@@ -112,13 +125,16 @@ class OpenRouterClient:
             ],
             "temperature": self._config.temperature_for(agent),
             "response_format": {"type": "json_object"},
+            "reasoning": {"effort": effort},
+            "reasoning_effort": effort,
+            "thinking": {"type": "enabled"},
         }
-        headers = {"Authorization": f"Bearer {self._config.openrouter_api_key or ''}"}
+        headers = {"Authorization": f"Bearer {self._api_key()}"}
         if self._config.http_referer:
             headers["HTTP-Referer"] = self._config.http_referer
         if self._config.x_title:
             headers["X-Title"] = self._config.x_title
-        url = self._config.openrouter_base_url.rstrip("/") + CHAT_COMPLETIONS_PATH
+        url = self._base_url().rstrip("/") + CHAT_COMPLETIONS_PATH
 
         started = time.perf_counter()
         attempts = self._max_retries + 1
@@ -195,16 +211,17 @@ class OpenRouterClient:
         if agent not in AGENT_NAMES:
             raise ValueError(f"Unknown agent {agent!r}; expected one of {AGENT_NAMES}")
         resolved_model = model or self._config.model_for(agent)
+        effort = self._reasoning_effort(agent)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ]
-        headers = {"Authorization": f"Bearer {self._config.openrouter_api_key or ''}"}
+        headers = {"Authorization": f"Bearer {self._api_key()}"}
         if self._config.http_referer:
             headers["HTTP-Referer"] = self._config.http_referer
         if self._config.x_title:
             headers["X-Title"] = self._config.x_title
-        url = self._config.openrouter_base_url.rstrip("/") + CHAT_COMPLETIONS_PATH
+        url = self._base_url().rstrip("/") + CHAT_COMPLETIONS_PATH
 
         records: list[ToolCallRecord] = []
         total_prompt = 0
@@ -229,6 +246,9 @@ class OpenRouterClient:
                     "temperature": self._config.temperature_for(agent),
                     "tools": tools,
                     "tool_choice": "auto",
+                    "reasoning": {"effort": effort},
+                    "reasoning_effort": effort,
+                    "thinking": {"type": "enabled"},
                 }
                 response = await self._post_with_retry(
                     http, url, headers, payload, agent, timeout=request_timeout

@@ -13,22 +13,21 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 
-/** Plausible OpenRouter model identifiers (static list). */
+/** Plausible Vercel AI Gateway model identifiers (static list). */
 const MODELS = [
+  'zai/glm-5.3-flash',
+  'zai/glm-5.3',
+  'deepseek/deepseek-v4.1-flash',
   'anthropic/claude-sonnet-4.6',
   'openai/gpt-5.2',
   'google/gemini-3-pro',
-  'deepseek/deepseek-v4',
-  'qwen/qwen3.5-397b',
-  'meta/llama-4-maverick',
-  'mistralai/mistral-large-3',
 ] as const
 
 const AGENT_ROWS: { agent: AgentName; label: string; defaultModel: (typeof MODELS)[number] }[] = [
-  { agent: 'technical', label: 'Technical', defaultModel: 'anthropic/claude-sonnet-4.6' },
-  { agent: 'forecast', label: 'Forecast', defaultModel: 'google/gemini-3-pro' },
-  { agent: 'macro', label: 'Macro', defaultModel: 'openai/gpt-5.2' },
-  { agent: 'trader', label: 'Trader', defaultModel: 'deepseek/deepseek-v4' },
+  { agent: 'technical', label: 'Technical', defaultModel: 'zai/glm-5.3-flash' },
+  { agent: 'forecast', label: 'Forecast', defaultModel: 'zai/glm-5.3-flash' },
+  { agent: 'macro', label: 'Macro', defaultModel: 'deepseek/deepseek-v4.1-flash' },
+  { agent: 'trader', label: 'Trader', defaultModel: 'zai/glm-5.3' },
   { agent: 'risk', label: 'Risk Manager', defaultModel: 'anthropic/claude-sonnet-4.6' },
 ]
 
@@ -38,7 +37,7 @@ const SPEND_ESTIMATE = '$1.20/day · ~$36/month'
 export function AgentConfigCard() {
   // All values are LOCAL component state — the dashboard never persists them
   // (the API key lives in the backend .env; this input is for reference only).
-  const [apiKey, setApiKey] = useState('sk-or-v1-•••••••••••••••••••••')
+  const [apiKey, setApiKey] = useState('vck-•••••••••••••••••••••')
   const [models, setModels] = useState<Record<string, string>>(() =>
     Object.fromEntries(AGENT_ROWS.map((r) => [r.agent, r.defaultModel])),
   )
@@ -54,7 +53,7 @@ export function AgentConfigCard() {
   const testConnection = async () => {
     if (testing) return
     setTesting(true)
-    // Simulated check: pretend to hit the OpenRouter /models endpoint.
+    // Simulated check: pretend to hit the Vercel AI Gateway /models endpoint.
     await new Promise((resolve) => setTimeout(resolve, 1200))
     setTesting(false)
     toast.success('Simulated check passed — no request sent')
@@ -62,13 +61,13 @@ export function AgentConfigCard() {
 
   return (
     <div className="flex flex-col gap-6">
-      {/* OpenRouter key */}
+      {/* Vercel AI Gateway key */}
       <div>
-        <Label htmlFor="openrouter-key" className="text-[13px]">
-          OpenRouter API key
+        <Label htmlFor="gateway-key" className="text-[13px]">
+          Vercel AI Gateway API key
         </Label>
         <Input
-          id="openrouter-key"
+          id="gateway-key"
           type="password"
           value={apiKey}
           onChange={(e) => setApiKey(e.target.value)}

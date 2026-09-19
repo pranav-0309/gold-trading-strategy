@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -23,10 +23,15 @@ _OPTIONAL_FIELDS = (
     "mt5_server",
     "dashboard_token_secret",
     "openrouter_api_key",
+    "ai_gateway_api_key",
     "agent_model_technical",
     "agent_model_forecast",
     "agent_model_macro",
     "agent_model_trader",
+    "agent_reasoning_technical",
+    "agent_reasoning_forecast",
+    "agent_reasoning_macro",
+    "agent_reasoning_trader",
     "currents_api_key",
     "exa_api_key",
 )
@@ -97,15 +102,29 @@ class Settings(BaseSettings):
     # would be dead, so concurrency stays hardcoded in the runner.
 
     # --- Phase 4: AI integration (plan §11) ---
-    # LLM transport (OpenRouter OpenAI-compatible endpoint; model strings stay
-    # opaque `provider/model` so switching models is a config edit, plan §7.1).
+    # LLM transport (Vercel AI Gateway OpenAI-compatible endpoint; model strings
+    # stay opaque `provider/model` so switching models is a config edit).
+    # The ``openrouter_*`` fields are deprecated aliases kept for backward
+    # compatibility; prefer the ``ai_gateway_*`` equivalents.
     openrouter_api_key: str | None = Field(
-        default=None, repr=False, description="OpenRouter API key; pipeline runs fail without it."
+        default=None,
+        repr=False,
+        description="Deprecated alias for ai_gateway_api_key; pipeline runs fail without a key.",
     )
     openrouter_base_url: str = Field(
         default="https://openrouter.ai/api/v1",
         description=(
-            "OpenRouter base URL. Operator-owned knob: only the default "
+            "Deprecated alias for ai_gateway_base_url. Operator-owned knob: only the "
+            "default endpoint or an explicitly allowlisted mirror may be configured."
+        ),
+    )
+    ai_gateway_api_key: str | None = Field(
+        default=None, repr=False, description="Vercel AI Gateway API key; pipeline runs fail without it."
+    )
+    ai_gateway_base_url: str = Field(
+        default="https://ai-gateway.vercel.sh/v1",
+        description=(
+            "Vercel AI Gateway base URL. Operator-owned knob: only the default "
             "endpoint or an explicitly allowlisted mirror may be configured."
         ),
     )
@@ -113,7 +132,7 @@ class Settings(BaseSettings):
         default=60.0, description="OpenRouter chat request timeout, in seconds."
     )
     agent_default_model: str = Field(
-        default="anthropic/claude-sonnet-4",
+        default="zai/glm-5.3-flash",
         description="Plan-pinned default model for all four LLM agents (config edit to change).",
     )
     agent_model_technical: str | None = Field(
@@ -127,6 +146,18 @@ class Settings(BaseSettings):
     )
     agent_model_trader: str | None = Field(
         default=None, description="Per-agent override; falls back to agent_default_model."
+    )
+    agent_reasoning_technical: str = Field(
+        default="high", description="Reasoning effort for the Technical agent."
+    )
+    agent_reasoning_forecast: str = Field(
+        default="high", description="Reasoning effort for the Forecast agent."
+    )
+    agent_reasoning_macro: str = Field(
+        default="high", description="Reasoning effort for the Macro agent."
+    )
+    agent_reasoning_trader: str = Field(
+        default="high", description="Reasoning effort for the Trader agent."
     )
 
     # News headlines (Currents API; absent key degrades to cached-or-empty, plan §6.2).
@@ -261,9 +292,15 @@ class Settings(BaseSettings):
 
     @field_validator(*_OPTIONAL_FIELDS, mode="before")
     @classmethod
-    def _blank_means_unset(cls, value: Any) -> Any:
-        """Treat an empty env value (``MT5_LOGIN=``) as absent rather than invalid."""
+    def _blank_means_unset(cls, value: Any, info: ValidationInfo) -> Any:
+        """Treat an empty env value (``MT5_LOGIN=``) as absent rather than invalid.
+
+        The ``agent_reasoning_*`` fields are non-optional (default ``"high"``),
+        so a blank value falls back to the default instead of ``None``.
+        """
         if isinstance(value, str) and not value.strip():
+            if info.field_name.startswith("agent_reasoning_"):
+                return "high"
             return None
         return value
 

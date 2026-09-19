@@ -826,11 +826,11 @@ async def _run_once(
 
     snapshot, news_result = await asyncio.gather(_snapshot(), _headlines())
 
-    if llm is None and llm_config.openrouter_api_key is None:
+    if llm is None and (llm_config.ai_gateway_api_key or llm_config.openrouter_api_key) is None:
         # §8.4 last row: provider unreachable before the graph — never start
         # it. Cost is 0 tokens; the run is still recorded as pass, now WITH
         # the measured forecast/calendar/news provenance above (I5).
-        logger.warning("pipeline: no OPENROUTER_API_KEY; recording llm-unavailable")
+        logger.warning("pipeline: no AI_GATEWAY_API_KEY; recording llm-unavailable")
         empty = PipelineRunResult(
             run_id=run_id,
             triggered_at_ms=triggered_at_ms,

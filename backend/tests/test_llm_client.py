@@ -41,15 +41,46 @@ async def test_auth_header_and_body_shape() -> None:
         payload = json.loads(request.content.decode())
         seen["model"] = payload["model"]
         seen["response_format"] = payload["response_format"]["type"]
+        seen["reasoning"] = payload["reasoning"]["effort"]
+        seen["reasoning_effort"] = payload["reasoning_effort"]
+        seen["thinking"] = payload["thinking"]["type"]
         return httpx.Response(200, json=_ok_payload())
 
     client = _make_client(handler)
     result = await client.chat_json("technical", "sys", "user")
     assert seen["auth"] == "Bearer test-key"
     assert seen["url"].endswith("/chat/completions")
-    assert seen["model"] == "anthropic/claude-sonnet-4"
+    assert seen["model"] == AgentLLMConfig(openrouter_api_key="test-key").model_for("technical")
     assert seen["response_format"] == "json_object"
+    assert seen["reasoning"] == "high"
+    assert seen["reasoning_effort"] == "high"
+    assert seen["thinking"] == "enabled"
     assert result.raw == _BODY
+
+
+async def test_reasoning_effort_custom_low_for_macro() -> None:
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode())
+        seen["reasoning"] = payload["reasoning"]
+        seen["reasoning_effort"] = payload["reasoning_effort"]
+        seen["thinking"] = payload["thinking"]
+        return httpx.Response(200, json=_ok_payload())
+
+    try:
+        config = AgentLLMConfig(openrouter_api_key="test-key", reasoning_effort_macro="low")  # type: ignore[call-arg]
+    except TypeError:
+        # Config agent hasn't landed reasoning fields yet: stub reasoning_for.
+        config = AgentLLMConfig(openrouter_api_key="test-key")
+        object.__setattr__(
+            config, "reasoning_for", lambda agent: "low" if agent == "macro" else "high"
+        )
+    client = OpenRouterClient(config, transport=httpx.MockTransport(handler), backoff_base_s=0.0)
+    await client.chat_json("macro", "sys", "user")
+    assert seen["reasoning"] == {"effort": "low"}
+    assert seen["reasoning_effort"] == "low"
+    assert seen["thinking"] == {"type": "enabled"}
 
 
 async def test_usage_passthrough_and_latency() -> None:

@@ -101,7 +101,13 @@ def test_phase4_defaults_match_the_plan() -> None:
     assert settings.openrouter_api_key is None
     assert settings.openrouter_base_url == "https://openrouter.ai/api/v1"
     assert settings.openrouter_timeout_s == 60.0
-    assert settings.agent_default_model == "anthropic/claude-sonnet-4"
+    assert settings.ai_gateway_api_key is None
+    assert settings.ai_gateway_base_url == "https://ai-gateway.vercel.sh/v1"
+    assert settings.agent_default_model == "zai/glm-5.3-flash"
+    assert settings.agent_reasoning_technical == "high"
+    assert settings.agent_reasoning_forecast == "high"
+    assert settings.agent_reasoning_macro == "high"
+    assert settings.agent_reasoning_trader == "high"
     assert settings.agent_model_technical is None
     assert settings.agent_model_forecast is None
     assert settings.agent_model_macro is None
@@ -136,20 +142,26 @@ def test_phase4_env_overrides_bind(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_phase4_blank_keys_are_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    monkeypatch.setenv("AI_GATEWAY_API_KEY", "")
     monkeypatch.setenv("CURRENTS_API_KEY", "")
     monkeypatch.setenv("AGENT_MODEL_MACRO", "")
+    monkeypatch.setenv("AGENT_REASONING_MACRO", "")
     settings = Settings(_env_file=None)
     assert settings.openrouter_api_key is None
+    assert settings.ai_gateway_api_key is None
     assert settings.currents_api_key is None
     assert settings.agent_model_macro is None
+    assert settings.agent_reasoning_macro == "high"
 
 
 def test_phase4_secrets_not_in_repr() -> None:
     settings = Settings(
         _env_file=None,
         openrouter_api_key="sk-or-secret",
+        ai_gateway_api_key="sk-gw-secret",
         currents_api_key="currents-secret",
     )
     rendered = repr(settings)
     assert "sk-or-secret" not in rendered
+    assert "sk-gw-secret" not in rendered
     assert "currents-secret" not in rendered

@@ -272,7 +272,7 @@ async def _real_pipeline(
     from app.services.runtime_state import RuntimeStateService
 
     settings = get_settings()
-    if settings.openrouter_api_key is None:
+    if (getattr(settings, "ai_gateway_api_key", None) or settings.openrouter_api_key) is None:
         return None
     trigger_ms = m15[-1].time * 1000
     bias = "bullish" if setup.bias == "long" else "bearish"
@@ -343,7 +343,12 @@ async def _main() -> int:
     # operator-facing DEFAULT_RISK_CONFIG unless --production-gates is given.
     gate_config = None if args.production_gates else config
     audit = InMemoryOrderAudit()
-    use_real = args.pipeline == "auto" and args.use_db and settings.openrouter_api_key is not None
+    use_real = (
+        args.pipeline == "auto"
+        and args.use_db
+        and (getattr(settings, "ai_gateway_api_key", None) or settings.openrouter_api_key)
+        is not None
+    )
     print(f"dry-run on {symbol} via {source}")
     pipeline = "real (key present)" if use_real else "stub"
     print(f"pipeline: {pipeline} | broker: fake-recorder (MT5 writes: 0)")
