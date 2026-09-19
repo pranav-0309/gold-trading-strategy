@@ -4,11 +4,11 @@
 ``x-api-key`` header, calling only the 3 allowed MCP tools
 (``web_search_exa``, ``web_search_advanced_exa``, ``web_fetch_exa``).
 
-Failure semantics mirror :mod:`app.news.currents`: every failure (missing key,
-rate-limit spillover, transport/HTTP errors, bad payloads, empty results)
-returns an ``"error: ..."`` string so the model degrades gracefully in-loop —
-``execute`` never raises. Search results reuse :class:`NewsCache` under an
-``exa:`` key prefix; fetch bodies are always live (never cached).
+Failure semantics: every failure (missing key, rate-limit spillover,
+transport/HTTP errors, bad payloads, empty results) returns an ``"error: ..."``
+string so the model degrades gracefully in-loop — ``execute`` never raises.
+Search results reuse :class:`NewsCache` under an ``exa:`` key prefix; fetch
+bodies are always live (never cached).
 
 NOTE: ``agent_run`` is intentionally never registered or forwarded. The only
 place that literal may appear in this module is the blocklist branch below
@@ -122,7 +122,7 @@ class ExaToolConfig:
 class _RateLimiter:
     """In-process token bucket: at most ``max_calls`` live calls per window.
 
-    Same per-run scope note as currents: the bucket lives on the executor
+    Same per-run scope note: the bucket lives on the executor
     instance, which the pipeline constructs per run — so the 5/min cap bounds
     single-run bursts (2 searches + 1 fetch), not cross-run throughput.
     """
@@ -316,7 +316,7 @@ class ExaMCPToolExecutor(ToolExecutor):
         if not isinstance(args, dict):
             return "error: invalid-args"
         if self._config.api_key is None:
-            return "error: exa-key-absent; use currents fallback"
+            return "error: exa-key-absent"
         if not self._limiter.allow():
             return "error: exa-rate-limited"
         if name == WEB_FETCH_TOOL:

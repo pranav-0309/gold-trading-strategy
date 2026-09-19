@@ -40,7 +40,7 @@ from app.agents.trader import TraderConfig, TraderResult, run_trader
 from app.forecast.interface import ForecastResult
 from app.llm.config import AgentLLMConfig
 from app.llm.tools import CalcToolExecutor
-from app.news.currents import NewsResult
+from app.news.cache import NewsResult
 from app.news.windows import CalendarSnapshot
 
 if TYPE_CHECKING:

@@ -43,7 +43,7 @@ from app.llm.client import OpenRouterClient
 from app.llm.config import AgentLLMConfig
 from app.llm.tools import CalcToolExecutor
 from app.logging_setup import log_extra
-from app.news.cache import NewsCache
+from app.news.cache import NewsCache, NewsResult
 from app.news.calendar import (
     CalendarConfig,
     CalendarFetchError,
@@ -52,7 +52,6 @@ from app.news.calendar import (
     parse_calendar_payload,
     should_refresh,
 )
-from app.news.currents import CurrentsClient, CurrentsConfig, NewsResult
 from app.news.exa_tools import ExaMCPToolExecutor, ExaToolConfig
 from app.news.windows import CalendarSnapshot, WindowsConfig, evaluate_calendar
 from app.services.config_service import ConfigService
@@ -173,7 +172,7 @@ async def try_reserve_run_slot(
 
 
 def resolve_phase4_configs(settings: Settings) -> tuple[
-    AgentLLMConfig, ForecastConfig, CalendarConfig, WindowsConfig, CurrentsConfig
+    AgentLLMConfig, ForecastConfig, CalendarConfig, WindowsConfig
 ]:
     """Build every Phase 4 config from ``Settings`` (single source of truth, I4).
 
@@ -186,7 +185,6 @@ def resolve_phase4_configs(settings: Settings) -> tuple[
         ForecastConfig.from_settings(settings),
         CalendarConfig.from_settings(settings),
         WindowsConfig.from_settings(settings),
-        CurrentsConfig.from_settings(settings),
     )
 
 
@@ -195,16 +193,15 @@ def resolve_phase4_configs_with_exa(settings: Settings) -> tuple[
     ForecastConfig,
     CalendarConfig,
     WindowsConfig,
-    CurrentsConfig,
     ExaToolConfig,
 ]:
     """Build every Phase 4 config plus the Exa tool config (Wave 6, plan §5 B3).
 
-    Kept separate from :func:`resolve_phase4_configs` (which stays a 5-tuple)
+    Kept separate from :func:`resolve_phase4_configs` (which stays a 4-tuple)
     so existing unpacking callers outside this module keep working.
     """
-    llm_cfg, fc_cfg, cal_cfg, win_cfg, cur_cfg = resolve_phase4_configs(settings)
-    return (llm_cfg, fc_cfg, cal_cfg, win_cfg, cur_cfg, ExaToolConfig.from_settings(settings))
+    llm_cfg, fc_cfg, cal_cfg, win_cfg = resolve_phase4_configs(settings)
+    return (llm_cfg, fc_cfg, cal_cfg, win_cfg, ExaToolConfig.from_settings(settings))
 
 
 def _exa_usage_from_steps(steps: list[StepRecord] | tuple[StepRecord, ...]) -> tuple[bool, int]:
@@ -316,29 +313,15 @@ async def _load_calendar_snapshot(
     )
 
 
-async def _load_news(db: Any, currents_config: CurrentsConfig, now: datetime) -> NewsResult:
-    """Headline fetch; never raises — empty headlines never block (§6.2)."""
-    if db is None:
-        return NewsResult(
-            headlines=(),
-            degraded=True,
-            degraded_reason="news-unavailable: no store",
-            from_cache=False,
-            as_of=None,
-        )
-    try:
-        client = CurrentsClient(currents_config, cache=NewsCache(db))
-        return await client.fetch_all(now=now)
-    except Exception as exc:  # noqa: BLE001 - news must never fail a run
-        logger.warning("pipeline: news fetch failed", extra=log_extra(error=str(exc)))
-        # S1: persist the error code only; provider text stays server-side.
-        return NewsResult(
-            headlines=(),
-            degraded=True,
-            degraded_reason=f"news-error:{type(exc).__name__}",
-            from_cache=False,
-            as_of=None,
-        )
+async def _load_news(db: Any, now: datetime) -> NewsResult:
+    """Headline fetch stub; Currents removed, returns degraded until Exa replaces it."""
+    return NewsResult(
+        headlines=(),
+        degraded=True,
+        degraded_reason="news-unavailable: currents-removed",
+        from_cache=False,
+        as_of=None,
+    )
 
 
 async def _build_risk_inputs(
@@ -544,7 +527,6 @@ async def run_pipeline_for_setup(
     calendar_config: CalendarConfig | None = None,
     windows_config: WindowsConfig | None = None,
     news: NewsResult | None = None,
-    currents_config: CurrentsConfig | None = None,
     trader_config: TraderConfig | None = None,
     macro_config: MacroConfig | None = None,
     forecast_node_config: ForecastNodeConfig | None = None,
@@ -575,19 +557,16 @@ async def run_pipeline_for_setup(
     triggered_at_ms = utc_to_epoch_ms(now)
     setup_id = _setup_id(setup)
     if settings is not None:
-        wired = resolve_phase4_configs_with_exa(settings)
-        resolved_llm_config = llm_config if llm_config is not None else wired[0]
-        resolved_forecast_config = forecast_config if forecast_config is not None else wired[1]
+        resolved = resolve_phase4_configs_with_exa(settings)
+        resolved_llm_config = llm_config if llm_config is not None else resolved[0]
+        resolved_forecast_config = forecast_config if forecast_config is not None else resolved[1]
         resolved_calendar_config = (
-            calendar_config if calendar_config is not None else wired[2]
+            calendar_config if calendar_config is not None else resolved[2]
         )
         resolved_windows_config = (
-            windows_config if windows_config is not None else wired[3]
+            windows_config if windows_config is not None else resolved[3]
         )
-        resolved_currents_config = (
-            currents_config if currents_config is not None else wired[4]
-        )
-        resolved_exa_config: ExaToolConfig | None = wired[5]
+        resolved_exa_config: ExaToolConfig | None = resolved[4]
         # I4: PIPELINE_MAX_CONCURRENT is the documented single-flight cap —
         # v1 supports exactly 1; anything else is a config error or a
         # deliberate future extension point, never silent.
@@ -614,9 +593,6 @@ async def run_pipeline_for_setup(
         )
         resolved_windows_config = (
             windows_config if windows_config is not None else WindowsConfig.from_env()
-        )
-        resolved_currents_config = (
-            currents_config if currents_config is not None else CurrentsConfig.from_env()
         )
         resolved_exa_config = ExaToolConfig.from_env()
     resolved_trader_config = trader_config  # bound to live risk config in _run_once
@@ -692,7 +668,6 @@ async def run_pipeline_for_setup(
                 calendar_config=resolved_calendar_config,
                 windows_config=resolved_windows_config,
                 news=news,
-                currents_config=resolved_currents_config,
                 exa_config=resolved_exa_config,
                 trader_config=resolved_trader_config,
                 macro_config=resolved_macro_config,
@@ -728,7 +703,6 @@ async def _run_guarded(
     calendar_config: CalendarConfig,
     windows_config: WindowsConfig,
     news: NewsResult | None,
-    currents_config: CurrentsConfig,
     trader_config: TraderConfig | None,
     risk_inputs: RiskInputs | None,
     equity: float | None,
@@ -760,7 +734,6 @@ async def _run_guarded(
             calendar_config=calendar_config,
             windows_config=windows_config,
             news=news,
-            currents_config=currents_config,
             exa_config=exa_config,
             trader_config=trader_config,
             macro_config=macro_config,
@@ -862,7 +835,6 @@ async def _run_once(
     calendar_config: CalendarConfig,
     windows_config: WindowsConfig,
     news: NewsResult | None,
-    currents_config: CurrentsConfig,
     trader_config: TraderConfig | None,
     risk_inputs: RiskInputs | None,
     equity: float | None,
@@ -911,7 +883,7 @@ async def _run_once(
     async def _headlines() -> NewsResult:
         if news is not None:
             return news
-        return await _load_news(db, currents_config, now)
+        return await _load_news(db, now)
 
     snapshot, news_result = await asyncio.gather(_snapshot(), _headlines())
 

@@ -212,13 +212,13 @@ def test_risk_node_rejects_wrong_side_tp_defense_in_depth() -> None:
 
 
 def test_resolve_phase4_configs_with_exa_appends_exa_config() -> None:
-    """The 6-tuple carries the Exa tool config; the 5-tuple stays for compat."""
+    """The 5-tuple carries the Exa tool config; the 4-tuple stays for compat."""
     from app.services.pipeline import resolve_phase4_configs_with_exa
 
     settings = Settings(_env_file=None)
     wired = resolve_phase4_configs_with_exa(settings)
-    assert len(wired) == 6
-    exa_cfg = wired[5]
+    assert len(wired) == 5
+    exa_cfg = wired[4]
     assert exa_cfg.max_results == settings.exa_max_results
     assert exa_cfg.max_age_hours == settings.exa_max_age_hours
     assert exa_cfg.max_fetch_urls == settings.exa_max_fetch_urls
@@ -240,20 +240,18 @@ def test_resolve_phase4_configs_reads_settings_not_env(
         timesfm_model_id="custom/checkpoint",
         mt5_symbol_gold="GOLD-TEST",
         mt5_symbol_dxy="DXY-TEST",
-        currents_cache_minutes=15,
         calendar_refresh_hours=2.0,
         calendar_max_age_hours=12.0,
         calendar_block_minutes_before=10,
         calendar_block_minutes_after=20,
     )
-    llm_cfg, fc_cfg, cal_cfg, win_cfg, cur_cfg = resolve_phase4_configs(settings)
+    llm_cfg, fc_cfg, cal_cfg, win_cfg = resolve_phase4_configs(settings)
     assert llm_cfg.default_model == "settings-model/wins"
     assert fc_cfg.context_bars == 64
     assert fc_cfg.horizon_bars == 6
     assert fc_cfg.quantile_levels == (0.2, 0.5, 0.8)
     assert fc_cfg.model_id == "custom/checkpoint"
     assert fc_cfg.gold_symbol == "GOLD-TEST"
-    assert cur_cfg.cache_minutes == 15
     assert cal_cfg.refresh_hours == 2.0
     assert (win_cfg.block_minutes_before, win_cfg.block_minutes_after) == (10, 20)
 

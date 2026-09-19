@@ -30,7 +30,7 @@ from app.llm.config import PROMPT_VERSION, AgentLLMConfig
 from app.llm.fake import FakeLLM
 from app.llm.parsing import ForecastOutput, TechnicalOutput
 from app.llm.tools import CALC_TOOL_NAME
-from app.news.currents import Headline, NewsResult
+from app.news.cache import Headline, NewsResult
 from app.news.windows import CalendarSnapshot
 from app.risk.engine import TradeIdea, evaluate
 from app.risk.session import BlockedWindow

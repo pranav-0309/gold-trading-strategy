@@ -18,7 +18,7 @@ from app.llm.config import AgentLLMConfig
 from app.llm.parsing import MalformedResponse, parse_macro
 from app.llm.prompts import build_macro_prompt, build_macro_tool_hint
 from app.llm.tools import MACRO_TOOL_SPECS
-from app.news.currents import Headline, NewsResult
+from app.news.cache import Headline, NewsResult
 from app.news.keywords import EXA_INCLUDE_DOMAINS
 from app.news.windows import CalendarSnapshot
 from app.timeutil import as_utc

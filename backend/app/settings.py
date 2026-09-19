@@ -32,7 +32,6 @@ _OPTIONAL_FIELDS = (
     "agent_reasoning_forecast",
     "agent_reasoning_macro",
     "agent_reasoning_trader",
-    "currents_api_key",
     "exa_api_key",
 )
 
@@ -158,14 +157,6 @@ class Settings(BaseSettings):
     )
     agent_reasoning_trader: str = Field(
         default="high", description="Reasoning effort for the Trader agent."
-    )
-
-    # News headlines (Currents API; absent key degrades to cached-or-empty, plan §6.2).
-    currents_api_key: str | None = Field(
-        default=None, repr=False, description="Currents API key; absent means degraded news path."
-    )
-    currents_cache_minutes: int = Field(
-        default=60, description="Headline cache window, in minutes."
     )
 
     # Macro ingestion via Exa MCP (plan §4 Phase A, §5 A4).

@@ -2,11 +2,10 @@
 
 Single collection ``news_cache`` keyed by entry ``key`` (calendar payload under
 one fixed key, headline sets under per-query hashes). Freshness TTLs
-(``CURRENTS_CACHE_MINUTES``, ``CALENDAR_MAX_AGE_HOURS``) are enforced in code
-by the readers — deliberately **no** Mongo ``expireAfterSeconds`` index, so an
-expired entry survives as the last-good copy that the stale/degraded paths
-serve with a recorded ``asOf`` age (plan §6.1: restarts and offline periods
-keep serving the last good copy).
+(``CALENDAR_MAX_AGE_HOURS``) are enforced in code by the readers — deliberately
+**no** Mongo ``expireAfterSeconds`` index, so an expired entry survives as the
+last-good copy that the stale/degraded paths serve with a recorded ``asOf`` age
+(plan §6.1: restarts and offline periods keep serving the last good copy).
 
 Designed against :mod:`app.db.client`'s ``MongoDatabase`` handle (pass
 ``get_database(client, name)``); the ``db`` parameter is duck-typed
@@ -19,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from app.timeutil import as_utc
@@ -31,6 +30,77 @@ CALENDAR_CACHE_KEY = "faireconomy:calendar:thisweek"
 
 _KIND_CALENDAR = "calendar"
 _KIND_HEADLINES = "headlines"
+
+
+@dataclass(frozen=True, slots=True)
+class Headline:
+    """One parsed news headline."""
+
+    title: str
+    description: str
+    url: str
+    published_at: datetime | None
+    source_name: str
+
+    def to_doc(self) -> dict[str, Any]:
+        """Serialise for the headlines cache (plain JSON-compatible dict)."""
+        return {
+            "title": self.title,
+            "description": self.description,
+            "url": self.url,
+            "published_at": self.published_at.isoformat() if self.published_at else None,
+            "source_name": self.source_name,
+        }
+
+    @classmethod
+    def from_doc(cls, doc: Any) -> Headline | None:
+        """Deserialise a cached doc; None when the row is malformed."""
+        if not isinstance(doc, dict):
+            return None
+        title = doc.get("title")
+        url = doc.get("url")
+        if not isinstance(title, str) or not title.strip():
+            return None
+        if not isinstance(url, str) or not url.strip():
+            return None
+        description = doc.get("description", "")
+        source_name = doc.get("source_name", "")
+        return cls(
+            title=title.strip(),
+            description=description if isinstance(description, str) else "",
+            url=url.strip(),
+            published_at=_parse_time(doc.get("published_at")),
+            source_name=source_name if isinstance(source_name, str) else "",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class NewsResult:
+    """Headline fetch outcome: headlines plus the degraded-cache path flags."""
+
+    headlines: tuple[Headline, ...]
+    degraded: bool
+    degraded_reason: str | None
+    from_cache: bool
+    as_of: datetime | None
+
+
+def _parse_time(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return as_utc(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        try:
+            parsed = datetime.strptime(text, "%Y-%m-%d %H:%M:%S %z")
+        except ValueError:
+            return None
+    return as_utc(parsed)
 
 
 def headline_cache_key(query: str, *, language: str = "en", page_size: int = 20) -> str:
@@ -179,8 +249,10 @@ __all__ = [
     "CALENDAR_CACHE_KEY",
     "NEWS_CACHE_COLLECTION",
     "CalendarCacheRecord",
+    "Headline",
     "HeadlineCacheRecord",
     "NewsCache",
+    "NewsResult",
     "calendar_is_fresh",
     "headline_cache_key",
     "headlines_are_fresh",

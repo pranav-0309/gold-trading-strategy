@@ -2,7 +2,7 @@
 
 Pure stdlib module: the calendar parser matches the gold-critical event subset
 (NFP employment situation, FOMC decision/minutes, CPI) by title keyword, and the
-Currents client iterates the fixed query set below. No IO, no config.
+Exa search iterates the fixed domain set below. No IO, no config.
 """
 
 from __future__ import annotations
@@ -22,18 +22,6 @@ GOLD_CRITICAL_TITLE_KEYWORDS: tuple[str, ...] = (
     "cpi",
     "consumer price",
 )
-
-# Fixed Currents API query set for gold relevance (plan §6.2): gold itself, the
-# dollar-index leg of the joint forecast, and Fed/rate wordings.
-CURRENTS_QUERIES: tuple[str, ...] = (
-    "gold price",
-    "XAU/USD gold",
-    "US dollar index",
-    "Federal Reserve interest rate decision",
-)
-
-# Default `pageSize` per Currents query (plan §6.2: capped, default 20).
-CURRENTS_PAGE_SIZE_DEFAULT = 20
 
 # Allowlisted Exa include-domains for macro ingestion (plan §5 A4).
 EXA_INCLUDE_DOMAINS: tuple[str, ...] = (
@@ -66,8 +54,6 @@ def is_usd_high_impact(country: str, impact: str) -> bool:
 
 
 __all__ = [
-    "CURRENTS_PAGE_SIZE_DEFAULT",
-    "CURRENTS_QUERIES",
     "EXA_INCLUDE_DOMAINS",
     "GOLD_CRITICAL_TITLE_KEYWORDS",
     "is_gold_critical",
