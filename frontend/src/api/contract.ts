@@ -121,6 +121,12 @@ export interface AgentStep {
   output: string;
   /** Unix ms. */
   timestamp: number;
+  /** Estimated USD cost for this step (null when unknown). */
+  costUsd?: number | null;
+  /** Actual gateway-reported USD cost for this step (null when missing). */
+  costUsdActual?: number | null;
+  promptTokens?: number;
+  completionTokens?: number;
 }
 
 export type Bias = 'bullish' | 'bearish' | 'neutral';
@@ -145,6 +151,82 @@ export interface AgentRun {
   steps: AgentStep[];
   outcome: 'trade' | 'pass' | 'veto';
   proposedTrade?: ProposedTrade;
+  /** Aggregate latency / token / cost totals for the run (additive). */
+  totals?: AgentRunTotals;
+}
+
+/** Aggregate latency / token / cost totals for one agent run. */
+export interface AgentRunTotals {
+  latencyMs?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  /** Estimated USD cost (null when unknown). */
+  costUsd?: number | null;
+  /** Actual gateway-reported USD cost (null when missing). */
+  costUsdActual?: number | null;
+  costSource?: string;
+}
+
+// ---------------------------------------------------------------------------
+// AI costs (per-call LLM usage + aggregated summaries)
+// ---------------------------------------------------------------------------
+
+/** One LLM call record from GET /api/ai-costs. */
+export interface LlmUsage {
+  /**
+   * Mongo `_id` passthrough when the backend sends it (additive, optional —
+   * the current server drops `_id` on read, so rows fall back to
+   * `generationId` for stable keys).
+   */
+  id?: string;
+  runId: string;
+  agent: string;
+  model: string;
+  promptVersion: string;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  /** Actual gateway-reported USD cost (null when missing — render "—"). */
+  costUsd: number | null;
+  costSource: string;
+  generationId: string | null;
+  latencyMs: number;
+  /** Unix ms. */
+  timestamp: number;
+  outcome: string | null;
+  errorCode: string | null;
+  toolCallCount: number;
+}
+
+export interface CostFilter {
+  runId?: string;
+  agent?: string;
+  model?: string;
+  /** Unix ms — mapped to the `from` query param. */
+  from?: number;
+  /** Unix ms — mapped to the `to` query param. */
+  to?: number;
+  limit?: number;
+}
+
+export interface CostSummaryGroup {
+  key: string;
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
+export interface CostSummary {
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  count: number;
+  groups: CostSummaryGroup[];
+  group_by: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +392,8 @@ export interface TradingApi {
   getHistory(timeframe: Timeframe): Promise<Candle[]>;
   getTrades(filter?: TradeFilter): Promise<Trade[]>;
   getAgentRuns(filter?: AgentRunFilter): Promise<AgentRun[]>;
+  getAiCosts(filter?: CostFilter): Promise<LlmUsage[]>;
+  getAiCostSummary(filter?: CostFilter & { groupBy?: string }): Promise<CostSummary>;
   /**
    * Full run detail for one agent run (GET /api/agent-runs/{id}).
    * The server returns the contract fields plus audit extras (forecast ref,

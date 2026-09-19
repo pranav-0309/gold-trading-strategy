@@ -14,6 +14,7 @@ the contract outcome (``trade``/``pass``/``veto``).
 
 from __future__ import annotations
 
+import math
 import operator
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
@@ -102,6 +103,29 @@ class PipelineRunResult:
     news_degraded: bool
 
 
+def _sum_actual_cost(steps: list[StepRecord]) -> float | None:
+    """Sum gateway actual costs; None when no step reported one.
+
+    Non-numeric or non-finite step values are skipped (a corrupt step must
+    not poison the run total); never raises.
+    """
+    actuals: list[float] = []
+    for step in steps:
+        value = getattr(step, "cost_usd_actual", None)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(number):
+            continue
+        actuals.append(number)
+    if not actuals:
+        return None
+    return float(sum(actuals))
+
+
 def _risk_step(verdict: RiskVerdict, proposal: TraderProposal) -> StepRecord:
     carried: dict[str, Any] = {
         "decision": proposal.decision,
@@ -125,6 +149,12 @@ def _risk_step(verdict: RiskVerdict, proposal: TraderProposal) -> StepRecord:
         cost_usd=0.0,
         error_code=None if verdict.outcome == "trade" else verdict.reason,
         timestamp_ms=now_ms(),
+        # The risk gate is a local engine, not an LLM call: no gateway
+        # cost or generation id — passed explicitly so the audit fields
+        # are never left to an implicit default.
+        cost_usd_actual=None,
+        cost_source="missing",
+        generation_id=None,
     )
 
 
@@ -232,6 +262,14 @@ async def run_pipeline(deps: GraphDeps) -> PipelineRunResult:
         prompt_tokens=sum(step.prompt_tokens for step in steps),
         completion_tokens=sum(step.completion_tokens for step in steps),
         cost_usd=sum(step.cost_usd for step in steps),
+        cost_usd_actual=(
+            _sum_actual_cost(steps)
+        ),
+        cost_source=(
+            "gateway"
+            if any(getattr(step, "cost_source", "missing") == "gateway" for step in steps)
+            else "missing"
+        ),
     )
     return PipelineRunResult(
         run_id=deps.run_id,

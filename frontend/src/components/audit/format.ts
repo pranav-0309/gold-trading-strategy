@@ -56,9 +56,10 @@ export function fmtUsd(v: number): string {
   })}`
 }
 
-/** Unsigned USD. */
+/** Plain signed USD (`-$1.23` for negatives, `$1.23` otherwise). */
 export function fmtUsdPlain(v: number): string {
-  return `$${Math.abs(v).toLocaleString('en-US', {
+  const sign = v < 0 ? '-' : ''
+  return `${sign}$${Math.abs(v).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`

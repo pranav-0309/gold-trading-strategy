@@ -344,6 +344,9 @@ async def run_trader(
             ),
             error_code=None,
             timestamp_ms=now_ms(),
+            cost_usd_actual=getattr(result, "cost_usd_actual", None),
+            cost_source=getattr(result, "cost_source", "missing"),
+            generation_id=getattr(result, "generation_id", None),
         ),
     )
 

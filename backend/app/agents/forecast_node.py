@@ -263,6 +263,9 @@ async def run_forecast(
             cost_usd=llm_config.cost_usd(chat.model, chat.prompt_tokens, chat.completion_tokens),
             error_code=None,
             timestamp_ms=now_ms(),
+            cost_usd_actual=getattr(chat, "cost_usd_actual", None),
+            cost_source=getattr(chat, "cost_source", "missing"),
+            generation_id=getattr(chat, "generation_id", None),
         ),
     )
 

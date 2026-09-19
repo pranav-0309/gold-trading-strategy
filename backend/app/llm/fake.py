@@ -14,7 +14,7 @@ recorded in ``calls`` as ``(agent, system, user)`` tuples for assertions.
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from app.llm.client import ChatResult, ChatResultWithCalls, LLMError, LLMTimeout
 from app.llm.config import AgentLLMConfig
@@ -59,6 +59,11 @@ class FakeLLM:
     latency_ms: float = 1.0
     calls: list[tuple[str, str, str]] = field(default_factory=list)
     tool_scripts: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    # Optional gateway-cost audit hooks (M7). Defaults mirror ChatResult so
+    # existing tests pass unchanged; set them to script gateway costs.
+    cost_usd_actual: float | None = None
+    cost_source: Literal["gateway", "missing"] = "missing"
+    generation_id: str | None = None
 
     def script(self, agent: str, body: str) -> str:
         """Serve ``body`` for ``agent`` on the next (and every) call."""
@@ -90,6 +95,9 @@ class FakeLLM:
             prompt_tokens=self.usage_prompt_tokens,
             completion_tokens=self.usage_completion_tokens,
             latency_ms=self.latency_ms,
+            cost_usd_actual=self.cost_usd_actual,
+            cost_source=self.cost_source,
+            generation_id=self.generation_id,
         )
 
     def script_tools(self, agent: str, turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -175,6 +183,9 @@ class FakeLLM:
             prompt_tokens=self.usage_prompt_tokens,
             completion_tokens=self.usage_completion_tokens,
             latency_ms=self.latency_ms,
+            cost_usd_actual=self.cost_usd_actual,
+            cost_source=self.cost_source,
+            generation_id=self.generation_id,
             tool_calls=tuple(records),
         )
 

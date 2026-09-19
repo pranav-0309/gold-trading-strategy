@@ -35,6 +35,7 @@ from app.api import (
     routes_backtest,
     routes_config,
     routes_control,
+    routes_costs,
     routes_health,
     routes_history,
     routes_loop,
@@ -1133,6 +1134,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routes_loop.router)
     app.include_router(routes_backtest.router)
     app.include_router(routes_agents.router)
+    app.include_router(routes_costs.router)
     app.include_router(routes_trades.router)
     app.include_router(ws.router)
     return app

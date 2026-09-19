@@ -128,13 +128,29 @@ async def _resolve_setup(
     return None
 
 
+def _normalize_totals(raw: Any) -> dict[str, Any] | None:
+    """Return totals with both cost estimates (additive, backward compat).
+
+    Non-dict payloads map to ``None``: a corrupt totals value must not leak
+    a raw scalar into the contract ``AgentRun`` shape.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    out = dict(raw)
+    out.setdefault("cost_usd_actual", None)
+    out.setdefault("cost_source", "missing")
+    return out
+
+
 def _detail_view(document: dict[str, Any]) -> dict[str, Any]:
     """Contract ``AgentRun`` plus the audit extras (forecast ref, provenance)."""
     view = to_contract_run(document)
     view["reason"] = document.get("reason")
     view["forecastRef"] = document.get("forecastRef")
     view["provenance"] = document.get("provenance")
-    view["totals"] = document.get("totals")
+    view["totals"] = _normalize_totals(document.get("totals"))
     setup = document.get("setup", {})
     if isinstance(setup, dict):
         view["setupFull"] = setup
@@ -249,9 +265,32 @@ async def list_agent_runs(
         raise ValidationApiError(f"outcome must be one of {OUTCOMES}")
     repo = AgentRunsRepository(ctx.db)
     try:
-        return await repo.list_runs(outcome=outcome, from_ms=from_ms, to_ms=to_ms, limit=limit)
+        runs = await repo.list_runs(outcome=outcome, from_ms=from_ms, to_ms=to_ms, limit=limit)
     except PyMongoError as exc:
         raise BrokerApiError(f"agent store unavailable: {exc}") from exc
+    try:
+        from app.db.collections import AGENT_LOGS
+
+        run_ids = [run.get("id") for run in runs if isinstance(run, dict) and run.get("id")]
+        if run_ids:
+            cursor = ctx.db[AGENT_LOGS].find(
+                {"runId": {"$in": run_ids}}, {"runId": 1, "totals": 1}
+            )
+            documents = await cursor.to_list(length=len(run_ids))
+            totals_by_id = {
+                doc.get("runId"): doc.get("totals")
+                for doc in documents
+                if isinstance(doc, dict)
+            }
+            for run in runs:
+                raw_totals = totals_by_id.get(run.get("id"))
+                if isinstance(raw_totals, dict):
+                    run["totals"] = _normalize_totals(raw_totals)
+    except PyMongoError as exc:
+        raise BrokerApiError(f"agent store unavailable: {exc}") from exc
+    except Exception:  # noqa: BLE001 - totals enrichment is additive only
+        logger.warning("agent-runs list totals enrichment skipped", exc_info=True)
+    return runs
 
 
 @router.get("/agent-runs/{run_id}")

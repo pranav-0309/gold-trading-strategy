@@ -20,6 +20,7 @@ CONFIG_VERSIONS = "config_versions"
 RUNTIME_STATE = "runtime_state"
 CONFIG = "config"
 BACKTEST_RUNS = "backtest_runs"
+LLM_USAGE = "llm_usage"
 LOOP_STATE = "loop_state"
 
 # Fixed ``_id`` values for the singleton documents.
@@ -87,6 +88,21 @@ async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
     # backtest_runs: run history is scanned newest-first (plan §9).
     await db[BACKTEST_RUNS].create_index([("startedAt", DESCENDING)])
 
+    # llm_usage: AI cost audit log. Run-scoped reads are chronological;
+    # global/agent/model scans are newest-first. The unique
+    # (runId, agent, timestamp) key makes usage persistence idempotent:
+    # one agent writes at most one audit row per run+timestamp, so a
+    # retried persist is a no-op duplicate instead of a double charge.
+    await db[LLM_USAGE].create_index(
+        [("runId", ASCENDING), ("agent", ASCENDING), ("timestamp", ASCENDING)],
+        unique=True,
+        name="llm_usage_run_agent_ts",
+    )
+    await db[LLM_USAGE].create_index([("runId", ASCENDING), ("timestamp", ASCENDING)])
+    await db[LLM_USAGE].create_index([("timestamp", DESCENDING)])
+    await db[LLM_USAGE].create_index([("agent", ASCENDING), ("timestamp", DESCENDING)])
+    await db[LLM_USAGE].create_index([("model", ASCENDING), ("timestamp", DESCENDING)])
+
     # runtime_state / config / loop_state: singletons keyed by _id (implicit
     # index) — nothing to add.
 
@@ -98,6 +114,7 @@ __all__ = [
     "CONFIG_ID",
     "CONFIG_VERSIONS",
     "EQUITY_CURVE",
+    "LLM_USAGE",
     "LOOP_STATE",
     "LOOP_STATE_ID",
     "NEWS_CACHE",

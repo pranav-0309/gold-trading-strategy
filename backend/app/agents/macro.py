@@ -173,6 +173,9 @@ async def run_macro(
                 ),
                 error_code=None,
                 timestamp_ms=now_ms(),
+                cost_usd_actual=getattr(result, "cost_usd_actual", None),
+                cost_source=getattr(result, "cost_source", "missing"),
+                generation_id=getattr(result, "generation_id", None),
             ),
         )
     max_age_hours = getattr(tools, "max_age_hours", None)
@@ -256,6 +259,9 @@ async def run_macro(
             ),
             error_code=None,
             timestamp_ms=now_ms(),
+            cost_usd_actual=getattr(tool_result, "cost_usd_actual", None),
+            cost_source=getattr(tool_result, "cost_source", "missing"),
+            generation_id=getattr(tool_result, "generation_id", None),
         ),
     )
 

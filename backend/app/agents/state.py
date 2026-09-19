@@ -73,6 +73,11 @@ class StepRecord:
     cost_usd: float
     error_code: str | None
     timestamp_ms: int
+    cost_usd_actual: float | None = None
+    cost_source: Literal["gateway", "missing"] = "missing"
+    # Gateway generation id for audit correlation. For tool-loop steps this
+    # is the LAST round's response id (one step aggregates N rounds).
+    generation_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +111,8 @@ class RunTotals:
     prompt_tokens: int
     completion_tokens: int
     cost_usd: float
+    cost_usd_actual: float | None = None
+    cost_source: Literal["gateway", "missing"] = "missing"
 
 
 class LLMClient(Protocol):

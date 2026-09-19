@@ -77,7 +77,15 @@ def step_output_text(step: StepRecord) -> str:
 
 
 def to_contract_step(step: StepRecord) -> dict[str, Any]:
-    """Reshape one stored step to the contract ``AgentStep`` (field-for-field)."""
+    """Reshape one stored step to the contract ``AgentStep`` (field-for-field).
+
+    NOTE (C1): the gateway cost audit fields (``costUsdActual``/``costSource``/
+    ``generationId``) are deliberately NOT exposed here. The contract
+    ``AgentStep`` key set is pinned (exact-keys test + frontend contract);
+    per-step gateway cost round-trips through ``to_document`` /
+    :func:`_step_from_doc` instead, and the cost audit surface reads the
+    ``llm_usage`` collection (``LlmUsageRepository``), not run steps.
+    """
     return {
         "agent": step.agent,
         "model": step.model,
@@ -115,6 +123,19 @@ def to_contract_run(document: dict[str, Any]) -> dict[str, Any]:
 
 def _step_from_doc(raw: Any) -> StepRecord:
     doc = raw if isinstance(raw, dict) else {}
+    cost_source = doc.get("costSource", "missing")
+    if cost_source != "gateway":
+        cost_source = "missing"
+    raw_actual = doc.get("costUsdActual", None)
+    cost_usd_actual: float | None = None
+    if raw_actual is not None and not isinstance(raw_actual, bool):
+        try:
+            cost_usd_actual = float(raw_actual)
+        except (TypeError, ValueError):
+            cost_usd_actual = None
+    generation_id = doc.get("generationId")
+    if not isinstance(generation_id, str) or not generation_id:
+        generation_id = None
     return StepRecord(
         agent=str(doc.get("agent", "unknown")),
         input_hash=str(doc.get("inputHash", "")),
@@ -127,6 +148,9 @@ def _step_from_doc(raw: Any) -> StepRecord:
         cost_usd=float(doc.get("costUsd", 0.0)),
         error_code=doc.get("errorCode"),
         timestamp_ms=int(doc.get("timestamp", 0)),
+        cost_usd_actual=cost_usd_actual,
+        cost_source=cost_source,
+        generation_id=generation_id,
     )
 
 
@@ -163,6 +187,9 @@ class AgentRunsRepository:
                     "promptTokens": step.prompt_tokens,
                     "completionTokens": step.completion_tokens,
                     "costUsd": step.cost_usd,
+                    "costUsdActual": step.cost_usd_actual,
+                    "costSource": step.cost_source,
+                    "generationId": step.generation_id,
                     "errorCode": step.error_code,
                     "timestamp": step.timestamp_ms,
                 }

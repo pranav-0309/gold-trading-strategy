@@ -21,6 +21,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from pydantic import ValidationError
 from pymongo import ASCENDING, DESCENDING, UpdateOne
 
 from app.broker.base import Bar
@@ -29,6 +30,7 @@ from app.db.collections import (
     CONFIG,
     CONFIG_ID,
     CONFIG_VERSIONS,
+    LLM_USAGE,
     RUNTIME_STATE,
     RUNTIME_STATE_ID,
     TICKS_OHLC,
@@ -36,6 +38,7 @@ from app.db.collections import (
 )
 from app.db.models import (
     ConfigVersionDoc,
+    LlmUsageDoc,
     OhlcBarDoc,
     RiskConfig,
     RuntimeStateDoc,
@@ -45,6 +48,9 @@ from app.logging_setup import log_extra
 from app.timeframes import Timeframe
 
 logger = logging.getLogger(__name__)
+
+#: Maximum number of summary buckets returned by ``LlmUsageRepository.summary``.
+MAX_SUMMARY_GROUPS = 500
 
 
 def _bar_from_doc(doc: dict[str, Any]) -> Bar:
@@ -234,9 +240,153 @@ class RuntimeStateRepository:
         )
 
 
+class LlmUsageRepository:
+    """Appends to and reads the ``llm_usage`` AI cost audit log."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[LLM_USAGE]
+
+    async def insert_many(self, docs: list[LlmUsageDoc]) -> int:
+        """Insert ``docs`` in one batch and return the number inserted."""
+        if not docs:
+            return 0
+        documents = [doc.model_dump(by_alias=True) for doc in docs]
+        result = await self._collection.insert_many(documents)
+        inserted = len(result.inserted_ids)
+        logger.debug("Inserted LLM usage records", extra=log_extra(count=inserted))
+        return inserted
+
+    def _time_filter(
+        self, from_ms: int | None, to_ms: int | None
+    ) -> dict[str, Any]:
+        """Build the ``timestamp`` range clause shared by reads."""
+        timestamp: dict[str, Any] = {}
+        if from_ms is not None:
+            timestamp["$gte"] = from_ms
+        if to_ms is not None:
+            timestamp["$lte"] = to_ms
+        return {"timestamp": timestamp} if timestamp else {}
+
+    async def list_usages(  # noqa: N803 - runId matches the document field name
+        self,
+        runId: str | None = None,  # noqa: N803 - runId matches the document field name
+        agent: str | None = None,
+        model: str | None = None,
+        from_ms: int | None = None,
+        to_ms: int | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Return audit records matching the filters.
+
+        Run-scoped reads return oldest first (chronological); global,
+        agent-scoped, and model-scoped reads return newest first. A
+        secondary ``_id`` sort in the same direction keeps pagination
+        stable when several docs share a timestamp. Corrupt documents
+        are skipped (counted in a warning) instead of failing the list.
+        """
+        if limit <= 0:
+            return []
+        query: dict[str, Any] = {}
+        if runId is not None:
+            query["runId"] = runId
+        if agent is not None:
+            query["agent"] = agent
+        if model is not None:
+            query["model"] = model
+        query.update(self._time_filter(from_ms, to_ms))
+        direction = ASCENDING if runId is not None else DESCENDING
+        cursor = (
+            self._collection.find(query)
+            .sort([("timestamp", direction), ("_id", direction)])
+            .limit(limit)
+        )
+        documents = await cursor.to_list(length=limit)
+        records: list[dict[str, Any]] = []
+        skipped = 0
+        for doc in documents:
+            try:
+                records.append(LlmUsageDoc.model_validate(doc).model_dump(by_alias=True))
+            except ValidationError:
+                skipped += 1
+        if skipped:
+            logger.warning(
+                "Skipped invalid LLM usage records", extra=log_extra(skipped=skipped)
+            )
+        return records
+
+    async def summary(
+        self,
+        from_ms: int | None = None,
+        to_ms: int | None = None,
+        group_by: str = "day",
+    ) -> dict[str, Any]:
+        """Aggregate token/cost totals plus one bucket per group key.
+
+        ``costUsd`` sums ignore ``None`` (treated as 0). ``group_by`` selects
+        the bucket key: ``"day"`` (``YYYY-MM-DD`` in UTC), ``"agent"``, or
+        ``"model"``; any other value returns a single ``"all"`` bucket.
+        """
+        match: dict[str, Any] = self._time_filter(from_ms, to_ms)
+        if group_by == "day":
+            group_id: Any = {
+                "$dateToString": {"format": "%Y-%m-%d", "date": {"$toDate": "$timestamp"}}
+            }
+        elif group_by == "agent":
+            group_id = "$agent"
+        elif group_by == "model":
+            group_id = "$model"
+        else:
+            group_id = "all"
+
+        # Bound the response: at most MAX_SUMMARY_GROUPS buckets are
+        # returned (sliced in Python after the sorted aggregation).
+        pipeline = [
+            {"$match": match},
+            {
+                "$group": {
+                    "_id": group_id,
+                    "calls": {"$sum": 1},
+                    "promptTokens": {"$sum": "$promptTokens"},
+                    "completionTokens": {"$sum": "$completionTokens"},
+                    "totalTokens": {"$sum": "$totalTokens"},
+                    "costUsd": {"$sum": {"$ifNull": ["$costUsd", 0]}},
+                }
+            },
+            {"$sort": {"_id": 1}},
+        ]
+        buckets: list[dict[str, Any]] = []
+        cursor = await self._collection.aggregate(pipeline)
+        async for doc in cursor:
+            buckets.append(
+                {
+                    "key": doc["_id"],
+                    "calls": int(doc.get("calls", 0)),
+                    "promptTokens": int(doc.get("promptTokens", 0)),
+                    "completionTokens": int(doc.get("completionTokens", 0)),
+                    "totalTokens": int(doc.get("totalTokens", 0)),
+                    "costUsd": float(doc.get("costUsd", 0) or 0),
+                }
+            )
+        totals = {
+            "calls": sum(b["calls"] for b in buckets),
+            "promptTokens": sum(b["promptTokens"] for b in buckets),
+            "completionTokens": sum(b["completionTokens"] for b in buckets),
+            "totalTokens": sum(b["totalTokens"] for b in buckets),
+            "costUsd": sum(b["costUsd"] for b in buckets),
+        }
+        return {
+            **totals,
+            "count": totals["calls"],
+            "groups": buckets[:MAX_SUMMARY_GROUPS],
+            "group_by": group_by,
+        }
+
+
 __all__ = [
+    "MAX_SUMMARY_GROUPS",
     "ConfigRepository",
     "ConfigVersionRepository",
+    "LlmUsageRepository",
     "OhlcRepository",
     "RuntimeStateRepository",
     "TickRepository",

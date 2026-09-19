@@ -1,5 +1,11 @@
 import { create } from 'zustand'
-import type { AgentRun, AgentRunFilter, Trade, TradeFilter } from '../api/contract'
+import type {
+  AgentRun,
+  AgentRunFilter,
+  AgentRunTotals,
+  Trade,
+  TradeFilter,
+} from '../api/contract'
 import { realTradingApi } from '../api/real/rest'
 import { ApiError } from '../api/real/client'
 
@@ -20,7 +26,7 @@ export interface AgentRunDetail extends AgentRun {
     news_degraded?: boolean
     news_reason?: string | null
   } | null
-  totals?: Record<string, number | string | boolean | null>
+  totals?: AgentRunTotals & Record<string, number | string | boolean | null | undefined>
   setupFull?: {
     description?: string
     timeframe?: string

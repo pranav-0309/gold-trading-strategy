@@ -17,6 +17,9 @@ import type {
   BacktestRun,
   Candle,
   ConfigVersion,
+  CostFilter,
+  CostSummary,
+  LlmUsage,
   LoopApi,
   LoopStatus,
   Position,
@@ -65,6 +68,27 @@ export const realTradingApi = {
 
   getAgentRun: (id: string): Promise<AgentRun> =>
     apiRequest<AgentRun>(`/api/agent-runs/${encodeURIComponent(id)}`),
+
+  getAiCosts: (filter?: CostFilter): Promise<LlmUsage[]> =>
+    apiRequest<LlmUsage[]>('/api/ai-costs', {
+      query: {
+        runId: filter?.runId,
+        agent: filter?.agent,
+        model: filter?.model,
+        from: filter?.from,
+        to: filter?.to,
+        limit: filter?.limit,
+      },
+    }),
+
+  getAiCostSummary: (filter?: CostFilter & { groupBy?: string }): Promise<CostSummary> =>
+    apiRequest<CostSummary>('/api/ai-costs/summary', {
+      query: {
+        from: filter?.from,
+        to: filter?.to,
+        groupBy: filter?.groupBy,
+      },
+    }),
 
   getRiskConfig: (): Promise<RiskConfig> => apiRequest<RiskConfig>('/api/risk-config'),
 

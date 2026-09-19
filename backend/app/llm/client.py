@@ -10,10 +10,11 @@ twice on 429/5xx/timeout with backoff, and maps every failure to a typed error
 import asyncio
 import json
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -65,9 +66,20 @@ class ChatResult:
     prompt_tokens: int
     completion_tokens: int
     latency_ms: float
+    cost_usd_actual: float | None = None
+    cost_source: Literal["gateway", "missing"] = "missing"
+    # Gateway generation id. For tool-loop calls (``chat_with_tools``) this
+    # is the LAST round's id — one step aggregates N rounds, and only the
+    # final round's id is kept for audit correlation.
+    generation_id: str | None = None
 
     def cost_usd(self, config: AgentLLMConfig) -> float:
-        """Estimate this call's USD cost via the config pricing table."""
+        """Estimate this call's USD cost via the config pricing table.
+
+        .. deprecated::
+            Price-table estimate kept for backward compat. Prefer
+            ``cost_usd_actual`` (Vercel AI Gateway actual cost) when present.
+        """
         return config.cost_usd(self.model, self.prompt_tokens, self.completion_tokens)
 
 
@@ -206,6 +218,12 @@ class OpenRouterClient:
         is clamped to ``min(remaining, openrouter_timeout_s)``; exceeding
         the budget before/after a round raises ``LLMTimeout``.
 
+        Cost/id rollup: per-round gateway costs are summed into
+        ``cost_usd_actual`` (``None`` when no round reported one); the
+        returned ``generation_id`` is the LAST round's response id, since
+        one tool-loop step spans N rounds but the audit log stores one id
+        per step (see ``LlmUsageDoc.generationId``).
+
         Raises ``LLMTimeout`` / ``LLMProviderError`` / ``MalformedResponse``.
         """
         if agent not in AGENT_NAMES:
@@ -226,6 +244,9 @@ class OpenRouterClient:
         records: list[ToolCallRecord] = []
         total_prompt = 0
         total_completion = 0
+        total_cost_actual: float = 0.0
+        has_cost_actual = False
+        last_generation_id: str | None = None
         last_text = ""
         started = time.perf_counter()
         deadline = time.monotonic() + timeout_s if timeout_s is not None else None
@@ -273,6 +294,13 @@ class OpenRouterClient:
                     raise MalformedResponse(
                         agent, f"non-integer usage: {usage!r}", response.text
                     ) from exc
+                round_cost = _extract_gateway_cost(body)
+                if round_cost is not None:
+                    total_cost_actual += round_cost
+                    has_cost_actual = True
+                round_generation_id = _extract_generation_id(body)
+                if round_generation_id is not None:
+                    last_generation_id = round_generation_id
                 if not raw_calls:
                     if not isinstance(content, str) or not content:
                         raise MalformedResponse(
@@ -288,6 +316,9 @@ class OpenRouterClient:
                         prompt_tokens=total_prompt,
                         completion_tokens=total_completion,
                         latency_ms=latency_ms,
+                        cost_usd_actual=total_cost_actual if has_cost_actual else None,
+                        cost_source="gateway" if has_cost_actual else "missing",
+                        generation_id=last_generation_id,
                         tool_calls=tuple(records),
                     )
                 executed: list[tuple[str, str, str, str]] = []
@@ -427,6 +458,7 @@ class OpenRouterClient:
             completion_tokens = int(completion_tokens)
         except (TypeError, ValueError) as exc:
             raise MalformedResponse(agent, f"non-integer usage: {usage!r}", response.text) from exc
+        cost_usd_actual = _extract_gateway_cost(body)
         return ChatResult(
             agent=agent,
             model=model,
@@ -434,7 +466,61 @@ class OpenRouterClient:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             latency_ms=latency_ms,
+            cost_usd_actual=cost_usd_actual,
+            cost_source="gateway" if cost_usd_actual is not None else "missing",
+            generation_id=_extract_generation_id(body),
         )
+
+
+def _extract_generation_id(body: Any) -> str | None:
+    """Return ``body["id"]`` when it is a non-empty string, else ``None``."""
+    if not isinstance(body, dict):
+        return None
+    value = body.get("id")
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _extract_gateway_cost(body: Any) -> float | None:
+    """Return the Vercel AI Gateway actual cost, or ``None`` when absent.
+
+    Looks (in order) at ``providerMetadata.gateway.cost`` (AI SDK shape),
+    ``gateway.cost``, top-level ``cost``, and ``usage.cost`` (some gateway
+    responses nest the charge under ``usage``). Non-finite values (NaN/inf)
+    are rejected. Never raises: missing keys or non-numeric values yield
+    ``None`` plus a redacted debug log (key names only, never the body).
+    """
+    if not isinstance(body, dict):
+        return None
+    candidates: list[Any] = []
+    provider_metadata = body.get("providerMetadata")
+    if isinstance(provider_metadata, dict):
+        gateway = provider_metadata.get("gateway")
+        if isinstance(gateway, dict):
+            candidates.append(gateway.get("cost"))
+    gateway_top = body.get("gateway")
+    if isinstance(gateway_top, dict):
+        candidates.append(gateway_top.get("cost"))
+    candidates.append(body.get("cost"))
+    usage = body.get("usage")
+    if isinstance(usage, dict):
+        candidates.append(usage.get("cost"))
+    for raw in candidates:
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(value):
+            continue
+        return value
+    logger.debug(
+        "llm.gateway cost absent",
+        extra={"top_keys": sorted(str(key) for key in body)},
+    )
+    return None
 
 
 def _dig_content(body: Any) -> str | None:

@@ -329,6 +329,33 @@ class RuntimeStateDoc(ContractModel):
     pipelineClaimedAt: int | None = None
 
 
+class LlmUsageDoc(ContractModel):
+    """One LLM call record in ``llm_usage`` (AI cost audit log).
+
+    ``generationId`` is the step's LAST tool-loop round id (``None`` for
+    single-shot calls without an id and for the local risk gate): one
+    audit row aggregates N gateway rounds, so only the final round's id
+    is kept for correlation. ``toolCallCount`` counts the tool calls that
+    produced the row (0 for single-shot steps).
+    """
+
+    runId: str
+    agent: str
+    model: str
+    promptVersion: str
+    promptTokens: int
+    completionTokens: int
+    totalTokens: int
+    costUsd: float | None
+    costSource: Literal["gateway", "missing"]
+    generationId: str | None
+    latencyMs: float
+    timestamp: int
+    outcome: str | None = None
+    errorCode: str | None = None
+    toolCallCount: int = 0
+
+
 class LoopStateDoc(ContractModel):
     """The singleton loop-state marker in ``loop_state`` (Phase 5 plan §11).
 
@@ -359,6 +386,7 @@ __all__ = [
     "ConfigVersionDoc",
     "ContractModel",
     "EquityPointDoc",
+    "LlmUsageDoc",
     "LoopStateDoc",
     "OhlcBarDoc",
     "Position",

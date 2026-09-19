@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 import httpx
+from pymongo.errors import BulkWriteError, DuplicateKeyError
 
 from app.agents.forecast_node import ForecastNodeConfig
 from app.agents.graph import GraphDeps, PipelineRunResult
@@ -382,6 +383,90 @@ async def _build_risk_inputs(
     )
 
 
+def _tool_call_count(step: StepRecord) -> int:
+    """Count tool calls recorded in a step output (0 when absent)."""
+    output = step.output if isinstance(step.output, dict) else {}
+    tool_calls = output.get("tool_calls")
+    if isinstance(tool_calls, (list, tuple)):
+        return len(tool_calls)
+    return 0
+
+
+async def _persist_llm_usage(db: Any, *, result: PipelineRunResult) -> None:
+    """Write one ``llm_usage`` doc per step; never fails the run.
+
+    Skipped when ``db`` is None or there are no steps (incl. the backstop
+    and llm-unavailable paths, which carry zero tokens). Failures log a
+    warning only — the ``agent_logs`` transcript is already persisted.
+
+    Per-step audit shape: ``generationId`` is the step's LAST tool-loop
+    round id (``None`` for single-shot calls without an id and for the
+    local risk gate); ``toolCallCount`` counts the ``tool_calls`` entries
+    recorded in the step output (0 when the step ran single-shot).
+    Idempotent: the ``(runId, agent, timestamp)`` unique index turns a
+    retried persist into a duplicate-key no-op (logged info, not a failure).
+    """
+    if db is None or not result.steps:
+        return
+    try:
+        from app.db.models import LlmUsageDoc
+        from app.db.repositories import LlmUsageRepository
+
+        docs: list[LlmUsageDoc] = []
+        for step in result.steps:
+            cost_source = getattr(step, "cost_source", "missing")
+            if cost_source != "gateway":
+                cost_source = "missing"
+            docs.append(
+                LlmUsageDoc(
+                    runId=result.run_id,
+                    agent=step.agent,
+                    model=step.model,
+                    promptVersion=step.prompt_version,
+                    promptTokens=step.prompt_tokens,
+                    completionTokens=step.completion_tokens,
+                    totalTokens=step.prompt_tokens + step.completion_tokens,
+                    costUsd=getattr(step, "cost_usd_actual", None),
+                    costSource=cost_source,  # type: ignore[arg-type]
+                    generationId=getattr(step, "generation_id", None),
+                    latencyMs=step.latency_ms,
+                    timestamp=step.timestamp_ms,
+                    outcome=result.outcome,
+                    errorCode=step.error_code,
+                    toolCallCount=_tool_call_count(step),
+                )
+            )
+        await LlmUsageRepository(db).insert_many(docs)
+    except DuplicateKeyError:
+        # Retry of an already-persisted run (unique runId/agent/timestamp
+        # index): the audit rows exist, nothing left to do.
+        logger.info(
+            "pipeline: llm usage already persisted",
+            extra=log_extra(run_id=result.run_id),
+        )
+    except BulkWriteError as exc:
+        details = exc.details or {}
+        write_errors = details.get("writeErrors", [])
+        if write_errors and all(
+            isinstance(error, dict) and error.get("code") == 11000
+            for error in write_errors
+        ):
+            logger.info(
+                "pipeline: llm usage already persisted",
+                extra=log_extra(run_id=result.run_id),
+            )
+        else:
+            logger.warning(
+                "pipeline: llm usage persist failed",
+                extra=log_extra(run_id=result.run_id, error=str(exc)),
+            )
+    except Exception as exc:  # noqa: BLE001 - usage audit must never fail a run
+        logger.warning(
+            "pipeline: llm usage persist failed",
+            extra=log_extra(run_id=result.run_id, error=str(exc)),
+        )
+
+
 async def _persist_run(
     db: Any,
     *,
@@ -391,6 +476,14 @@ async def _persist_run(
 ) -> None:
     """Persist the full transcript to ``agent_logs`` (plan §8.5, §9.6)."""
     repo = AgentRunsRepository(db)
+    totals: dict[str, Any] = {
+        "latency_ms": result.totals.latency_ms,
+        "prompt_tokens": result.totals.prompt_tokens,
+        "completion_tokens": result.totals.completion_tokens,
+        "cost_usd": result.totals.cost_usd,
+        "cost_usd_actual": result.totals.cost_usd_actual,
+        "cost_source": result.totals.cost_source,
+    }
     await repo.save_run(
         StoredRun(
             run_id=result.run_id,
@@ -402,14 +495,10 @@ async def _persist_run(
             reason=result.reason,
             proposal=result.proposal,
             violation=result.violation,
-            totals={
-                "latency_ms": result.totals.latency_ms,
-                "prompt_tokens": result.totals.prompt_tokens,
-                "completion_tokens": result.totals.completion_tokens,
-                "cost_usd": result.totals.cost_usd,
-            },
+            totals=totals,
         )
     )
+    await _persist_llm_usage(db, result=result)
 
 
 def _summarize(
