@@ -133,6 +133,36 @@ class OhlcRepository:
         documents = await cursor.to_list(length=limit)
         return [_bar_from_doc(doc) for doc in documents]
 
+    async def get_times(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        start_epoch: int,
+        end_epoch: int,
+        limit: int = 500000,
+    ) -> list[int]:
+        """Return stored bar open-times within ``[start_epoch, end_epoch]``.
+
+        Projection-only (``time`` field) and oldest first. ``limit`` caps the
+        number of times returned; a non-positive limit yields an empty list.
+        """
+        if limit <= 0:
+            return []
+        cursor = (
+            self._collection.find(
+                {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "time": {"$gte": start_epoch, "$lte": end_epoch},
+                },
+                {"time": 1, "_id": 0},
+            )
+            .sort("time", ASCENDING)
+            .limit(limit)
+        )
+        documents = await cursor.to_list(length=limit)
+        return [int(doc["time"]) for doc in documents]
+
     async def get_latest(self, symbol: str, timeframe: Timeframe, count: int) -> list[Bar]:
         """Return the newest ``count`` bars, oldest first.
 
@@ -143,6 +173,27 @@ class OhlcRepository:
             return []
         cursor = (
             self._collection.find({"symbol": symbol, "timeframe": timeframe})
+            .sort("time", DESCENDING)
+            .limit(count)
+        )
+        documents = await cursor.to_list(length=count)
+        return [_bar_from_doc(doc) for doc in reversed(documents)]
+
+    async def get_latest_before(
+        self, symbol: str, timeframe: Timeframe, before: int, count: int
+    ) -> list[Bar]:
+        """Return the newest ``count`` bars with open time strictly before ``before``.
+
+        Oldest first. Mirrors :meth:`get_latest` (newest-first Mongo sort, then
+        reversed), adding a ``time < before`` clause so the existing
+        ``(symbol, timeframe, time)`` index serves the read with no migration.
+        """
+        if count <= 0:
+            return []
+        cursor = (
+            self._collection.find(
+                {"symbol": symbol, "timeframe": timeframe, "time": {"$lt": before}}
+            )
             .sort("time", DESCENDING)
             .limit(count)
         )

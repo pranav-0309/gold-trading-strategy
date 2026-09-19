@@ -320,6 +320,8 @@ export interface BacktestParams {
   dateFrom: string;
   dateTo: string;
   atrPeriod: number;
+  /** Auto-fetch missing bars from the broker before running (default on). */
+  autoBackfill: boolean;
 }
 
 export interface BacktestStats {
@@ -340,6 +342,35 @@ export interface EquityPoint {
   drawdownPct: number;
 }
 
+export interface BacktestBackfillPerTf {
+  fetched: number;
+  reused: number;
+}
+
+export interface BacktestBackfill {
+  perTf: Record<string, BacktestBackfillPerTf>;
+  truncated: boolean;
+  errors: string[];
+  phase?: string;
+  fetchFrom?: Record<string, number>;
+}
+
+export interface BacktestProvenance {
+  /** Unix seconds — earliest / latest loaded bar across timeframes. */
+  historyFrom?: number | null;
+  historyTo?: number | null;
+  /** Warm-up-extended window start per timeframe (backend dict), or single epoch. */
+  fetchFrom?: Record<string, number> | number | null;
+  /** "backfill" while the runner is filling gaps (progress < 0.15). */
+  phase?: string;
+  /** Partial progress fields emitted during the backfill phase. */
+  timeframe?: string;
+  done?: number;
+  total?: number;
+  /** Serialized backfill report; null/absent when auto-backfill was off. */
+  backfill?: BacktestBackfill | null;
+}
+
 export interface BacktestRun {
   id: string;
   params: BacktestParams;
@@ -356,6 +387,8 @@ export interface BacktestRun {
   equityCurve?: EquityPoint[];
   drawdownCurve?: EquityPoint[];
   trades?: Trade[];
+  /** Bar provenance: history range, warm-up fetch window, backfill report. */
+  provenance?: BacktestProvenance;
 }
 
 // ---------------------------------------------------------------------------
@@ -389,7 +422,7 @@ export type SystemState = 'running' | 'paused';
 export interface TradingApi {
   getAccountSummary(): Promise<AccountSummary>;
   getPositions(): Promise<Position[]>;
-  getHistory(timeframe: Timeframe): Promise<Candle[]>;
+  getHistory(timeframe: Timeframe, limit?: number, before?: number): Promise<Candle[]>;
   getTrades(filter?: TradeFilter): Promise<Trade[]>;
   getAgentRuns(filter?: AgentRunFilter): Promise<AgentRun[]>;
   getAiCosts(filter?: CostFilter): Promise<LlmUsage[]>;

@@ -323,7 +323,9 @@ async def test_history_probe_db_failure_maps_to_503() -> None:
         base_url="http://test",
         headers={"Authorization": auth},
     ) as client:
-        response = await client.post("/api/backtests", json=_params())
+        # Cache-only run: the history probe executes and its DB failure maps
+        # to 503 (auto-backfill runs skip the probe and backfill instead).
+        response = await client.post("/api/backtests", json=_params(autoBackfill=False))
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "broker_unavailable"
 

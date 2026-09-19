@@ -54,7 +54,7 @@ export default function SettingsView() {
       {/* 2. Kill switch */}
       <section data-view-card>
         <Card className="border-0">
-          <CardContent className="p-0">
+          <CardContent className="p-4">
             <div className="mb-4">
               <h2 className="font-serif text-xl">Kill Switch</h2>
               <p className="mt-1 text-xs text-muted-foreground">
@@ -85,7 +85,7 @@ export default function SettingsView() {
       {/* 4. Live loop — entries on/off, positions stay managed */}
       <section data-view-card>
         <Card className="border-0">
-          <CardContent className="p-0">
+          <CardContent className="p-4">
             <div className="mb-4">
               <h2 className="font-serif text-xl">Live Loop</h2>
               <p className="mt-1 text-xs text-muted-foreground">

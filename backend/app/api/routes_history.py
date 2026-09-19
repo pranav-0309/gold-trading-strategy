@@ -39,9 +39,19 @@ async def history(
     ctx: ContextDep,
     timeframe: CandleTimeframe = "M5",
     limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = DEFAULT_LIMIT,
+    before: Annotated[int | None, Query(ge=1)] = None,
 ) -> list[Candle]:
-    """Return the newest ``limit`` candles of ``timeframe``, oldest first."""
-    bars = await ctx.ohlc.get_latest(ctx.settings.mt5_symbol_gold, timeframe, limit)
+    """Return the newest ``limit`` candles of ``timeframe``, oldest first.
+
+    When ``before`` (Unix seconds, exclusive) is given, return the newest
+    ``limit`` candles with open time strictly before it instead.
+    """
+    if before is None:
+        bars = await ctx.ohlc.get_latest(ctx.settings.mt5_symbol_gold, timeframe, limit)
+    else:
+        bars = await ctx.ohlc.get_latest_before(
+            ctx.settings.mt5_symbol_gold, timeframe, before, limit
+        )
     return [
         Candle(
             time=bar.time,

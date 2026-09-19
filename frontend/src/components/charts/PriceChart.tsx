@@ -30,6 +30,7 @@ import type { Candle, Timeframe } from '@/api/contract'
 import { TIMEFRAME_SECONDS } from '@/api/contract'
 import type { Theme } from '@/store/app'
 import { useAppStore } from '@/store/app'
+import { useMarketStore } from '@/store/market'
 
 /** A setup to pin on the chart; `time` is unix seconds (run.triggeredAt / 1000). */
 export interface SetupMarker {
@@ -79,6 +80,9 @@ const PALETTES: Record<Theme, Palette> = {
     ema50: 'rgba(10, 10, 10, 0.38)',
   },
 }
+
+/** Pan-left paging: fetch older bars once the left edge comes this close to index 0. */
+const NEAR_EDGE_BARS = 50
 
 function toCandleData(c: Candle): CandlestickData<Time> {
   return {
@@ -151,6 +155,8 @@ function buildMarkers(
 
 export function PriceChart({ timeframe, candles, formingCandle, price, setups }: PriceChartProps) {
   const theme = useAppStore((s) => s.theme)
+  const olderLoading = useMarketStore((s) => s.olderLoading[timeframe])
+  const historyExhausted = useMarketStore((s) => s.historyExhausted[timeframe])
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const candleRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
@@ -251,6 +257,25 @@ export function PriceChart({ timeframe, candles, formingCandle, price, setups }:
     }
   }, [])
 
+  // --- pan-left paging: auto-load older bars near the left edge --------------
+  // Dedicated effect so the chart instance stays stable while the timeframe
+  // closure stays fresh. Reads via getState (no store subscription here);
+  // loadOlder is internally guarded — one in-flight page at a time.
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
+    const handler = (range: { from: number; to: number } | null) => {
+      if (!range) return
+      if (range.from >= NEAR_EDGE_BARS) return
+      if (useMarketStore.getState().candles[timeframe].length === 0) return
+      void useMarketStore.getState().loadOlder(timeframe)
+    }
+    chart.timeScale().subscribeVisibleLogicalRangeChange(handler)
+    return () => {
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(handler)
+    }
+  }, [timeframe])
+
   // --- theme re-apply ------------------------------------------------------
   useEffect(() => {
     const chart = chartRef.current
@@ -348,6 +373,16 @@ export function PriceChart({ timeframe, candles, formingCandle, price, setups }:
       {candles.length === 0 ? (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <p className="font-mono text-xs text-muted-foreground">Waiting for candle history…</p>
+        </div>
+      ) : null}
+      {olderLoading ? (
+        <div className="pointer-events-none absolute top-7 left-2">
+          <p className="font-mono text-[10px] text-muted-foreground">Loading older bars…</p>
+        </div>
+      ) : null}
+      {!olderLoading && historyExhausted && candles.length > 0 ? (
+        <div className="pointer-events-none absolute top-7 left-2">
+          <p className="font-mono text-[10px] text-muted-foreground/70">Start of history</p>
         </div>
       ) : null}
     </div>

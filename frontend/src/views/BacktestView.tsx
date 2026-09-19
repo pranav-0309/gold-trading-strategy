@@ -36,6 +36,7 @@ const DEFAULT_PARAMS: BacktestParams = {
   dateFrom: isoDaysAgo(75),
   dateTo: isoDaysAgo(3),
   atrPeriod: DEFAULT_RISK_CONFIG.atrPeriod,
+  autoBackfill: true,
 }
 
 /** yyyy-mm-dd -> UTC epoch ms; null when unparseable. */
@@ -43,6 +44,22 @@ function dateMs(v: string): number | null {
   if (!v) return null
   const ms = Date.parse(`${v}T00:00:00Z`)
   return Number.isNaN(ms) ? null : ms
+}
+
+/** Unix seconds -> yyyy-mm-dd (UTC); null when missing. */
+function fmtCoverageSec(sec: number | null | undefined): string | null {
+  if (sec == null) return null
+  const d = new Date(sec * 1000)
+  if (Number.isNaN(d.getTime())) return null
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`
+}
+
+/** "Requested {dateFrom}..{dateTo} · Loaded {historyFrom}..{historyTo}" or null. */
+function coverageLine(run: { params: BacktestParams; provenance?: { historyFrom?: number | null; historyTo?: number | null } | null }): string | null {
+  const from = fmtCoverageSec(run.provenance?.historyFrom)
+  const to = fmtCoverageSec(run.provenance?.historyTo)
+  if (from == null || to == null) return null
+  return `Requested ${run.params.dateFrom.slice(0, 10)}..${run.params.dateTo.slice(0, 10)} · Loaded ${from}..${to}`
 }
 
 export default function BacktestView() {
@@ -173,6 +190,7 @@ export default function BacktestView() {
               progress={progress}
               status={displayed?.status === 'queued' ? 'queued' : 'running'}
               startedAt={displayed?.startedAt}
+              provenance={displayed?.provenance ?? null}
               onCancel={() => void cancel()}
             />
           ) : detailLoading ? (
@@ -191,6 +209,11 @@ export default function BacktestView() {
             </Card>
           ) : completed ? (
             <StaggerIn className="flex flex-col gap-4" stagger={0.05}>
+              {coverageLine(completed.run) ? (
+                <p className="font-mono text-[11px] text-muted-foreground">
+                  {coverageLine(completed.run)}
+                </p>
+              ) : null}
               <StatsPanel
                 stats={completed.stats}
                 runDurationMs={

@@ -301,6 +301,14 @@ export function ParamsForm({ params, onChange, onRun, running, dateError }: Para
             />
           </Row>
 
+          <Row label="Auto-backfill missing history">
+            <Switch
+              checked={params.autoBackfill ?? true}
+              aria-label="Auto-backfill missing history"
+              onCheckedChange={(v) => patch({ autoBackfill: v })}
+            />
+          </Row>
+
           <div className="flex flex-col gap-1.5">
             <p className="text-xs text-muted-foreground">Date range</p>
             <div className="flex items-center gap-1.5">

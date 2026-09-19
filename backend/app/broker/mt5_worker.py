@@ -44,7 +44,7 @@ from app.broker.base import (
 )
 from app.logging_setup import log_extra
 from app.settings import Settings
-from app.timeframes import Timeframe
+from app.timeframes import TIMEFRAME_SECONDS, Timeframe
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +100,10 @@ class Mt5Api(Protocol):
 
     def copy_rates_from_pos(
         self, symbol: str, timeframe: int, start_pos: int, count: int
+    ) -> Any | None: ...
+
+    def copy_rates_range(
+        self, symbol: str, timeframe: int, date_from: datetime, date_to: datetime
     ) -> Any | None: ...
 
     def order_send(self, request: dict[str, Any]) -> Any | None: ...
@@ -294,6 +298,12 @@ class Mt5Worker:
         """Return ``count`` bars of ``timeframe`` ending ``start`` bars back."""
         return self.submit("rates_from_pos", timeframe, count, start)
 
+    def rates_in_range(
+        self, symbol: str, timeframe: Timeframe, utc_from_s: int, utc_to_s: int
+    ) -> Future[list[Bar]]:
+        """Return bars of ``timeframe`` for ``symbol`` within ``[utc_from_s, utc_to_s]``."""
+        return self.submit("rates_in_range", symbol, timeframe, utc_from_s, utc_to_s)
+
     def last_error(self) -> Future[tuple[int, str] | None]:
         """Return the terminal's last error, or None when it reports no error."""
         return self.submit("last_error")
@@ -355,6 +365,8 @@ class Mt5Worker:
                 return self._op_deals_by_time(*args)
             case "rates_from_pos":
                 return self._op_rates_from_pos(*args, **kwargs)
+            case "rates_in_range":
+                return self._op_rates_in_range(*args, **kwargs)
             case "last_error":
                 return self._op_last_error()
             case "order_send_market":
@@ -427,6 +439,12 @@ class Mt5Worker:
             size = min(remaining, MAX_BARS_CHUNK)
             raw = api.copy_rates_from_pos(symbol, tf, position, size)
             if raw is None:
+                if chunks:
+                    logger.warning(
+                        "copy_rates_from_pos past history end; returning collected bars",
+                        extra=log_extra(symbol=symbol, timeframe=timeframe, start_pos=position),
+                    )
+                    break
                 self._raise_last_error("copy_rates_from_pos")
             if len(raw) == 0:
                 break
@@ -438,6 +456,52 @@ class Mt5Worker:
             position += len(raw)
             remaining -= len(raw)
         return [bar for chunk in reversed(chunks) for bar in chunk]
+
+    def _op_rates_in_range(
+        self, symbol: str, timeframe: Timeframe, utc_from_s: int, utc_to_s: int
+    ) -> list[Bar]:
+        api = self._mt5
+        tf = self._timeframe_value(timeframe)
+        tf_seconds = TIMEFRAME_SECONDS[timeframe]
+        if utc_from_s > utc_to_s:
+            return []
+        date_to = datetime.fromtimestamp(utc_to_s, tz=UTC)
+        cursor = datetime.fromtimestamp(utc_from_s, tz=UTC)
+        collected: list[Bar] = []
+        while True:
+            chunk_end_ts = cursor.timestamp() + MAX_BARS_CHUNK * tf_seconds
+            chunk_end = date_to if chunk_end_ts >= date_to.timestamp() else datetime.fromtimestamp(
+                chunk_end_ts, tz=UTC
+            )
+            raw = api.copy_rates_range(symbol, tf, cursor, chunk_end)
+            if raw is None:
+                self._raise_last_error("copy_rates_range")
+            if len(raw) == 0:
+                break
+            logger.debug(
+                "Fetched rate range chunk",
+                extra=log_extra(symbol=symbol, timeframe=timeframe),
+            )
+            bars = [bar for bar in _to_bars(raw) if utc_from_s <= bar.time <= utc_to_s]
+            if not bars:
+                last_time = int(raw["time"][-1])
+                if last_time >= utc_to_s:
+                    break
+                cursor = datetime.fromtimestamp(last_time + tf_seconds, tz=UTC)
+                if cursor > date_to:
+                    break
+                continue
+            collected.extend(bars)
+            last_time = bars[-1].time
+            if last_time >= utc_to_s:
+                break
+            next_cursor = datetime.fromtimestamp(last_time + tf_seconds, tz=UTC)
+            if next_cursor <= cursor:
+                break
+            cursor = next_cursor
+            if cursor > date_to:
+                break
+        return collected
 
     def _op_last_error(self) -> tuple[int, str] | None:
         code, message = self._mt5.last_error()

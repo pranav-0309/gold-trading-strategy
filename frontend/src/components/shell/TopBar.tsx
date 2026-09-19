@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { MoonStar } from 'lucide-react'
+import { Home, MoonStar } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { CountUp } from '@/components/motion/CountUp'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -34,6 +34,8 @@ function fmtAge(ageMs: number): string {
 
 export function TopBar() {
   const systemState = useAppStore((s) => s.systemState)
+  const activeView = useAppStore((s) => s.activeView)
+  const setActiveView = useAppStore((s) => s.setActiveView)
   const account = useMarketStore((s) => s.account)
   const connStatus = useConnectionStore((s) => s.status)
   const lastEventAt = useConnectionStore((s) => s.lastEventAt)
@@ -65,6 +67,18 @@ export function TopBar() {
     >
       {/* (a) wordmark + system state pill */}
       <div className="flex shrink-0 items-center gap-3">
+        <button
+          type="button"
+          aria-label="Home"
+          title="Home"
+          onClick={() => setActiveView('live')}
+          className={cn(
+            'inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground',
+            activeView === 'live' && 'text-foreground',
+          )}
+        >
+          <Home className="size-4" strokeWidth={1.5} />
+        </button>
         <span className="font-serif text-sm tracking-tight">XAU/USD</span>
         <span className="flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] leading-none text-muted-foreground">
           <span

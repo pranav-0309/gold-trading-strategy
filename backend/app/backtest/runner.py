@@ -17,9 +17,14 @@ Backtrader note: this module never imports backtrader (plan §4 hard rule —
 only ``adapter.py`` and ``bt_strategy.py`` may). Cerebro is driven through
 :func:`app.backtest.adapter.run_cerebro` inside ``asyncio.to_thread``; the
 progress/cancel bridge here is plain asyncio with no engine dependency.
-Detector, risk, cost, and stats logic live in the shared pure modules. No
-MT5 is ever touched: bars come from ``ticks_ohlc`` through
-:class:`~app.db.repositories.OhlcRepository`.
+Detector, risk, cost, and stats logic live in the shared pure modules. Bars
+come from ``ticks_ohlc`` through
+:class:`~app.db.repositories.OhlcRepository`; when ``BacktestParams``
+requests it (the default), the worker first asks
+:class:`~app.market.history_backfill.HistoryBackfillService` to fill the
+warm-up-aware gaps from the broker (cache-only when no broker was wired),
+then loads the warm-up-extended window while evaluating only M15 bars inside
+the run range. MT5 is never touched directly — only through that service.
 
 Per-run economics: Cerebro runs the record-only path (``trade_enabled=False``,
 the parity-pinned mode — no broker orders, so margin/cash never binds) and
@@ -62,6 +67,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from statistics import median
@@ -81,10 +87,16 @@ from app.backtest.costs import (
 )
 from app.backtest.repository import BacktestRunDoc, BacktestRunRepository
 from app.backtest.stats import classify_trade, compute_stats, downsample_curve
+from app.backtest.warmup import required_fetch_start
 from app.broker.base import Bar, SymbolSpec
 from app.db.client import MongoDatabase
 from app.db.models import DEFAULT_RISK_CONFIG
 from app.db.repositories import OhlcRepository
+from app.market.history_backfill import (
+    BackfillReport,
+    HistoryBackfillService,
+    RangeBroker,
+)
 from app.risk.engine import sl_distance_from_atr, tp_distance
 from app.risk.session import BlockedWindow
 from app.strategy import indicators
@@ -149,6 +161,7 @@ class BacktestParams(BaseModel):
     dateFrom: str
     dateTo: str
     atrPeriod: int = Field(ge=1)
+    autoBackfill: bool = True
 
 
 class BlockedWindowInput(BaseModel):
@@ -548,6 +561,29 @@ def _shape_summary(doc: BacktestRunDoc) -> dict[str, Any]:
     return payload
 
 
+def _backfill_payload(report: BackfillReport | None) -> dict[str, Any] | None:
+    """Serialize a backfill report for provenance (JSON/BSON-safe).
+
+    None when auto-backfill was disabled for the run; otherwise carries
+    ``perTf``/``truncated``/``errors`` plus the warm-up-adjusted ``fetchFrom``.
+    """
+    if report is None:
+        return None
+    return {
+        "perTf": {
+            tf: {
+                "fetched": entry.get("fetched", 0),
+                "reused": entry.get("reused", 0),
+                "missingIntervals": [list(iv) for iv in entry.get("missing_intervals", [])],
+            }
+            for tf, entry in report.per_tf.items()
+        },
+        "fetchFrom": dict(report.fetch_from),
+        "truncated": report.truncated,
+        "errors": list(report.errors),
+    }
+
+
 @dataclass(slots=True)
 class _SeededBars:
     m15: list[Bar] = field(default_factory=list)
@@ -558,12 +594,33 @@ class _SeededBars:
 class BacktestRunner:
     """In-process backtest job runner (plan §9). See the module docstring."""
 
-    def __init__(self, db: MongoDatabase, *, max_points: int = DEFAULT_MAX_POINTS) -> None:
+    def __init__(
+        self,
+        db: MongoDatabase,
+        max_points: int = DEFAULT_MAX_POINTS,
+        *,
+        broker: RangeBroker | None = None,
+        backfill_factory: (
+            Callable[[OhlcRepository, RangeBroker | None], HistoryBackfillService] | None
+        ) = None,
+    ) -> None:
+        """Build the runner; ``broker`` enables auto-backfill.
+
+        ``Mt5Client`` satisfies the ``RangeBroker`` protocol structurally.
+        ``max_points`` stays positional-or-keyword so existing
+        ``BacktestRunner(db)`` / ``BacktestRunner(db, max_points=...)`` calls
+        keep working. ``backfill_factory`` overrides how the coverage service
+        is built (tests); otherwise it is constructed lazily per run as
+        ``HistoryBackfillService(ohlc_repo, broker)`` (cache-only when
+        ``broker`` is None).
+        """
         if max_points < 2:
             raise ValueError("max_points must be at least 2")
         self._ohlc = OhlcRepository(db)
         self._runs = BacktestRunRepository(db)
         self._max_points = max_points
+        self._broker = broker
+        self._backfill_factory = backfill_factory
         self._lock = asyncio.Lock()
         self._cancel_flags: dict[str, bool] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -746,22 +803,45 @@ class BacktestRunner:
                 raise TimeoutError(f"run {run_id!r} did not finish within {timeout_s}s")
             await asyncio.sleep(0.05)
 
-    async def _load_bars(self, symbol: str, start_s: int, end_s: int) -> _SeededBars:
+    async def _load_bars(
+        self,
+        symbol: str,
+        start_s: int,
+        end_s: int,
+        strategy_params: StrategyParams | None = None,
+    ) -> _SeededBars:
         """Read the H4/H1/M15 windows from ``ticks_ohlc`` (never MT5).
 
         Hardwired to the one supported combo (H4 bias + M15 entry with H1
         context); :meth:`start` rejects anything else with a 422 instead of
-        reinterpreting it.
+        reinterpreting it. The fetch window is extended backwards per
+        timeframe via :func:`app.backtest.warmup.required_fetch_start` so the
+        indicators are warm at the first evaluated bar — callers evaluate
+        only M15 bars at or after ``start_s``.
         """
+        fetch_start = required_fetch_start(start_s, strategy_params)
         return _SeededBars(
-            m15=await self._ohlc.get_range(symbol, "M15", start_s, end_s, limit=LOAD_LIMIT),
-            h1=await self._ohlc.get_range(symbol, "H1", start_s, end_s, limit=LOAD_LIMIT),
-            h4=await self._ohlc.get_range(symbol, "H4", start_s, end_s, limit=LOAD_LIMIT),
+            m15=await self._ohlc.get_range(
+                symbol, "M15", fetch_start["M15"], end_s, limit=LOAD_LIMIT
+            ),
+            h1=await self._ohlc.get_range(symbol, "H1", fetch_start["H1"], end_s, limit=LOAD_LIMIT),
+            h4=await self._ohlc.get_range(symbol, "H4", fetch_start["H4"], end_s, limit=LOAD_LIMIT),
         )
 
     @staticmethod
-    def _provenance(symbol: str, bars: _SeededBars) -> dict[str, Any]:
-        """Bar counts + max bar time per timeframe + history date range."""
+    def _provenance(
+        symbol: str,
+        bars: _SeededBars,
+        *,
+        fetch_from: dict[str, int] | None = None,
+        backfill: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Bar counts + max bar time per timeframe + history date range.
+
+        ``fetchFrom`` is the warm-up-extended window start per timeframe and
+        ``backfill`` the serialized :class:`BackfillReport` (None when
+        auto-backfill was disabled for the run).
+        """
         stamps = [b.time for b in (*bars.m15, *bars.h1, *bars.h4)]
 
         def _frame(series: list[Bar]) -> dict[str, Any]:
@@ -775,17 +855,93 @@ class BacktestRunner:
             "timeframes": {"M15": _frame(bars.m15), "H1": _frame(bars.h1), "H4": _frame(bars.h4)},
             "historyFrom": min(stamps) if stamps else None,
             "historyTo": max(stamps) if stamps else None,
+            "fetchFrom": fetch_from,
+            "backfill": backfill,
         }
 
+    def _backfill_service(self) -> HistoryBackfillService:
+        """Build the coverage service (broker-backed, or cache-only without one)."""
+        if self._backfill_factory is not None:
+            return self._backfill_factory(self._ohlc, self._broker)
+        return HistoryBackfillService(self._ohlc, self._broker)
+
+    async def _ensure_backfill(
+        self,
+        req: _RunRequest,
+        start_s: int,
+        end_s: int,
+        progress: dict[str, float],
+    ) -> BackfillReport:
+        """Fill warm-up-aware history gaps before loading bars.
+
+        Progress is scaled into 0.0–0.15 (the Cerebro hook owns the rest) and
+        a ``{"phase": "backfill", ...}`` partial provenance is recorded along
+        the way; the full provenance replaces it after the load. Cancellation
+        surfaces as ``asyncio.CancelledError`` via ``cancel_check``.
+        """
+        order = ("H4", "H1", "M15")
+
+        async def _on_progress(tf: str, done: int, total: int) -> None:
+            try:
+                index = order.index(tf)
+            except ValueError:
+                index = 0
+            frac = (index + done / max(1, total)) / len(order)
+            scaled = 0.15 * min(1.0, max(0.0, frac))
+            progress["value"] = scaled
+            await self._runs.update_progress(req.run_id, scaled)
+            await self._runs.set_provenance(
+                req.run_id,
+                {"phase": "backfill", "timeframe": tf, "done": done, "total": total},
+            )
+
+        return await self._backfill_service().ensure_coverage(
+            req.symbol,
+            start_s,
+            end_s,
+            req.strategy_params,
+            cancel_check=lambda: self._cancel_flags.get(req.run_id, False),
+            on_progress=_on_progress,
+        )
+
     async def _execute(self, req: _RunRequest, params: BacktestParams) -> None:
-        """Worker: load bars → run Cerebro in a thread → persist the outcome."""
+        """Worker: backfill → load bars → run Cerebro in a thread → persist the outcome."""
         try:
             if not await self._runs.mark_running(req.run_id):
                 return  # cancelled while queued
             start_s, end_s = _parse_range(params.dateFrom, params.dateTo)
-            bars = await self._load_bars(req.symbol, start_s, end_s)
-            await self._runs.set_provenance(req.run_id, self._provenance(req.symbol, bars))
-            if not bars.m15:
+            backfill_report: BackfillReport | None = None
+            if params.autoBackfill:
+                backfill_progress = {"value": 0.0}
+                try:
+                    backfill_report = await self._ensure_backfill(
+                        req, start_s, end_s, backfill_progress
+                    )
+                except asyncio.CancelledError:
+                    await self._runs.set_cancelled(
+                        req.run_id,
+                        finished_at_ms=_now_ms(),
+                        progress=backfill_progress["value"],
+                        equity_curve=[],
+                        drawdown_curve=[],
+                        trades=[],
+                    )
+                    return
+            fetch_from = required_fetch_start(start_s, req.strategy_params)
+            bars = await self._load_bars(req.symbol, start_s, end_s, req.strategy_params)
+            await self._runs.set_provenance(
+                req.run_id,
+                self._provenance(
+                    req.symbol,
+                    bars,
+                    fetch_from=fetch_from,
+                    backfill=_backfill_payload(backfill_report),
+                ),
+            )
+            # The load window carries warm-up prefix bars; only M15 bars at or
+            # after the run start are evaluated (H4/H1 stay whole for context).
+            eval_m15 = [b for b in bars.m15 if b.time >= start_s]
+            if not eval_m15:
                 raise _RunFailed("NO_BARS", f"no M15 bars for {req.symbol} in range")
             if not bars.h1 or not bars.h4:
                 raise _RunFailed(
@@ -793,9 +949,23 @@ class BacktestRunner:
                     f"need H1+H4 context for {req.symbol} in range "
                     f"(H1={len(bars.h1)}, H4={len(bars.h4)})",
                 )
+            if (
+                self._broker is None or (backfill_report is not None and backfill_report.truncated)
+            ) and len(bars.h4) < 51:
+                detail = (
+                    "; ".join(backfill_report.errors)
+                    if backfill_report is not None and backfill_report.errors
+                    else "no backfill errors recorded"
+                )
+                raise _RunFailed(
+                    "INSUFFICIENT_HISTORY",
+                    f"insufficient H4 history for {req.symbol}: "
+                    f"have {len(bars.h4)}, need 51 (backfill truncated: {detail})",
+                )
+            eval_bars = _SeededBars(m15=eval_m15, h1=bars.h1, h4=bars.h4)
             loop = asyncio.get_running_loop()
             hook = _ThreadHook(
-                total=len(bars.m15),
+                total=len(eval_bars.m15),
                 loop=loop,
                 repo=self._runs,
                 run_id=req.run_id,
@@ -804,14 +974,14 @@ class BacktestRunner:
             )
             try:
                 result = await asyncio.to_thread(
-                    _execute_cerebro, req, bars.m15, bars.h1, bars.h4, hook
+                    _execute_cerebro, req, eval_bars.m15, eval_bars.h1, eval_bars.h4, hook
                 )
             except _CancelRun:
                 await hook.drain()
-                await self._persist_cancelled(req, hook.count, bars)
+                await self._persist_cancelled(req, hook.count, eval_bars)
                 return
             await hook.drain()
-            await self._persist_complete(req, result, bars)
+            await self._persist_complete(req, result, eval_bars)
         except _RunFailed as exc:
             await self._runs.set_failed(
                 req.run_id, finished_at_ms=_now_ms(), code=exc.code, message=exc.message

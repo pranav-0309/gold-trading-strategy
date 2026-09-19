@@ -1,9 +1,13 @@
 /**
  * Real REST API — `TradingApi` + `LoopApi` over the authenticated client.
  *
- * Server DTOs are returned as-is (no reshaping). List endpoints rely on the
- * server defaults (history: 500; agent-runs/backtests/config-versions: 50) —
- * no paging UI exists in Phase 6, so no `limit` is sent.
+ * Server DTOs are returned as-is (no reshaping). History defaults to the
+ * server default (500); callers that need the full chart window pass `limit`
+ * explicitly (server max 2000). Older pages pass `before` (unix seconds,
+ * exclusive) to page left; undefined values are skipped by the client so the
+ * initial fetch sends no `before`. Other list endpoints rely on the server
+ * defaults (agent-runs/backtests/config-versions: 50) — no paging UI exists
+ * in Phase 6, so no `limit` is sent for those.
  *
  * `getTrades` targets `GET /api/trades` with `from/to/direction/outcome/session`
  * params (mirroring the agent-runs `from`/`to` aliases).
@@ -57,8 +61,8 @@ export const realTradingApi = {
 
   getPositions: (): Promise<Position[]> => apiRequest<Position[]>('/api/positions'),
 
-  getHistory: (timeframe: Timeframe): Promise<Candle[]> =>
-    apiRequest<Candle[]>('/api/history', { query: { timeframe } }),
+  getHistory: (timeframe: Timeframe, limit?: number, before?: number): Promise<Candle[]> =>
+    apiRequest<Candle[]>('/api/history', { query: { timeframe, limit, before } }),
 
   getTrades: (filter?: TradeFilter): Promise<Trade[]> =>
     apiRequest<Trade[]>('/api/trades', { query: tradeQuery(filter) }),

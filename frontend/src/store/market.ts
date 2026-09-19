@@ -62,22 +62,37 @@ export interface MarketState {
   initError: string | null;
   /** Set when a timeframe-tab refreshCandles fetch fails; cleared on success or timeframe change. */
   candlesError: string | null;
+  /** Pan-left paging: true while an older page is in flight per timeframe. */
+  olderLoading: Record<Timeframe, boolean>;
+  /** Pan-left paging: true once the server returned a short/empty page per timeframe. */
+  historyExhausted: Record<Timeframe, boolean>;
 
   // -- actions ---------------------------------------------------------------
   init: () => Promise<void>;
   start: () => void;
   stop: () => void;
   refreshCandles: (timeframe: Timeframe) => Promise<void>;
+  /** Fetch the page before the oldest loaded bar and prepend it (chart pan-left). */
+  loadOlder: (timeframe: Timeframe) => Promise<void>;
 }
 
 const MAX_AGENT_RUNS = 50;
+
+/** Chart window per timeframe (backend `/api/history` max). The server
+ * defaults to 500 when omitted — 500 M5 bars is under two days, which is
+ * why the chart must ask explicitly. */
+const HISTORY_LIMIT = 2000;
+
+/** In-memory cap per timeframe for pan-left paging: prepend trims the left
+ * edge from the right, so the live right-edge appends coexist untouched. */
+const MAX_CHART_BARS = 10000;
 
 /** Overlay any live-appended M5 bars (newer than the fetch) onto the history. */
 function mergeM5(history: Candle[], live: Candle[]): Candle[] {
   if (live.length === 0) return history;
   const last = history[history.length - 1];
   const extra = last ? live.filter((c) => c.time > last.time) : live;
-  return extra.length > 0 ? [...history, ...extra].slice(-600) : history;
+  return extra.length > 0 ? [...history, ...extra].slice(-HISTORY_LIMIT) : history;
 }
 
 /** Merge snapshot + live agent runs, newest-first by trigger time, capped. */
@@ -116,7 +131,7 @@ export const useMarketStore = create<MarketState>((set, get) => {
         realTradingApi.getAccountSummary(),
         realTradingApi.getPositions(),
         realTradingApi.getAgentRuns(),
-        ...TIMEFRAMES.map((tf) => realTradingApi.getHistory(tf)),
+        ...TIMEFRAMES.map((tf) => realTradingApi.getHistory(tf, HISTORY_LIMIT)),
       ]);
     } catch {
       // The connection banner + data-age readout already surface the outage;
@@ -172,7 +187,7 @@ export const useMarketStore = create<MarketState>((set, get) => {
           if (!last || event.lastCompletedCandle.time > last.time) {
             patch.candles = {
               ...get().candles,
-              M5: [...m5.slice(-599), event.lastCompletedCandle],
+              M5: [...m5.slice(-(HISTORY_LIMIT - 1)), event.lastCompletedCandle],
             };
           }
         }
@@ -206,6 +221,8 @@ export const useMarketStore = create<MarketState>((set, get) => {
     systemState: 'running',
     initError: null,
     candlesError: null,
+    olderLoading: { M5: false, M15: false, H1: false, H4: false },
+    historyExhausted: { M5: false, M15: false, H1: false, H4: false },
 
     init: async () => {
       const myHydration = ++hydrationSeq;
@@ -220,7 +237,7 @@ export const useMarketStore = create<MarketState>((set, get) => {
           realTradingApi.getAccountSummary(),
           realTradingApi.getPositions(),
           realTradingApi.getAgentRuns(),
-          ...TIMEFRAMES.map((tf) => realTradingApi.getHistory(tf)),
+          ...TIMEFRAMES.map((tf) => realTradingApi.getHistory(tf, HISTORY_LIMIT)),
         ]);
       } catch {
         // Name the surface, never a status code; the view retries via init().
@@ -294,7 +311,7 @@ export const useMarketStore = create<MarketState>((set, get) => {
         throw new Error(`Unknown timeframe: ${timeframe}`);
       }
       try {
-        const candles = await realTradingApi.getHistory(timeframe);
+        const candles = await realTradingApi.getHistory(timeframe, HISTORY_LIMIT);
         set({ candles: { ...get().candles, [timeframe]: candles }, candlesError: null });
       } catch {
         // Request failures keep last-known bars; staleness is visible via the
@@ -302,6 +319,57 @@ export const useMarketStore = create<MarketState>((set, get) => {
         // candlesError so the chart panel can show a per-chart retry affordance.
         set({ candlesError: 'Candle history unavailable' });
       }
+    },
+
+    loadOlder: async (timeframe: Timeframe) => {
+      const state = get();
+      const current = state.candles[timeframe];
+      if (state.olderLoading[timeframe] || state.historyExhausted[timeframe]) return;
+      if (current.length === 0) return;
+      // Anchor + hydration mark: a reset (init/refreshSnapshots/refreshCandles)
+      // replacing the series while the page is in flight must not prepend the
+      // stale page onto the new series. hydrationSeq covers init/refresh
+      // paths (they bump it); the anchor check covers refreshCandles (which
+      // replaces the series without bumping hydrationSeq).
+      const anchor = current[0].time;
+      const hydrationMark = hydrationSeq;
+      set({ olderLoading: { ...get().olderLoading, [timeframe]: true } });
+      let page: Candle[];
+      try {
+        page = await realTradingApi.getHistory(timeframe, HISTORY_LIMIT, anchor);
+      } catch {
+        // Failure clears the loading flag WITHOUT marking exhausted so a
+        // retry can refetch; candlesError surfaces the chart retry affordance.
+        set({
+          olderLoading: { ...get().olderLoading, [timeframe]: false },
+          candlesError: 'Candle history unavailable',
+        });
+        return;
+      }
+      if (hydrationMark !== hydrationSeq) {
+        set({ olderLoading: { ...get().olderLoading, [timeframe]: false } });
+        return;
+      }
+      const latest = get().candles[timeframe];
+      if (latest.length === 0 || latest[0].time !== anchor) {
+        set({ olderLoading: { ...get().olderLoading, [timeframe]: false } });
+        return;
+      }
+      // Dedupe: drop any bar at/after the anchor (overlap with the live edge);
+      // the page already arrives oldest-first, so prepend keeps order.
+      const older = page.filter((b) => b.time < anchor);
+      const merged = [...older, ...latest].slice(-MAX_CHART_BARS);
+      // Short/empty page means the server has no more bars — but trimming to
+      // the in-memory cap is NOT exhaustion (history may still exist server-side).
+      const exhausted = page.length === 0 || page.length < HISTORY_LIMIT;
+      set({
+        candles: { ...get().candles, [timeframe]: merged },
+        olderLoading: { ...get().olderLoading, [timeframe]: false },
+        historyExhausted: exhausted
+          ? { ...get().historyExhausted, [timeframe]: true }
+          : get().historyExhausted,
+        candlesError: null,
+      });
     },
   };
 });

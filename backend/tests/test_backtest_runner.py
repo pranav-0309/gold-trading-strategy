@@ -365,6 +365,65 @@ async def test_cancel_terminal_run_raises(test_db: MongoDatabase) -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Auto-backfill integration
+# ---------------------------------------------------------------------------
+
+
+class _FakeRangeBroker:
+    """Minimal ``RangeBroker``: serves prebuilt series filtered to the range."""
+
+    def __init__(self, series: dict[str, list[Bar]]) -> None:
+        self._series = series
+
+    async def rates_in_range(
+        self,
+        timeframe: str,
+        utc_from_s: int,
+        utc_to_s: int,
+        symbol: str | None = None,
+    ) -> list[Bar]:
+        return [b for b in self._series[timeframe] if utc_from_s <= b.time <= utc_to_s]
+
+
+async def test_backfill_integration_empty_db_completes_with_trades(
+    test_db: MongoDatabase,
+) -> None:
+    """An empty store + fake broker backfills, then runs with trades.
+
+    Nothing is seeded: ``ensure_coverage`` must pull the H4/H1/M15 trio from
+    the broker into ``ticks_ohlc`` so the run completes exactly like the
+    happy path, with the backfill report in provenance.
+    """
+    m15 = _m15_with_trade(WED_START)
+    series = {"M15": m15, "H1": _h1_span(m15[-1].time), "H4": _h4_long(m15[-1].time)}
+    runner = BacktestRunner(test_db, broker=_FakeRangeBroker(series))
+    run_id = await runner.start(_params(), risk_overrides={"maxPositionPct": 1000.0})
+    run = await runner.wait_for(run_id, timeout_s=120.0)
+
+    assert run["status"] == "complete"
+    assert run["stats"]["totalTrades"] >= 1
+    backfill = run["provenance"]["backfill"]
+    assert backfill["truncated"] is False
+    assert backfill["errors"] == []
+    assert backfill["perTf"]["M15"]["fetched"] == len(m15)
+    assert backfill["perTf"]["H4"]["fetched"] >= 51
+    assert run["provenance"]["fetchFrom"]["M15"] < m15[0].time
+
+
+async def test_auto_backfill_disabled_empty_db_still_no_bars(
+    test_db: MongoDatabase,
+) -> None:
+    """``autoBackfill=False`` skips the coverage pass (no report, old outcome)."""
+    runner = BacktestRunner(test_db)
+    run_id = await runner.start(_params(autoBackfill=False))
+    run = await runner.wait_for(run_id, timeout_s=60.0)
+
+    assert run["status"] == "failed"
+    assert run["error"]["code"] == "NO_BARS"
+    assert run["provenance"]["backfill"] is None
+
+
 async def test_get_unknown_raises_not_found_and_list_empty(test_db: MongoDatabase) -> None:
     runner = BacktestRunner(test_db)
     with pytest.raises(BacktestNotFoundError):

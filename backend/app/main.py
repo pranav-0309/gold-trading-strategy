@@ -967,9 +967,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     ohlc_repo = OhlcRepository(db)
     tick_repo = TickRepository(db)
-    # Single-run cap is intentional (plan §9, §16); the runner enforces it
-    # via has_active → 409, so there is no concurrency knob to wire here.
-    backtest = BacktestRunner(db, max_points=settings.backtest_max_points)
     runtime = RuntimeStateService(RuntimeStateRepository(db))
     await runtime.load()
     config = ConfigService(ConfigRepository(db), ConfigVersionRepository(db))
@@ -1003,6 +1000,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await warm_up(aggregator, broker, settings.mt5_symbol_gold)
         except Exception:
             logger.warning("Bar warm-up failed; continuing without seeded history", exc_info=True)
+
+    # Built after broker.connect(): auto-backfill reuses the live session, or
+    # None in degraded mode (cache-only backfill, truncated when gaps remain).
+    # Single-run cap is intentional (plan §9, §16); the runner enforces it
+    # via has_active → 409, so there is no concurrency knob to wire here.
+    backtest = BacktestRunner(
+        db,
+        max_points=settings.backtest_max_points,
+        broker=broker if broker_connected else None,
+    )
 
     symbol_registry = SymbolRegistry(SymbolMap.from_settings(settings))
     for symbol in (settings.mt5_symbol_gold, settings.mt5_symbol_dxy):

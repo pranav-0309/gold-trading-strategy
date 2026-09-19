@@ -3,7 +3,9 @@
 Thin over :class:`~app.backtest.runner.BacktestRunner`, which owns the
 ``queued → running → complete | failed | cancelled`` lifecycle. ``POST``
 validates the run window against stored M15 history (at least one bar in
-range, else 422); the ``BacktestParams`` body itself enforces the contract
+range, else 422) only for cache-only runs (``autoBackfill=false``); with
+auto-backfill (the default) the runner fills the gaps itself, so an empty
+probe enqueues instead of rejecting; the ``BacktestParams`` body itself enforces the contract
 union timeframes and the non-empty session windows before this module runs.
 Error mapping: unknown id → 404, terminal-run cancel or a second run while
 one is active → 409, semantic validation → 422.
@@ -56,7 +58,9 @@ async def start_backtest(params: BacktestParams, ctx: ContextDep) -> dict[str, A
     """Validate the window against stored history, enqueue the run, return it."""
     symbol = ctx.settings.mt5_symbol_gold
     window = _probe_range(params.dateFrom, params.dateTo)
-    if window is not None:
+    if window is not None and not params.autoBackfill:
+        # Cache-only runs need stored M15 up front; with auto-backfill the
+        # runner fills the gaps itself, so an empty probe must not 422 here.
         try:
             probe = await ctx.ohlc.get_range(symbol, "M15", window[0], window[1], limit=1)
         except PyMongoError as exc:

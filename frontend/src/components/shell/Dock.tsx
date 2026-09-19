@@ -4,7 +4,6 @@ import type { LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/gsap'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
-import { ThemeToggle } from '@/components/shell/ThemeToggle'
 import { KillSwitchDialog } from '@/components/settings/KillSwitchDialog'
 import { useAppStore, type ViewId } from '@/store/app'
 
@@ -245,19 +244,6 @@ export function Dock() {
               </button>
             </TooltipTrigger>
             <TooltipContent side="top">{killTooltip}</TooltipContent>
-          </Tooltip>
-
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span
-                data-dock-item=""
-                data-view="theme"
-                className={cn(itemClass, motionClass)}
-              >
-                <ThemeToggle />
-              </span>
-            </TooltipTrigger>
-            <TooltipContent side="top">Toggle theme</TooltipContent>
           </Tooltip>
         </div>
       </div>

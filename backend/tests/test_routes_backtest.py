@@ -243,10 +243,29 @@ async def test_post_rejects_bad_params(test_db: MongoDatabase) -> None:
         inverted = _params(dateFrom="2026-09-18", dateTo="2026-09-17")
         response = await client.post("/api/backtests", json=inverted)
         assert response.status_code == 422
-        # In-range shape, but nothing stored there.
+        # In-range shape, but nothing stored there: cache-only runs still 422
+        # on the probe, while the auto-backfill default enqueues instead.
         empty = _params(dateFrom="2020-01-01", dateTo="2020-02-01")
-        response = await client.post("/api/backtests", json=empty)
+        response = await client.post("/api/backtests", json={**empty, "autoBackfill": False})
         assert response.status_code == 422
+
+
+async def test_post_empty_range_with_autobackfill_enqueues(test_db: MongoDatabase) -> None:
+    """Default ``autoBackfill=true`` skips the probe 422 and lets the runner try.
+
+    The stub runner is brokerless with an empty store, so the run must fail
+    asynchronously with ``NO_BARS`` — but the POST itself enqueues (200).
+    """
+    app, runner, auth = _app_for(test_db)
+    async with _client(app, auth) as client:
+        response = await client.post(
+            "/api/backtests", json=_params(dateFrom="2020-01-01", dateTo="2020-02-01")
+        )
+    assert response.status_code == 200
+    assert response.json()["status"] in ("queued", "running")
+    final = await runner.wait_for(response.json()["id"], timeout_s=60.0)
+    assert final["status"] == "failed"
+    assert final["error"]["code"] == "NO_BARS"
 
 
 async def test_post_busy_returns_409(test_db: MongoDatabase) -> None:

@@ -155,11 +155,22 @@ def depth_notice(timeframe: Timeframe, bars: Sequence[Bar]) -> str | None:
 
 
 async def _fetch_timeframe(client: BrokerClient, timeframe: Timeframe) -> list[Bar]:
-    """Page the full available range for one timeframe, oldest bar last write."""
+    """Page the full available range for one timeframe, oldest bar last write.
+
+    A ``None`` past the terminal's history end surfaces as a broker error
+    (``-1 'Terminal: Call failed'``); once at least one page landed that
+    means exhaustion, not failure, so stop paging. An empty first page still
+    yields no bars and is reported downstream as a refused partial pull.
+    """
     pages: list[list[Bar]] = []
     start = 0
     for _ in range(MAX_PAGES):
-        page = await client.rates_from_pos(timeframe, CHUNK_SIZE, start=start)
+        try:
+            page = await client.rates_from_pos(timeframe, CHUNK_SIZE, start=start)
+        except BrokerError:
+            if pages:
+                break
+            raise
         if not page:
             break
         pages.append(page)

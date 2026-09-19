@@ -233,6 +233,7 @@ class FakeMt5:
         self.sent_requests: list[dict[str, Any]] = []
         self.tick_mode = "ok"
         self.rates_none = False
+        self.rates_range_none = False
 
     def initialize(self, **kwargs: Any) -> bool:
         """Consume the next scripted init result (default True) and record the call."""
@@ -309,6 +310,22 @@ class FakeMt5:
             return make_rate_arrays([])
         begin = max(0, end - count)
         return rates[begin:end]
+
+    def copy_rates_range(
+        self, symbol: str, timeframe: int, date_from: Any, date_to: Any
+    ) -> _RateArrays | None:
+        """Return bars whose ``time`` falls within ``[date_from, date_to]``."""
+        if self.rates_none or self.rates_range_none:
+            return None
+        rates = self.rates.get(timeframe)
+        if rates is None:
+            return make_rate_arrays([])
+        start = _epoch_seconds(date_from)
+        end = _epoch_seconds(date_to)
+        indices = [index for index, stamp in enumerate(rates.time) if start <= stamp <= end]
+        if not indices:
+            return make_rate_arrays([])
+        return rates[indices[0] : indices[-1] + 1]
 
     def order_send(self, request: dict[str, Any]) -> SimpleNamespace:
         """Record the request and return the scripted order result."""

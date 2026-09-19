@@ -115,6 +115,27 @@ async def test_get_latest_returns_newest_count_oldest_first(test_db: MongoDataba
     assert await repo.get_latest(GOLD, "M5", 0) == []
 
 
+async def test_get_latest_before_returns_bars_strictly_before_cursor(
+    test_db: MongoDatabase,
+) -> None:
+    repo = OhlcRepository(test_db)
+    await repo.upsert_bars(GOLD, "M5", [make_bar(time) for time in (0, 300, 600, 900, 1200)])
+
+    page = await repo.get_latest_before(GOLD, "M5", 600, 3)
+    assert [bar.time for bar in page] == [0, 300]
+    assert await repo.get_latest_before(GOLD, "M5", 600, 0) == []
+
+
+async def test_get_latest_before_older_than_all_history_returns_empty(
+    test_db: MongoDatabase,
+) -> None:
+    repo = OhlcRepository(test_db)
+    await repo.upsert_bars(GOLD, "M5", [make_bar(time) for time in (300, 600, 900)])
+
+    assert await repo.get_latest_before(GOLD, "M5", 300, 10) == []
+    assert await repo.get_latest_before(GOLD, "M5", 0, 10) == []
+
+
 async def test_count_respects_symbol_and_timeframe_filter(test_db: MongoDatabase) -> None:
     repo = OhlcRepository(test_db)
     await repo.upsert_bars(GOLD, "M5", [make_bar(0), make_bar(300)])

@@ -41,6 +41,21 @@ function StatusBadge({ status }: { status: BacktestRun['status'] }) {
   )
 }
 
+function fmtCoverageSec(sec: number | null | undefined): string | null {
+  if (sec == null) return null
+  const d = new Date(sec * 1000)
+  if (Number.isNaN(d.getTime())) return null
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`
+}
+
+function coverageLine(run: BacktestRun): string | null {
+  const from = fmtCoverageSec(run.provenance?.historyFrom)
+  const to = fmtCoverageSec(run.provenance?.historyTo)
+  if (from == null || to == null) return null
+  return `Requested ${run.params.dateFrom.slice(0, 10)}..${run.params.dateTo.slice(0, 10)} · Loaded ${from}..${to}`
+}
+
 export function RunHistory({ runs, loading, error, onRetry, selectedId, onSelect }: RunHistoryProps) {
   return (
     <Card data-view-card>
@@ -99,7 +114,8 @@ export function RunHistory({ runs, loading, error, onRetry, selectedId, onSelect
                         ) : null}
                       </div>
                       <p className="truncate font-mono text-[10px] text-muted-foreground/70">
-                        {run.params.dateFrom.slice(0, 10)} → {run.params.dateTo.slice(0, 10)}
+                        {coverageLine(run) ??
+                          `${run.params.dateFrom.slice(0, 10)} → ${run.params.dateTo.slice(0, 10)}`}
                       </p>
                     </button>
                   </li>

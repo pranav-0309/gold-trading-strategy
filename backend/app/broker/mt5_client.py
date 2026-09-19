@@ -117,6 +117,22 @@ class Mt5Client(BrokerClient):
         """Return ``count`` bars of ``timeframe`` ending ``start`` bars back."""
         return await _resolve(self._worker.rates_from_pos(timeframe, count, start))
 
+    async def rates_in_range(
+        self,
+        timeframe: Timeframe,
+        utc_from_s: int,
+        utc_to_s: int,
+        symbol: str | None = None,
+    ) -> list[Bar]:
+        """Return bars of ``timeframe`` within ``[utc_from_s, utc_to_s]``.
+
+        Defaults to the first configured symbol (gold) when ``symbol`` is None.
+        """
+        resolved = symbol if symbol is not None else self._symbols[0]
+        return await _resolve(
+            self._worker.rates_in_range(resolved, timeframe, utc_from_s, utc_to_s)
+        )
+
     async def last_error(self) -> tuple[int, str] | None:
         """Return the broker's last ``(code, message)`` pair, or None."""
         return await _resolve(self._worker.last_error())
