@@ -1,4 +1,4 @@
-import type { BacktestStats } from '@/api/contract'
+import type { BacktestParams, BacktestStats } from '@/api/contract'
 import { cn } from '@/lib/utils'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CountUp } from '@/components/motion/CountUp'
@@ -7,6 +7,7 @@ import { fmtUsd } from '@/components/audit/format'
 interface StatsPanelProps {
   stats: BacktestStats
   runDurationMs?: number
+  params?: BacktestParams
 }
 
 const pct = (v: number) => `${(v * 100).toFixed(1)}%`
@@ -61,7 +62,18 @@ function Stat({ label, value, formatter, tone, hint, primary }: StatProps) {
   )
 }
 
-export function StatsPanel({ stats, runDurationMs }: StatsPanelProps) {
+function Param({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <p className="font-mono text-[10px] tracking-wide text-muted-foreground uppercase">
+        {label}
+      </p>
+      <p className="truncate font-mono font-numeric text-[12px] text-foreground">{value}</p>
+    </div>
+  )
+}
+
+export function StatsPanel({ stats, runDurationMs, params }: StatsPanelProps) {
   const sharpeTone = stats.sharpe < 0 ? 'text-loss' : 'text-foreground'
   const sortinoTone = stats.sortino < 0 ? 'text-loss' : 'text-foreground'
   const secs = runDurationMs != null ? runDurationMs / 1000 : null
@@ -98,6 +110,24 @@ export function StatsPanel({ stats, runDurationMs }: StatsPanelProps) {
             hint="closed trades"
           />
         </div>
+
+        {params ? (
+          <>
+            <div className="h-px bg-border" />
+            <div className="grid grid-cols-2 gap-x-4 gap-y-4 sm:grid-cols-3 lg:grid-cols-4">
+              <Param label="Risk per trade" value={`${params.riskPct}%`} />
+              <Param label="Kelly fraction" value={params.kellyFraction.toFixed(2)} />
+              <Param label="Sessions" value={params.sessionWindows.join(', ')} />
+              <Param label="Bias timeframe" value={params.biasTimeframe} />
+              <Param label="Entry timeframe" value={params.entryTimeframe} />
+              <Param
+                label="Trailing stop"
+                value={params.trailingStop ? 'Enabled' : 'Disabled'}
+              />
+              <Param label="ATR period" value={String(params.atrPeriod)} />
+            </div>
+          </>
+        ) : null}
 
         <div className="h-px bg-border" />
 

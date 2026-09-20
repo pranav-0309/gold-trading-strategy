@@ -219,6 +219,7 @@ export default function BacktestView() {
               ) : null}
               <StatsPanel
                 stats={completed.stats}
+                params={completed.run.params}
                 runDurationMs={
                   completed.run.finishedAt != null
                     ? completed.run.finishedAt - completed.run.startedAt
