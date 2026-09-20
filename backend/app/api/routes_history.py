@@ -14,6 +14,7 @@ excluded: it is a valid :data:`~app.timeframes.Timeframe` but the contract's
 from typing import Annotated, Literal, get_args
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel
 
 from app.api.deps import ContextDep, require_auth
 from app.db.models import Candle
@@ -32,6 +33,35 @@ if get_args(CandleTimeframe) != CANDLE_TIMEFRAMES:
 
 DEFAULT_LIMIT = 500
 MAX_LIMIT = 2000
+
+
+class HistoryMeta(BaseModel):
+    """Total bar count plus oldest/newest open times for one symbol/timeframe."""
+
+    symbol: str
+    timeframe: str
+    count: int
+    oldest: int | None
+    newest: int | None
+
+
+@router.get("/history/meta", response_model=HistoryMeta)
+async def history_meta(
+    ctx: ContextDep,
+    timeframe: CandleTimeframe = "M5",
+) -> HistoryMeta:
+    """Return the bar count and time bounds so clients can detect end-of-history."""
+    symbol = ctx.settings.mt5_symbol_gold
+    count = await ctx.ohlc.count(symbol, timeframe)
+    oldest_bar = await ctx.ohlc.get_oldest(symbol, timeframe)
+    latest = await ctx.ohlc.get_latest(symbol, timeframe, 1)
+    return HistoryMeta(
+        symbol=symbol,
+        timeframe=timeframe,
+        count=count,
+        oldest=oldest_bar.time if oldest_bar is not None else None,
+        newest=latest[0].time if latest else None,
+    )
 
 
 @router.get("/history", response_model=list[Candle])
@@ -65,4 +95,4 @@ async def history(
     ]
 
 
-__all__ = ["CandleTimeframe", "router"]
+__all__ = ["CandleTimeframe", "HistoryMeta", "router"]

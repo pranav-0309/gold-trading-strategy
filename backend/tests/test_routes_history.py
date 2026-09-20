@@ -126,3 +126,52 @@ async def test_history_requires_auth(test_db: MongoDatabase) -> None:
     async with _client(app, None) as client:
         response = await client.get("/api/history")
     assert response.status_code == 401
+
+
+async def test_history_meta_returns_count_and_bounds(
+    test_db: MongoDatabase,
+) -> None:
+    await _seed(OhlcRepository(test_db), [0, 300, 600, 900, 1200])
+    app, auth = _app_for(test_db)
+    async with _client(app, auth) as client:
+        response = await client.get("/api/history/meta", params={"timeframe": "M5"})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["symbol"] == GOLD
+    assert payload["timeframe"] == "M5"
+    assert payload["count"] >= 0
+    assert payload["count"] == 5
+    assert payload["oldest"] <= payload["newest"]
+    assert payload["oldest"] == 0
+    assert payload["newest"] == 1200
+
+
+async def test_history_meta_empty_returns_null_bounds(
+    test_db: MongoDatabase,
+) -> None:
+    app, auth = _app_for(test_db)
+    async with _client(app, auth) as client:
+        response = await client.get("/api/history/meta", params={"timeframe": "M5"})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["count"] == 0
+    assert payload["oldest"] is None
+    assert payload["newest"] is None
+
+
+async def test_history_meta_invalid_timeframe_is_422(
+    test_db: MongoDatabase,
+) -> None:
+    app, auth = _app_for(test_db)
+    async with _client(app, auth) as client:
+        m1 = await client.get("/api/history/meta", params={"timeframe": "M1"})
+        m30 = await client.get("/api/history/meta", params={"timeframe": "M30"})
+    assert m1.status_code == 422
+    assert m30.status_code == 422
+
+
+async def test_history_meta_requires_auth(test_db: MongoDatabase) -> None:
+    app, _ = _app_for(test_db)
+    async with _client(app, None) as client:
+        response = await client.get("/api/history/meta")
+    assert response.status_code == 401

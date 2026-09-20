@@ -85,14 +85,26 @@ const HISTORY_LIMIT = 2000;
 
 /** In-memory cap per timeframe for pan-left paging: prepend trims the left
  * edge from the right, so the live right-edge appends coexist untouched. */
-const MAX_CHART_BARS = 10000;
+const MAX_CHART_BARS: Record<Timeframe, number> = { M5: 50000, M15: 30000, H1: 15000, H4: 10000 };
 
 /** Overlay any live-appended M5 bars (newer than the fetch) onto the history. */
 function mergeM5(history: Candle[], live: Candle[]): Candle[] {
   if (live.length === 0) return history;
   const last = history[history.length - 1];
   const extra = last ? live.filter((c) => c.time > last.time) : live;
-  return extra.length > 0 ? [...history, ...extra].slice(-HISTORY_LIMIT) : history;
+  return extra.length > 0 ? [...history, ...extra].slice(-MAX_CHART_BARS['M5']) : history;
+}
+
+/** Preserve pan-left depth on snapshot refresh: if live state holds more bars
+ * than the fresh newest page, keep the live bars older than the fresh window
+ * and prepend them (fresh window already oldest-first). */
+function preserveDepth(fetched: Candle[], live: Candle[], cap: number): Candle[] {
+  if (live.length > fetched.length && fetched.length > 0) {
+    const cutoff = fetched[0].time;
+    const older = live.filter((b) => b.time < cutoff);
+    if (older.length > 0) return [...older, ...fetched].slice(-cap);
+  }
+  return fetched;
 }
 
 /** Merge snapshot + live agent runs, newest-first by trigger time, capped. */
@@ -142,10 +154,23 @@ export const useMarketStore = create<MarketState>((set, get) => {
     const live = get();
     const candles = {} as Record<Timeframe, Candle[]>;
     TIMEFRAMES.forEach((tf, i) => {
-      candles[tf] = tf === 'M5' ? mergeM5(candleLists[i], live.candles.M5) : candleLists[i];
+      candles[tf] =
+        tf === 'M5'
+          ? mergeM5(candleLists[i], live.candles.M5)
+          : preserveDepth(candleLists[i], live.candles[tf], MAX_CHART_BARS[tf]);
     });
+    const clearedExhausted = { M5: false, M15: false, H1: false, H4: false } as Record<
+      Timeframe,
+      boolean
+    >;
     if (socketMark === socketSeq) {
-      set({ account, positions, agentRuns: agentRuns.slice(0, MAX_AGENT_RUNS), candles });
+      set({
+        account,
+        positions,
+        agentRuns: agentRuns.slice(0, MAX_AGENT_RUNS),
+        candles,
+        historyExhausted: clearedExhausted,
+      });
       return;
     }
     // Socket events landed mid-fetch — their state is fresher than this
@@ -155,6 +180,7 @@ export const useMarketStore = create<MarketState>((set, get) => {
       positions: live.positions.length > 0 ? live.positions : positions,
       agentRuns: mergeAgentRuns(agentRuns, live.agentRuns),
       candles,
+      historyExhausted: clearedExhausted,
     });
   };
 
@@ -187,7 +213,7 @@ export const useMarketStore = create<MarketState>((set, get) => {
           if (!last || event.lastCompletedCandle.time > last.time) {
             patch.candles = {
               ...get().candles,
-              M5: [...m5.slice(-(HISTORY_LIMIT - 1)), event.lastCompletedCandle],
+              M5: [...m5.slice(-(MAX_CHART_BARS['M5'] - 1)), event.lastCompletedCandle],
             };
           }
         }
@@ -259,6 +285,7 @@ export const useMarketStore = create<MarketState>((set, get) => {
           positions: live.positions.length > 0 ? live.positions : positions,
           agentRuns: mergeAgentRuns(agentRuns, live.agentRuns),
           candles,
+          historyExhausted: { M5: false, M15: false, H1: false, H4: false },
         });
         return;
       }
@@ -271,6 +298,7 @@ export const useMarketStore = create<MarketState>((set, get) => {
         positions,
         agentRuns: agentRuns.slice(0, MAX_AGENT_RUNS),
         candles,
+        historyExhausted: { M5: false, M15: false, H1: false, H4: false },
         // Pre-tick fallback is the latest M5 close; when history is empty the
         // price stays 0 (loading) so the hero shows its placeholder, never a
         // magic constant.
@@ -312,7 +340,12 @@ export const useMarketStore = create<MarketState>((set, get) => {
       }
       try {
         const candles = await realTradingApi.getHistory(timeframe, HISTORY_LIMIT);
-        set({ candles: { ...get().candles, [timeframe]: candles }, candlesError: null });
+        set({
+          candles: { ...get().candles, [timeframe]: candles },
+          candlesError: null,
+          historyExhausted: { ...get().historyExhausted, [timeframe]: false },
+          olderLoading: { ...get().olderLoading, [timeframe]: false },
+        });
       } catch {
         // Request failures keep last-known bars; staleness is visible via the
         // top-bar data-age readout and the connection banner, and recorded in
@@ -358,10 +391,10 @@ export const useMarketStore = create<MarketState>((set, get) => {
       // Dedupe: drop any bar at/after the anchor (overlap with the live edge);
       // the page already arrives oldest-first, so prepend keeps order.
       const older = page.filter((b) => b.time < anchor);
-      const merged = [...older, ...latest].slice(-MAX_CHART_BARS);
-      // Short/empty page means the server has no more bars — but trimming to
-      // the in-memory cap is NOT exhaustion (history may still exist server-side).
-      const exhausted = page.length === 0 || page.length < HISTORY_LIMIT;
+      const merged = [...older, ...latest].slice(-MAX_CHART_BARS[timeframe]);
+      // Only an empty page means the server has no more bars — a short page
+      // alone must NOT latch exhausted (history may still exist server-side).
+      const exhausted = page.length === 0;
       set({
         candles: { ...get().candles, [timeframe]: merged },
         olderLoading: { ...get().olderLoading, [timeframe]: false },

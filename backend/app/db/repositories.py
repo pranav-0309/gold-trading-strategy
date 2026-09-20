@@ -204,6 +204,18 @@ class OhlcRepository:
         """Return the number of stored bars for one symbol/timeframe pair."""
         return await self._collection.count_documents({"symbol": symbol, "timeframe": timeframe})
 
+    async def get_oldest(self, symbol: str, timeframe: Timeframe) -> Bar | None:
+        """Return the oldest stored bar, or None when no bars exist."""
+        cursor = (
+            self._collection.find({"symbol": symbol, "timeframe": timeframe})
+            .sort("time", ASCENDING)
+            .limit(1)
+        )
+        documents = await cursor.to_list(length=1)
+        if not documents:
+            return None
+        return _bar_from_doc(documents[0])
+
 
 class TickRepository:
     """Writes raw ticks to ``ticks_raw`` (the TTL-capped replay buffer)."""
