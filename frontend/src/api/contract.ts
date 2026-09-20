@@ -302,7 +302,8 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   kellyFraction: 0.25,
   trailingStopEnabled: false,
   atrPeriod: 14,
-  maxPositionPct: 3,
+  // Must match backend: 10% allows 0.01-lot XAUUSD minimum above $3k gold.
+  maxPositionPct: 10,
 };
 
 // ---------------------------------------------------------------------------

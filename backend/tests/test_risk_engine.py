@@ -341,6 +341,6 @@ def test_old_config_without_new_fields_still_loads() -> None:
         spec=_spec(),
         now=WED_15H,
     )
-    # Empty config → all defaults incl. maxPositionPct=3 → capped to 0.01, no crash.
+    # Empty config → all defaults incl. maxPositionPct=10 → capped to 0.03, no crash.
     assert res.veto is None
-    assert res.lots == 0.01
+    assert res.lots == 0.03

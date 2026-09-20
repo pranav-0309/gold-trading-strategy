@@ -101,7 +101,7 @@ def evaluate(
     daily_cap = _cfg(config, "dailyLossCapPct", 4.0)
     dd_gate = _cfg(config, "drawdownGatePct", 5.0)
     open_cap = _cfg(config, "openRiskCapPct", 3.0)
-    max_pos_pct = _cfg(config, "maxPositionPct", 3.0)
+    max_pos_pct = _cfg(config, "maxPositionPct", 10.0)
 
     # Gate 1 — paused.
     if paused:

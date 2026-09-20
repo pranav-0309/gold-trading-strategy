@@ -157,7 +157,9 @@ DEFAULT_RISK_CONFIG = RiskConfig(
     kellyFraction=0.25,
     trailingStopEnabled=False,
     atrPeriod=14,
-    maxPositionPct=3,
+    # 10% allows the 0.01-lot minimum on XAUUSD (contract 100) up to
+    # $10k gold at 100k equity; 3% vetoed every trade once gold passed $3k.
+    maxPositionPct=10,
 )
 
 

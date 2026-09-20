@@ -109,7 +109,10 @@ export default function BacktestView() {
   }, [displayed])
 
   const run = () => {
-    if (dateError == null) void start(params)
+    if (dateError != null) return
+    if (params.sessionWindows.length === 0) return
+    if (params.biasTimeframe !== 'H4' || params.entryTimeframe !== 'M15') return
+    void start(params)
   }
 
   const completed =

@@ -176,13 +176,21 @@ export function ParamsForm({ params, onChange, onRun, running, dateError }: Para
 
   const toggleSession = (session: TradingSession) => {
     const active = params.sessionWindows.includes(session)
+    // Prevent deselecting the last session: backend requires min_length=1 (422 otherwise).
+    if (active && params.sessionWindows.length <= 1) return
     const next = active
       ? params.sessionWindows.filter((s) => s !== session)
       : TRADING_SESSIONS.filter((s) => s === session || params.sessionWindows.includes(s))
     patch({ sessionWindows: [...next] })
   }
 
-  const blocked = running || dateError != null
+  const sessionError =
+    params.sessionWindows.length === 0 ? 'Select at least one session' : null
+  const timeframeError =
+    params.biasTimeframe !== 'H4' || params.entryTimeframe !== 'M15'
+      ? "Only H4 bias + M15 entry is supported"
+      : null
+  const blocked = running || dateError != null || sessionError != null || timeframeError != null
 
   return (
     <div ref={cardRef}>
@@ -345,6 +353,16 @@ export function ParamsForm({ params, onChange, onRun, running, dateError }: Para
             {dateError ? (
               <p role="alert" className="text-[11px] text-loss">
                 {dateError}
+              </p>
+            ) : null}
+            {sessionError ? (
+              <p role="alert" className="text-[11px] text-loss">
+                {sessionError}
+              </p>
+            ) : null}
+            {timeframeError ? (
+              <p role="alert" className="text-[11px] text-loss">
+                {timeframeError}
               </p>
             ) : null}
             <Button type="button" onClick={onRun} disabled={blocked} className="h-8 w-full">
