@@ -36,11 +36,6 @@ from typing import Literal, Protocol
 from app.broker.base import BrokerClient, PositionData, SymbolSpec
 from app.broker.symbols import SymbolRegistry
 from app.db.models import EquityPointDoc
-from app.live.events import (
-    AccountSnapshotThrottler,
-    EventPublisher,
-    build_account_snapshot_envelope,
-)
 from app.logging_setup import log_extra
 
 logger = logging.getLogger(__name__)
@@ -140,9 +135,6 @@ class EquityEngine:
         persist_interval_s: float = 5.0,
         reconcile_interval_s: float = 60.0,
         drift_warn_pct: float = 1.0,
-        broadcaster: EventPublisher | None = None,
-        account_snapshot_throttle_ms: int = 2000,
-        account_fields: Mapping[str, float] | None = None,
     ) -> None:
         if persist_interval_s <= 0:
             raise ValueError(f"persist_interval_s must be > 0, got {persist_interval_s}")
@@ -150,19 +142,10 @@ class EquityEngine:
             raise ValueError(f"reconcile_interval_s must be > 0, got {reconcile_interval_s}")
         if drift_warn_pct < 0:
             raise ValueError(f"drift_warn_pct must be >= 0, got {drift_warn_pct}")
-        if account_snapshot_throttle_ms < 1:
-            raise ValueError(
-                f"account_snapshot_throttle_ms must be >= 1, got {account_snapshot_throttle_ms}"
-            )
         self._registry = registry
         self._persist_interval_ms = int(persist_interval_s * 1000)
         self.reconcile_interval_s = reconcile_interval_s
         self._drift_warn_pct = drift_warn_pct
-        self._broadcaster = broadcaster
-        self._snapshot_throttle = AccountSnapshotThrottler(
-            interval_ms=account_snapshot_throttle_ms
-        )
-        self._account_fields = dict(account_fields) if account_fields is not None else {}
         self._balance = 0.0
         self._positions: dict[int, ManagedPosition] = {}
         self._prices: dict[str, tuple[float, float]] = {}
@@ -219,16 +202,14 @@ class EquityEngine:
     def on_tick(self, *, symbol: str, bid: float, ask: float, timestamp_ms: int) -> EquitySnapshot:
         """Fold one tick into equity. Pure CPU: no broker calls, no IO.
 
-        The fold itself is never throttled; when a broadcaster is wired, the
-        resulting ``account_snapshot`` publish is throttled at the WS fan-out
-        (first fold publishes immediately, later folds at most every
-        ``account_snapshot_throttle_ms`` of tick time). Emission never raises
-        into the caller.
+        The fold runs on every tick and is never throttled. Publishing
+        ``account_snapshot`` is the ingestion pipeline's job, not this engine's:
+        it alone holds the measured risk caps and the M5 candles, so a second
+        publisher here would overwrite them with zeros/None.
         """
         self._prices[symbol] = (bid, ask)
         self._last_tick_ms = timestamp_ms
         self._refold(timestamp_ms)
-        self._emit_snapshot(timestamp_ms)
         return self.snapshot(timestamp_ms)
 
     def snapshot(self, timestamp_ms: int) -> EquitySnapshot:
@@ -241,37 +222,6 @@ class EquityEngine:
             swap_total=self._swap_total,
             open_exposure=self._open_exposure,
         )
-
-    def _emit_snapshot(self, timestamp_ms: int) -> None:
-        """Publish a throttled ``account_snapshot`` for the current fold, if wired."""
-        broadcaster = self._broadcaster
-        if broadcaster is None:
-            return
-        if not self._snapshot_throttle.due(timestamp_ms):
-            return
-
-        def _num(name: str) -> float:
-            value = self._account_fields.get(name, 0.0)
-            if isinstance(value, bool):
-                return 0.0
-            if isinstance(value, (int, float)):
-                return float(value)
-            return 0.0
-
-        try:
-            envelope = build_account_snapshot_envelope(
-                balance=self._balance,
-                equity=self._equity,
-                open_risk_pct=_num("openRiskPct"),
-                daily_pnl=_num("dailyPnl"),
-                daily_loss_cap_pct=_num("dailyLossCapPct"),
-                drawdown_pct=_num("drawdownPct"),
-                drawdown_gate_pct=_num("drawdownGatePct"),
-                open_risk_cap_pct=_num("openRiskCapPct"),
-            )
-            self._snapshot_throttle.maybe_publish(broadcaster, timestamp_ms, envelope)
-        except Exception:
-            logger.warning("Equity snapshot emission skipped", exc_info=True)
 
     def should_persist(self, now_ms: int, *, lifecycle_event: bool = False) -> bool:
         """Return True when a ``live`` doc write is due (throttle + event bypass)."""

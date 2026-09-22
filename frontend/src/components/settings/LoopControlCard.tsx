@@ -98,6 +98,11 @@ export function LoopControlCard() {
   }
 
   const state = status?.state
+  // Exactly one action is live at a time: the running loop can only be stopped,
+  // a non-running one can only be started. The live action is the solid
+  // (primary) button; the other stays outlined and disabled so "can you press
+  // this?" is legible at a glance.
+  const isRunning = state === 'running'
 
   return (
     <div className="flex flex-col gap-4 rounded-xl border bg-card p-6">
@@ -131,18 +136,24 @@ export function LoopControlCard() {
           maxLength={280}
           className="h-8"
           aria-label="Loop stop reason"
-          disabled={busy}
+          disabled={busy || !isRunning}
         />
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" className="h-8" onClick={() => void start()} disabled={busy || loading}>
+          <Button
+            size="sm"
+            variant={isRunning ? 'outline' : 'default'}
+            className="h-8"
+            onClick={() => void start()}
+            disabled={busy || loading || isRunning}
+          >
             Start loop
           </Button>
           <Button
             size="sm"
-            variant="outline"
+            variant={isRunning ? 'default' : 'outline'}
             className="h-8"
             onClick={() => void stop()}
-            disabled={busy || loading}
+            disabled={busy || loading || !isRunning}
           >
             Stop loop
           </Button>

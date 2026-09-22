@@ -78,6 +78,19 @@ export interface MarketState {
 
 const MAX_AGENT_RUNS = 50;
 
+/**
+ * The dashboard renders a single instrument (XAU/USD) from a stream that also
+ * carries other symbols (the broker polls USDX. alongside gold). Only the gold
+ * ticks may drive the hero/chart — a USDX. tick would otherwise overwrite the
+ * price with ~100 and invert the bid/ask display. The wire symbol is broker-
+ * specific ("XAUUSD-VIP"), so match the instrument root rather than a literal.
+ */
+const GOLD_SYMBOL_PREFIX = 'XAUUSD';
+
+function isGoldTick(symbol: string): boolean {
+  return symbol.startsWith(GOLD_SYMBOL_PREFIX);
+}
+
 /** Chart window per timeframe (backend `/api/history` max). The server
  * defaults to 500 when omitted — 500 M5 bars is under two days, which is
  * why the chart must ask explicitly. */
@@ -193,6 +206,8 @@ export const useMarketStore = create<MarketState>((set, get) => {
     switch (event.type) {
       case 'tick': {
         const tick = event.tick;
+        // Non-gold ticks (USDX.) are on the stream but must not move the hero.
+        if (!isGoldTick(tick.symbol)) break;
         set({
           tick,
           price: tick.bid,

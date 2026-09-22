@@ -416,48 +416,31 @@ def _registry() -> SymbolRegistry:
     return registry
 
 
-_ACCOUNT_KEYS = {
-    "balance",
-    "equity",
-    "openRiskPct",
-    "dailyPnl",
-    "dailyLossCapPct",
-    "drawdownPct",
-    "drawdownGatePct",
-    "openRiskCapPct",
-}
+async def test_equity_fold_does_not_publish_account_snapshot() -> None:
+    """The equity fold must not publish ``account_snapshot`` (regression).
 
-
-async def test_account_snapshot_throttled_at_fan_out_not_engine() -> None:
+    It only knows balance/equity, so its snapshot zeroed the measured risk caps
+    and sent ``formingCandle=None`` - clobbering ingestion's complete payload and
+    freezing the chart's live bar / blanking the risk rows. Ingestion is the sole
+    snapshot publisher.
+    """
     broadcaster = Broadcaster()
     sub = broadcaster.subscribe()
-    engine = EquityEngine(
-        _registry(), broadcaster=broadcaster, account_snapshot_throttle_ms=2000
-    )
+    engine = EquityEngine(_registry())
     engine.set_baseline(100_000.0)
     engine.set_positions(
         [ManagedPosition(ticket=1, symbol=GOLD, side="long", volume=1.0, price_open=2000.0)]
     )
 
     engine.on_tick(symbol=GOLD, bid=2001.0, ask=2001.0, timestamp_ms=0)
+    # The fold still runs (equity moves) ...
     assert engine.equity == 100_100.0
-    assert len([e for e in _drain(broadcaster, sub) if e.type == "account_snapshot"]) == 1
+    # ... but nothing is published on the snapshot channel.
+    assert [e for e in _drain(broadcaster, sub) if e.type == "account_snapshot"] == []
 
-    # Fold still runs every tick (equity moves) but the publish is throttled.
     engine.on_tick(symbol=GOLD, bid=2002.0, ask=2002.0, timestamp_ms=1_000)
     assert engine.equity == 100_200.0
     assert [e for e in _drain(broadcaster, sub) if e.type == "account_snapshot"] == []
-
-    engine.on_tick(symbol=GOLD, bid=2003.0, ask=2003.0, timestamp_ms=2_000)
-    assert engine.equity == 100_300.0
-    snapshots = [e for e in _drain(broadcaster, sub) if e.type == "account_snapshot"]
-    assert len(snapshots) == 1
-    payload = snapshots[0].payload
-    assert set(payload["account"]) == _ACCOUNT_KEYS
-    assert payload["account"]["balance"] == 100_000.0
-    assert payload["account"]["equity"] == 100_300.0
-    assert payload["formingCandle"] is None
-    assert payload["lastCompletedCandle"] is None
 
 
 async def test_equity_without_broadcaster_folds_silently() -> None:

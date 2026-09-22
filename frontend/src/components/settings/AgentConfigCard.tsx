@@ -1,10 +1,7 @@
 import { useState } from 'react'
 import type { AgentName } from '@/api/contract'
-import { Loader2, Plug } from 'lucide-react'
-import { toast } from 'sonner'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Button } from '@/components/ui/button'
 import {
   Select,
   SelectContent,
@@ -31,9 +28,6 @@ const AGENT_ROWS: { agent: AgentName; label: string; defaultModel: (typeof MODEL
   { agent: 'risk', label: 'Risk Manager', defaultModel: 'anthropic/claude-sonnet-4.6' },
 ]
 
-/** Static spend estimate — fine-print readout, muted mono. */
-const SPEND_ESTIMATE = '$1.20/day · ~$36/month'
-
 export function AgentConfigCard() {
   // All values are LOCAL component state — the dashboard never persists them
   // (the API key lives in the backend .env; this input is for reference only).
@@ -48,16 +42,6 @@ export function AgentConfigCard() {
     trader: 0.2,
     risk: 0.1,
   })
-  const [testing, setTesting] = useState(false)
-
-  const testConnection = async () => {
-    if (testing) return
-    setTesting(true)
-    // Simulated check: pretend to hit the Vercel AI Gateway /models endpoint.
-    await new Promise((resolve) => setTimeout(resolve, 1200))
-    setTesting(false)
-    toast.success('Simulated check passed — no request sent')
-  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -81,8 +65,20 @@ export function AgentConfigCard() {
 
       {/* Per-agent model + temperature */}
       <div className="flex flex-col gap-5">
+        {/* Column headers; the temperature label is centered over its column. */}
+        <div className="grid grid-cols-[110px_minmax(0,1fr)_180px] items-center gap-4">
+          <span className="font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+            Agent
+          </span>
+          <span className="font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+            Model
+          </span>
+          <span className="text-center font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
+            Temperature
+          </span>
+        </div>
         {AGENT_ROWS.map(({ agent, label }) => (
-          <div key={agent} className="grid grid-cols-[110px_minmax(0,1fr)_150px] items-center gap-4">
+          <div key={agent} className="grid grid-cols-[110px_minmax(0,1fr)_180px] items-center gap-4">
             <span className="text-[13px]">{label}</span>
             <Select
               value={models[agent]}
@@ -102,7 +98,7 @@ export function AgentConfigCard() {
                 ))}
               </SelectContent>
             </Select>
-            <div className="flex items-center gap-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
               <input
                 type="range"
                 min={0}
@@ -110,36 +106,15 @@ export function AgentConfigCard() {
                 step={0.05}
                 value={temps[agent]}
                 onChange={(e) => setTemps({ ...temps, [agent]: Number(e.target.value) })}
-                className="h-1 flex-1 cursor-pointer appearance-none rounded-full bg-foreground/15 accent-foreground"
+                className="h-1 min-w-0 flex-1 cursor-pointer appearance-none rounded-full bg-foreground/15 accent-foreground"
                 aria-label={`${label} temperature`}
               />
-              <span className="w-8 text-right font-mono text-xs tabular-nums text-muted-foreground">
+              <span className="w-8 shrink-0 text-right font-mono text-xs tabular-nums text-muted-foreground">
                 {temps[agent].toFixed(2)}
               </span>
             </div>
           </div>
         ))}
-      </div>
-
-      {/* Spend estimate + connection test */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
-        <span className="font-mono text-xs text-muted-foreground">
-          Estimated spend: {SPEND_ESTIMATE}
-        </span>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="gap-1.5"
-          onClick={() => void testConnection()}
-          disabled={testing}
-        >
-          {testing ? (
-            <Loader2 className="size-3.5 animate-spin" strokeWidth={1.5} />
-          ) : (
-            <Plug className="size-3.5" strokeWidth={1.5} />
-          )}
-          {testing ? 'Simulating…' : 'Simulated check'}
-        </Button>
       </div>
     </div>
   )

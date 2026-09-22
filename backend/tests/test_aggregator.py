@@ -55,18 +55,17 @@ def test_m1_rollover_on_boundary_cross() -> None:
     agg = BarAggregator()
     agg.add_tick(tick(BASE, 2000.0))
     bars = closed(agg, tick(BASE + 60_000, 2001.0))
-    assert set(bars) == {"M1"}
-    assert bars["M1"].close == 2000.0
+    assert "M1" in bars
+    assert bars["M1"] == bar(BASE // 1000, 2000.0, 2000.0, 2000.0, 2000.0, 1)
 
 
-def test_m5_rollover_aggregates_m1() -> None:
+def test_m5_rollover_aggregates_ticks() -> None:
     agg = BarAggregator()
     start = BASE // 1000 // 300 * 300
     agg.add_tick(tick(start * 1000, 2000.0))
     for i in range(1, 5):
         agg.add_tick(tick((start + i * 60) * 1000, 2000.0 + i))
-    agg.add_tick(tick((start + 300) * 1000, 2100.0))
-    bars = closed(agg, tick((start + 360) * 1000, 2100.0))
+    bars = closed(agg, tick((start + 300) * 1000, 2100.0))
     assert "M5" in bars
     m5 = bars["M5"]
     assert m5.time == start
@@ -80,19 +79,17 @@ def test_m15_rollover_boundaries() -> None:
     agg = BarAggregator()
     start = BASE // 1000 // 900 * 900
     agg.add_tick(tick(start * 1000, 2000.0))
-    agg.add_tick(tick((start + 900) * 1000, 2005.0))
-    bars = closed(agg, tick((start + 1800) * 1000, 2005.0))
+    bars = closed(agg, tick((start + 900) * 1000, 2005.0))
     assert "M15" in bars
-    assert bars["M15"].time == start
+    assert bars["M15"] == bar(start, 2000.0, 2000.0, 2000.0, 2000.0, 1)
 
 
-def test_h1_rollover_aggregates() -> None:
+def test_h1_rollover_aggregates_ticks() -> None:
     agg = BarAggregator()
     start = BASE // 1000 // 3600 * 3600
     agg.add_tick(tick(start * 1000, 2000.0))
     agg.add_tick(tick((start + 60) * 1000, 2010.0))
-    agg.add_tick(tick((start + 3600) * 1000, 2005.0))
-    bars = closed(agg, tick((start + 3660) * 1000, 2005.0))
+    bars = closed(agg, tick((start + 3600) * 1000, 2005.0))
     assert "H1" in bars
     h1 = bars["H1"]
     assert h1.time == start
@@ -106,22 +103,44 @@ def test_h4_rollover_boundaries() -> None:
     agg = BarAggregator()
     start = BASE // 1000 // 14400 * 14400
     agg.add_tick(tick(start * 1000, 2000.0))
-    agg.add_tick(tick((start + 14400) * 1000, 2005.0))
-    bars = closed(agg, tick((start + 28800) * 1000, 2005.0))
+    bars = closed(agg, tick((start + 14400) * 1000, 2005.0))
     assert "H4" in bars
     assert bars["H4"].time == start
 
 
-def test_cascade_returns_ordered_m1_m15_h1() -> None:
+def test_cascade_closes_nested_buckets_in_order() -> None:
     agg = BarAggregator()
     start = BASE // 1000 // 3600 * 3600
     agg.add_tick(tick(start * 1000, 2000.0))
     agg.add_tick(tick((start + 60) * 1000, 2001.0))
-    agg.add_tick(tick((start + 3600) * 1000, 2005.0))
-    bars = agg.add_tick(tick((start + 3660) * 1000, 2005.0))
+    bars = agg.add_tick(tick((start + 3600) * 1000, 2005.0))
     order = [cb.timeframe for cb in bars]
-    assert order == ["M1", "M5", "M15", "H1"] or order == ["M1", "M15", "H1"]
     assert order == sorted(order, key=["M1", "M5", "M15", "H1", "H4"].index)
+    assert "M1" in order
+    assert "H1" in order
+
+
+def test_forming_higher_timeframe_tracks_every_tick() -> None:
+    """The forming M5/M15/H1/H4 bars must move with the live quote, not the M1 clock.
+
+    Regression for the frozen chart candle: higher timeframes used to be derived
+    from *completed* M1 bars, so the live bar refreshed once a minute and jumped.
+    Folding every tick keeps it gliding with the price.
+    """
+    agg = BarAggregator()
+    start = BASE // 1000 // 300 * 300
+    agg.add_tick(tick(start * 1000, 2000.0))
+    agg.add_tick(tick((start + 1) * 1000, 2005.0))  # same M1 bucket: no M1 close
+    m5 = agg.forming(SYMBOL, "M5")
+    assert m5 is not None
+    assert (m5.high, m5.low, m5.close, m5.volume) == (2005.0, 2000.0, 2005.0, 2)
+    agg.add_tick(tick((start + 2) * 1000, 1998.0))
+    m5 = agg.forming(SYMBOL, "M5")
+    assert m5 is not None
+    assert (m5.high, m5.low, m5.close, m5.volume) == (2005.0, 1998.0, 1998.0, 3)
+    m15 = agg.forming(SYMBOL, "M15")
+    assert m15 is not None
+    assert m15.close == 1998.0
 
 
 def test_weekend_gap_skips_empty_buckets() -> None:

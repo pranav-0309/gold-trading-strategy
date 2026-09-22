@@ -325,12 +325,16 @@ export function PriceChart({ timeframe, candles, formingCandle, price, setups }:
   }, [candles, setups, timeframe, theme])
 
   // --- live last bar -------------------------------------------------------
+  // Every timeframe drives the right edge from the live price. M5 prefers the
+  // server-aggregated forming candle (real OHLC) and falls back to the tick
+  // price for the second or two before the first snapshot arrives — otherwise
+  // the bar would sit dead until the next snapshot.
   useEffect(() => {
     const series = candleRef.current
     if (!series) return
 
     let bar: Candle | null = null
-    if (timeframe === 'M5') {
+    if (timeframe === 'M5' && formingCandle) {
       bar = formingCandle
     } else if (price > 0) {
       const sec = TIMEFRAME_SECONDS[timeframe]

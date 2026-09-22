@@ -637,7 +637,6 @@ async def _wire_live_loop(
             persist_interval_s=settings.equity_persist_interval_s,
             reconcile_interval_s=settings.equity_reconcile_interval_s,
             drift_warn_pct=settings.equity_drift_warn_pct,
-            broadcaster=broadcaster,
         )
         parity_cache = StoredBarCache(ohlc_repo, symbol=gold)
         calendar_cache = CalendarWindowCache(db, settings)

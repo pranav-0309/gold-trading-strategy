@@ -34,7 +34,8 @@ export const TRADING_SESSIONS: readonly TradingSession[] = [
 ] as const;
 
 export interface Tick {
-  symbol: 'XAUUSD';
+  /** Broker symbol — "XAUUSD-VIP" on the live feed, not a fixed literal. */
+  symbol: string;
   bid: number;
   ask: number;
   /** Unix milliseconds. */
