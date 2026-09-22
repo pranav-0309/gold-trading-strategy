@@ -742,6 +742,8 @@ async def _wire_live_loop(
             trade_fn=_trade_fn,
             config=SchedulerConfig(
                 poll_interval_s=_loop_poll_interval_s(settings),
+                bar_count=settings.loop_bar_count,
+                window_bars=settings.loop_window_bars,
                 max_unavailable_cycles=settings.broker_unavailable_halt_cycles,
                 parity_halt_after=settings.parity_mismatch_halt_count,
                 symbol=gold,
@@ -754,7 +756,7 @@ async def _wire_live_loop(
             gate_probe_fn=_gate_probe,
             tick_fn=_tick_fn,
             equity=engine,
-            stored_bars_fn=parity_cache.read,
+            stored_bars_fn=parity_cache.read if settings.parity_check_enabled else None,
             on_parity_mismatch=_on_parity_mismatch,
         )
         watchdog = Watchdog(

@@ -922,3 +922,57 @@ async def test_parity_reader_error_degrades_to_note() -> None:
     assert any("stored-bar read failed" in note for note in report.poll_notes)
     assert scheduler.status().parity_mismatch_count == 0
     assert scheduler.entry_halt is False
+
+
+def test_config_rejects_bar_count_at_or_below_window() -> None:
+    """A poll shorter than the retained window starves the cold-start seed.
+
+    H4 only gains one closed bar per 4h, so a ``bar_count`` <= ``window_bars``
+    leaves the EMA-50 under-seeded and the detector reads ``neutral-bias`` for
+    days after every restart - the exact bug that blocked every setup live.
+    """
+    assert SchedulerConfig(bar_count=300, window_bars=200).bar_count == 300
+    with pytest.raises(ValueError, match="must exceed window_bars"):
+        SchedulerConfig(bar_count=100, window_bars=200)
+    with pytest.raises(ValueError, match="must exceed window_bars"):
+        SchedulerConfig(bar_count=200, window_bars=200)
+
+
+async def test_cold_start_seeds_full_window_from_first_poll() -> None:
+    """The first poll fills the whole retained window, not just ``bar_count - 1``.
+
+    Regression for the missed 2026-09-22 12:30 setup: with a 100-bar poll the
+    H4 window held 99 bars and the EMA-50 was still SMA-seeded, forcing
+    ``ema-separation`` -> neutral. A poll that exceeds ``window_bars`` must
+    leave the detector's H4 window at capacity on the very first cycle.
+    """
+    events: list[str] = []
+    broker = RecordingBroker()
+    # 250 closed H4 bars plus a forming bar; a 300-bar poll returns all of them.
+    broker.rates["H4"] = _series(1_700_000_000, 14400, 251)
+    broker.rates["H1"] = _series(1_700_000_000, 3600, 251)
+    broker.rates["M15"] = _series(1_700_000_000, _M15_STEP, 251)
+    seen: dict[str, int] = {}
+
+    def _capture(
+        h4: Sequence[Bar],
+        h1: Sequence[Bar],
+        m15: Sequence[Bar],
+        params: StrategyParams,
+        *,
+        m15_forming: bool = False,
+    ) -> DetectorResult:
+        seen["h4"] = len(h4)
+        seen["h1"] = len(h1)
+        seen["m15"] = len(m15)
+        return _no_setup_result("no-level-touch")
+
+    scheduler, _, _ = _make(
+        broker,
+        events,
+        config=SchedulerConfig(stagger_s=0, bar_count=300, window_bars=200),
+    )
+    scheduler._detector = _capture  # type: ignore[assignment]
+    await scheduler.run_cycle()
+    # Every retained window saturates at window_bars on the first scan.
+    assert seen == {"h4": 200, "h1": 200, "m15": 200}

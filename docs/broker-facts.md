@@ -38,4 +38,4 @@ Facts verified live against the MT5 terminal. These feed Phase 3 (backtesting) a
 
 - MT5 Python IPC connection breaks while the terminal is mid-update (LiveUpdate `/update` child process running). Symptom: `initialize()` → `(-10005, 'IPC timeout')`. Fix: wait for the updater to finish or restart the terminal, then retry with backoff.
 - A failed `mt5.login()` with placeholder credentials can leave the session unusable for subsequent calls; scripts now skip login when credentials are absent and use the terminal's already-logged-in account.
-- Server timestamps from the terminal are GMT+4 in logs; `copy_rates` epochs convert cleanly to UTC.
+- Server timestamps from the terminal are GMT+3 (re-verified 2026-09-22; earlier notes said GMT+4). `copy_rates`/`symbol_info_tick`/`history_deals_get` epochs are the **broker server clock, not UTC** and must be shifted by `MT5_SERVER_UTC_OFFSET_HOURS` (set to 3 in `.env`). The worker applies this shift on ingress so bars, ticks, deals, and the session/news windows all share true UTC.

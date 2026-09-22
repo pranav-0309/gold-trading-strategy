@@ -60,6 +60,16 @@ class Settings(BaseSettings):
     mt5_symbol_dxy: str = Field(
         default="USDX.", description="Broker symbol used for the US dollar index (trailing dot)."
     )
+    mt5_server_utc_offset_hours: float = Field(
+        default=0.0,
+        ge=-12.0,
+        le=14.0,
+        description=(
+            "Hours the broker server clock runs ahead of UTC (VT Markets demo is +3). "
+            "Subtracted from every broker timestamp on ingress so ticks, bars, deals and "
+            "session/news windows all share the true UTC base. Set 0 only for a UTC server."
+        ),
+    )
 
     mongodb_uri: str = Field(
         default="mongodb://localhost:27017", description="MongoDB connection string."
@@ -258,6 +268,20 @@ class Settings(BaseSettings):
     loop_poll_interval_s: float = Field(
         default=5.0, gt=0, description="Live-loop scheduler poll cadence, in seconds."
     )
+    loop_bar_count: int = Field(
+        default=300,
+        ge=1,
+        description=(
+            "Bars fetched per timeframe per loop poll. Must exceed the retained "
+            "window (200) so the cold start seeds a full window: an under-seeded "
+            "H4 EMA reads neutral for days after a restart and no setup ever fires."
+        ),
+    )
+    loop_window_bars: int = Field(
+        default=200,
+        ge=1,
+        description="Closed bars retained per timeframe for the live detector windows.",
+    )
     loop_enabled: bool = Field(
         default=True,
         description="False keeps the loop task installed but idle, so the API runs loop-free.",
@@ -278,7 +302,17 @@ class Settings(BaseSettings):
     parity_mismatch_halt_count: int = Field(
         default=3,
         ge=1,
-        description="Consecutive bar-parity mismatches before entries halt.",
+        description="Consecutive bar-parity mismatches before entries halt (check enabled only).",
+    )
+    parity_check_enabled: bool = Field(
+        default=False,
+        description=(
+            "Enable the polled-vs-stored M15 bar parity check. Default False: the two "
+            "series have different provenance (broker tick_volume + OHLC vs locally "
+            "aggregated sampled-tick bars) so a healthy feed still drifts, and the "
+            "latched halt would silently block every entry. Leave off unless "
+            "auditing the aggregator."
+        ),
     )
 
     @field_validator(*_OPTIONAL_FIELDS, mode="before")

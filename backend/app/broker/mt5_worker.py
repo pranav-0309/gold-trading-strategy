@@ -143,8 +143,22 @@ def _time_ms(raw: Any) -> int:
     return int(raw.time) * 1000
 
 
-def _to_bars(rates: Any) -> list[Bar]:
-    """Convert a structured MT5 rate array into chronological ``Bar`` values."""
+def _utc_ms(server_ms: int, offset_ms: int) -> int:
+    """Convert a broker-server epoch in milliseconds to a UTC epoch in milliseconds."""
+    return server_ms - offset_ms
+
+
+def _utc_seconds(server_seconds: int, offset_seconds: int) -> int:
+    """Convert a broker-server epoch in seconds to a UTC epoch in seconds."""
+    return server_seconds - offset_seconds
+
+
+def _to_bars(rates: Any, offset_seconds: int = 0) -> list[Bar]:
+    """Convert a structured MT5 rate array into chronological ``Bar`` values.
+
+    MT5 stamps every bar with the *broker server* clock; ``offset_seconds`` (the
+    server's lead over UTC) is subtracted so ``Bar.time`` is a true UTC epoch.
+    """
     times = rates["time"]
     opens = rates["open"]
     highs = rates["high"]
@@ -153,7 +167,7 @@ def _to_bars(rates: Any) -> list[Bar]:
     volumes = rates["tick_volume"]
     return [
         Bar(
-            time=int(times[index]),
+            time=_utc_seconds(int(times[index]), offset_seconds),
             open=float(opens[index]),
             high=float(highs[index]),
             low=float(lows[index]),
@@ -188,6 +202,8 @@ class Mt5Worker:
         self._api = api
         self._init_attempts = init_attempts
         self._init_retry_seconds = init_retry_seconds
+        self._offset_ms = int(round(settings.mt5_server_utc_offset_hours * 3_600_000))
+        self._offset_seconds = int(round(settings.mt5_server_utc_offset_hours * 3600))
         self._commands: queue.Queue[_Command | None] = queue.Queue()
         self._ticks: queue.Queue[TickData] = queue.Queue(maxsize=_TICK_QUEUE_MAXSIZE)
         self._tick_lock = threading.Lock()
@@ -421,8 +437,10 @@ class Mt5Worker:
         return [self._position_from(position) for position in raw]
 
     def _op_deals_by_time(self, start_ms: int, end_ms: int) -> list[DealData]:
-        dt_from = datetime.fromtimestamp(start_ms / 1000, tz=UTC)
-        dt_to = datetime.fromtimestamp(end_ms / 1000, tz=UTC)
+        # MT5 filters history against the broker *server* clock, while the caller
+        # window is true UTC; shift the window onto the server clock first.
+        dt_from = datetime.fromtimestamp((start_ms + self._offset_ms) / 1000, tz=UTC)
+        dt_to = datetime.fromtimestamp((end_ms + self._offset_ms) / 1000, tz=UTC)
         raw = self._mt5.history_deals_get(dt_from, dt_to)
         if raw is None:
             self._raise_last_error("history_deals_get")
@@ -452,7 +470,7 @@ class Mt5Worker:
                 "Fetched rate chunk",
                 extra=log_extra(symbol=symbol, timeframe=timeframe, start_pos=position),
             )
-            chunks.append(_to_bars(raw))
+            chunks.append(_to_bars(raw, self._offset_seconds))
             position += len(raw)
             remaining -= len(raw)
         return [bar for chunk in reversed(chunks) for bar in chunk]
@@ -465,8 +483,14 @@ class Mt5Worker:
         tf_seconds = TIMEFRAME_SECONDS[timeframe]
         if utc_from_s > utc_to_s:
             return []
-        date_to = datetime.fromtimestamp(utc_to_s, tz=UTC)
-        cursor = datetime.fromtimestamp(utc_from_s, tz=UTC)
+        # MT5 interprets range bounds on the broker *server* clock while the
+        # caller's window is true UTC, so shift the bounds onto the server clock
+        # first; returned bars are shifted back to UTC by ``_to_bars`` and
+        # filtered against the original UTC window.
+        server_from = utc_from_s + self._offset_seconds
+        server_to = utc_to_s + self._offset_seconds
+        date_to = datetime.fromtimestamp(server_to, tz=UTC)
+        cursor = datetime.fromtimestamp(server_from, tz=UTC)
         collected: list[Bar] = []
         while True:
             chunk_end_ts = cursor.timestamp() + MAX_BARS_CHUNK * tf_seconds
@@ -482,20 +506,25 @@ class Mt5Worker:
                 "Fetched rate range chunk",
                 extra=log_extra(symbol=symbol, timeframe=timeframe),
             )
-            bars = [bar for bar in _to_bars(raw) if utc_from_s <= bar.time <= utc_to_s]
+            bars = [
+                bar
+                for bar in _to_bars(raw, self._offset_seconds)
+                if utc_from_s <= bar.time <= utc_to_s
+            ]
             if not bars:
-                last_time = int(raw["time"][-1])
-                if last_time >= utc_to_s:
+                last_server = int(raw["time"][-1])
+                if last_server >= server_to:
                     break
-                cursor = datetime.fromtimestamp(last_time + tf_seconds, tz=UTC)
+                cursor = datetime.fromtimestamp(last_server + tf_seconds, tz=UTC)
                 if cursor > date_to:
                     break
                 continue
             collected.extend(bars)
-            last_time = bars[-1].time
-            if last_time >= utc_to_s:
+            if bars[-1].time >= utc_to_s:
                 break
-            next_cursor = datetime.fromtimestamp(last_time + tf_seconds, tz=UTC)
+            next_cursor = datetime.fromtimestamp(
+                bars[-1].time + self._offset_seconds + tf_seconds, tz=UTC
+            )
             if next_cursor <= cursor:
                 break
             cursor = next_cursor
@@ -693,7 +722,14 @@ class Mt5Worker:
                 return True
             self._last_time_msc[symbol] = epoch_ms
             try:
-                self._ticks.put_nowait(TickData(symbol=name, epoch_ms=epoch_ms, bid=bid, ask=ask))
+                self._ticks.put_nowait(
+                    TickData(
+                        symbol=name,
+                        epoch_ms=_utc_ms(epoch_ms, self._offset_ms),
+                        bid=bid,
+                        ask=ask,
+                    )
+                )
             except queue.Full:
                 logger.warning("Tick queue full; dropping tick", extra=log_extra(symbol=symbol))
         return True
@@ -761,7 +797,7 @@ class Mt5Worker:
             price_open=float(position.price_open),
             sl=float(position.sl),
             tp=float(position.tp),
-            time_ms=_time_ms(position),
+            time_ms=_utc_ms(_time_ms(position), self._offset_ms),
             profit=float(position.profit),
             swap=float(position.swap),
         )
@@ -785,7 +821,7 @@ class Mt5Worker:
             volume=float(deal.volume),
             price=float(deal.price),
             profit=float(deal.profit),
-            time_ms=_time_ms(deal),
+            time_ms=_utc_ms(_time_ms(deal), self._offset_ms),
         )
 
 

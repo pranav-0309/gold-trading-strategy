@@ -17,7 +17,11 @@ from dataclasses import dataclass
 
 from app.broker.base import Bar
 
-OHLCV_FIELDS: tuple[str, ...] = ("open", "high", "low", "close", "volume")
+#: Fields compared for parity. ``volume`` is deliberately excluded: the stored
+#: series counts locally-sampled ticks while the polled series carries MT5's
+#: ``tick_volume``, so the two can never agree and including it would make every
+#: healthy bar look divergent. Price provenance is the signal worth auditing.
+OHLCV_FIELDS: tuple[str, ...] = ("open", "high", "low", "close")
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,14 +45,21 @@ class ParityResult:
 
     @property
     def match(self) -> bool:
-        """True only when every shared bar matches and no bar is one-sided."""
-        return not self.mismatches and not self.only_polled and not self.only_stored
+        """True when every shared bar's price fields agree.
+
+        One-sided bars are *reported* but do not break the match: the polled
+        window only holds bars closed since loop start while the stored window
+        is a fixed-length slice, so they legitimately cover different ranges.
+        Coverage is surfaced via ``only_polled``/``only_stored`` for the operator
+        without treating it as divergence.
+        """
+        return not self.mismatches
 
 
 def _divergent_fields(polled: Bar, stored: Bar) -> tuple[str, ...]:
-    """Return the OHLCV field names whose values differ, in canonical order."""
-    polled_values = (polled.open, polled.high, polled.low, polled.close, polled.volume)
-    stored_values = (stored.open, stored.high, stored.low, stored.close, stored.volume)
+    """Return the compared field names whose values differ, in canonical order."""
+    polled_values = (polled.open, polled.high, polled.low, polled.close)
+    stored_values = (stored.open, stored.high, stored.low, stored.close)
     zipped = zip(OHLCV_FIELDS, polled_values, stored_values, strict=True)
     return tuple(name for name, new, old in zipped if new != old)
 

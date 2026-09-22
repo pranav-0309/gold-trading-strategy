@@ -94,7 +94,7 @@ def _parse_timeframes(raw: str) -> list[tuple[Timeframe, int]]:
     return parsed
 
 
-def _fetch_window(symbol: str, tf_const: int, window_start: int) -> list[Bar]:
+def _fetch_window(symbol: str, tf_const: int, window_start: int, offset_seconds: int) -> list[Bar]:
     """Page backwards from the newest bar, returning bars at/after ``window_start``.
 
     Stops when the window start is reached, a page comes back short, or a page
@@ -111,7 +111,7 @@ def _fetch_window(symbol: str, tf_const: int, window_start: int) -> list[Bar]:
         times = rates["time"]
         page: list[Bar] = []
         for i in range(len(rates)):
-            bar_time = int(times[i])
+            bar_time = int(times[i]) - offset_seconds
             if bar_time < window_start:
                 continue
             page.append(
@@ -134,7 +134,10 @@ def _fetch_window(symbol: str, tf_const: int, window_start: int) -> list[Bar]:
 
 
 def _fetch_all(
-    symbols: list[str], timeframes: list[tuple[Timeframe, int]], window_start: int
+    symbols: list[str],
+    timeframes: list[tuple[Timeframe, int]],
+    window_start: int,
+    offset_seconds: int,
 ) -> dict[tuple[str, Timeframe], list[Bar]]:
     fetched: dict[tuple[str, Timeframe], list[Bar]] = {}
     for symbol in symbols:
@@ -146,7 +149,7 @@ def _fetch_all(
             print(f"{symbol}: could not select in Market Watch ({mt5.last_error()}); skipping.")
             continue
         for tf_name, tf_const in timeframes:
-            bars = _fetch_window(symbol, tf_const, window_start)
+            bars = _fetch_window(symbol, tf_const, window_start, offset_seconds)
             fetched[(symbol, tf_name)] = bars
             print(f"{symbol} {tf_name}: fetched {len(bars):,} bars in window")
     return fetched
@@ -242,9 +245,10 @@ def main() -> int:
     window_start = int(time.time()) - args.days * SECONDS_PER_DAY
 
     print(f"Seeding {args.days}-day window from {symbols} on {[tf for tf, _ in timeframes]}\n")
+    offset_seconds = int(round(settings.mt5_server_utc_offset_hours * 3600))
     try:
         with mt5_session():
-            fetched = _fetch_all(symbols, timeframes, window_start)
+            fetched = _fetch_all(symbols, timeframes, window_start, offset_seconds)
             depth = _measure_depth(settings.mt5_symbol_gold, mt5.TIMEFRAME_M5)
     except RuntimeError as exc:
         print(f"MT5 terminal unavailable: {exc}")

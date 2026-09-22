@@ -110,6 +110,59 @@ def test_stale_poll_is_noop() -> None:
     assert stale.last_closed_time == T0 + STEP
 
 
+def test_cold_start_seeds_full_closed_window() -> None:
+    """The first poll promotes every closed bar, seeding the detector window.
+
+    Regression: the window used to start empty because a gapless first poll is
+    required by the gap rule; the live broker's window always spans a market
+    closure, so nothing was ever promoted and the detector reported
+    ``insufficient-data`` for days after every boot.
+    """
+    state = TimeframePollState(timeframe="M15")
+    outcome = update_poll_state(state, _times(0, 1, 2, 3))
+    assert [bar.time for bar in outcome.newly_closed] == [
+        T0,
+        T0 + STEP,
+        T0 + 2 * STEP,
+    ]
+    assert outcome.forming is not None and outcome.forming.time == T0 + 3 * STEP
+    assert outcome.status == "synced"
+    assert state.last_closed_time == T0 + 2 * STEP
+
+
+def test_cold_start_seeds_across_a_historical_gap() -> None:
+    """A closure inside the first fetched window must not veto the seed.
+
+    ``_times(0, 1, 5, 6)`` skips slots 2-4 (weekend/rollover). The cold-start
+    seed takes every closed bar regardless, so the window still fills.
+    """
+    state = TimeframePollState(timeframe="H4")
+    outcome = update_poll_state(state, _times(0, 1, 5, 6))
+    assert [bar.time for bar in outcome.newly_closed] == [T0, T0 + STEP, T0 + 5 * STEP]
+    assert outcome.status == "synced"
+    assert state.last_closed_time == T0 + 5 * STEP
+
+
+def test_cold_start_single_forming_bar_stays_warming() -> None:
+    """A first poll holding only the forming bar seeds nothing (unchanged)."""
+    state = TimeframePollState(timeframe="M15")
+    outcome = update_poll_state(state, _times(0))
+    assert outcome.newly_closed == ()
+    assert outcome.status == "warming"
+    assert state.last_closed_time is None
+
+
+def test_warm_gap_still_pauses_after_seed() -> None:
+    """Once anchored, the gap rule applies exactly as before."""
+    state = TimeframePollState(timeframe="M15")
+    seeded = update_poll_state(state, _times(0, 1, 2))  # anchor T0+STEP
+    assert len(seeded.newly_closed) == 2
+    gap = update_poll_state(state, _times(1, 4, 5))  # slots 2-3 skipped
+    assert gap.status == "gap"
+    assert gap.newly_closed == ()
+    assert state.last_closed_time == T0 + 4 * STEP
+
+
 async def test_poll_once_reads_broker() -> None:
     broker = FakeBroker()
     broker.rates["M15"] = _times(0, 1)

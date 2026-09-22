@@ -16,6 +16,13 @@ reports status ``"gap"`` and yields no actionable bars for that cycle, so the
 detector pauses for that timeframe until the next clean poll resyncs it. The
 gap cycle still advances ``last_closed_time`` past the hole, so one skipped bar
 pauses exactly one cycle rather than wedging the timeframe forever.
+
+Cold start is exempt from the gap rule. The first poll of a timeframe seeds
+every already-closed bar it returned and adopts the newest as the anchor; the
+gap rule only governs the *live* transition between successive polls. Without
+this carve-out a first poll whose 100-bar window spans a market closure
+(weekend, rollover) would be judged a gap, promote nothing, and leave the
+detector's window empty for days after every boot.
 """
 
 from collections.abc import Sequence
@@ -71,6 +78,12 @@ def update_poll_state(state: TimeframePollState, polled: Sequence[Bar]) -> PollO
     any skipped slot yields status ``"gap"`` with no promotions this cycle.
     Polls that promote nothing (empty, single forming bar, duplicates) leave
     ``status`` untouched.
+
+    Cold start (``last_closed_time is None``) promotes every closed bar in the
+    poll, seeding the detector's window, and adopts the newest as the anchor.
+    The gap check is deliberately skipped here: historical closures inside the
+    fetched window are a fact of the market, not a live discontinuity, and
+    treating them as one would starve the window until it refilled bar by bar.
     """
     if not polled:
         return PollOutcome(state.timeframe, (), None, state.status, state.last_closed_time)
@@ -80,11 +93,17 @@ def update_poll_state(state: TimeframePollState, polled: Sequence[Bar]) -> PollO
     if state.latest_seen_time is None or forming.time > state.latest_seen_time:
         state.latest_seen_time = forming.time
     anchor = state.last_closed_time
-    if anchor is None and not closed:
+    if anchor is None:
+        # Cold start: seed the whole closed prefix rather than gapping on any
+        # historical hole inside the fetched window. The forming bar stays out.
+        if closed:
+            state.status = "synced"
+            state.last_closed_time = closed[-1].time
+            return PollOutcome(state.timeframe, tuple(closed), forming, "synced", closed[-1].time)
         return PollOutcome(state.timeframe, (), forming, state.status, None)
     step = timeframe_seconds(state.timeframe)
     observed = {bar.time for bar in chain}
-    start = chain[0].time if anchor is None else anchor + step
+    start = anchor + step
     missing = False
     slot = start
     while slot <= forming.time:
@@ -92,7 +111,7 @@ def update_poll_state(state: TimeframePollState, polled: Sequence[Bar]) -> PollO
             missing = True
             break
         slot += step
-    if anchor is not None and not any(bar.time > anchor for bar in closed):
+    if not any(bar.time > anchor for bar in closed):
         # Duplicate or stale poll: nothing new to promote, keep status.
         return PollOutcome(state.timeframe, (), forming, state.status, anchor)
     if missing:
@@ -100,7 +119,7 @@ def update_poll_state(state: TimeframePollState, polled: Sequence[Bar]) -> PollO
         state.status = "gap"
         state.last_closed_time = closed[-1].time if closed else anchor
         return PollOutcome(state.timeframe, (), forming, "gap", state.last_closed_time)
-    newly = tuple(bar for bar in closed if anchor is None or bar.time > anchor)
+    newly = tuple(bar for bar in closed if bar.time > anchor)
     state.status = "synced"
     if newly:
         state.last_closed_time = newly[-1].time

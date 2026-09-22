@@ -30,6 +30,7 @@ from tests.fake_mt5 import (
     ORDER_TYPE_BUY,
     FakeMt5,
     make_account,
+    make_deal,
     make_order_result,
     make_position,
     make_rate_arrays,
@@ -47,6 +48,7 @@ def _settings(
     mt5_login: int | None = None,
     mt5_password: str | None = None,
     mt5_server: str | None = None,
+    mt5_server_utc_offset_hours: float = 0.0,
 ) -> Settings:
     """Build isolated settings: no credentials, fast tick poll, no cached global."""
     return Settings(
@@ -54,6 +56,7 @@ def _settings(
         mt5_login=mt5_login,
         mt5_password=mt5_password,
         mt5_server=mt5_server,
+        mt5_server_utc_offset_hours=mt5_server_utc_offset_hours,
     )
 
 
@@ -350,3 +353,79 @@ def test_health_reflects_connection_state(worker_factory: Callable[..., Mt5Worke
     assert worker.health().connected is False
     worker.connect().result()
     assert worker.health().connected is True
+
+
+def test_tick_epoch_is_shifted_onto_utc(
+    worker_factory: Callable[..., Mt5Worker],
+) -> None:
+    """A +3h server tick lands on true UTC (server 3_000 -> UTC 3_000 - 10_800_000)."""
+    fake = FakeMt5()
+    fake.ticks[GOLD] = [make_tick(GOLD, 3_000, 2000.0, 2000.5)]
+    worker = worker_factory(fake, settings=_settings(mt5_server_utc_offset_hours=3.0))
+
+    ticks = _wait_for_ticks(worker, 1)
+    assert [tick.epoch_ms for tick in ticks] == [3_000 - 3 * 3_600_000]
+
+
+def test_bar_times_are_shifted_onto_utc(
+    worker_factory: Callable[..., Mt5Worker],
+) -> None:
+    """Polled bar opens are normalized by the same offset as ticks."""
+    fake = FakeMt5()
+    fake.rates[fake.TIMEFRAME_M15] = make_rate_arrays([(1_700_000_000, 1.0, 2.0, 0.5, 1.5, 10)])
+    worker = worker_factory(fake, settings=_settings(mt5_server_utc_offset_hours=3.0))
+
+    bars = worker.rates_from_pos("M15", 1).result()
+    assert [bar.time for bar in bars] == [1_700_000_000 - 3 * 3600]
+
+
+def test_zero_offset_preserves_broker_timestamps(
+    worker_factory: Callable[..., Mt5Worker],
+) -> None:
+    """The default (0h) leaves epochs untouched, so existing feeds are unchanged."""
+    fake = FakeMt5()
+    fake.rates[fake.TIMEFRAME_M15] = make_rate_arrays([(1_700_000_000, 1.0, 2.0, 0.5, 1.5, 10)])
+    fake.ticks[GOLD] = [make_tick(GOLD, 5_000, 2000.0, 2000.5)]
+    worker = worker_factory(fake)
+
+    assert worker.rates_from_pos("M15", 1).result()[0].time == 1_700_000_000
+    assert _wait_for_ticks(worker, 1)[0].epoch_ms == 5_000
+
+
+def test_deals_window_and_times_are_shifted_onto_utc(
+    worker_factory: Callable[..., Mt5Worker],
+) -> None:
+    """A UTC query window is widened by the offset and deal times come back UTC."""
+    fake = FakeMt5()
+    server_ms = 1_700_000_000_000
+    fake.deals = [make_deal(1, 1, GOLD, time_ms=server_ms)]
+    worker = worker_factory(fake, settings=_settings(mt5_server_utc_offset_hours=3.0))
+
+    # Query the UTC window one hour before the deal's server stamp: the worker
+    # must shift the bound onto the server clock for MT5 to return the deal.
+    utc_start = server_ms - 3 * 3_600_000 - 3_600_000
+    utc_end = server_ms - 3 * 3_600_000 + 3_600_000
+    deals = worker.deals_by_time(utc_start, utc_end).result()
+
+    assert [deal.ticket for deal in deals] == [1]
+    assert deals[0].time_ms == server_ms - 3 * 3_600_000
+
+
+def test_rates_in_range_shifts_bounds_and_times_onto_utc(
+    worker_factory: Callable[..., Mt5Worker],
+) -> None:
+    """The range window is widened onto the server clock and bars come back UTC."""
+    fake = FakeMt5()
+    # Bars on the broker server clock, one per 15 min starting at server 00:00.
+    server_start = 1_700_000_000
+    fake.rates[fake.TIMEFRAME_M15] = make_rate_arrays(
+        [(server_start + i * 900, 1.0, 2.0, 0.5, 1.5, 10) for i in range(8)]
+    )
+    worker = worker_factory(fake, settings=_settings(mt5_server_utc_offset_hours=3.0))
+
+    utc_from = server_start - 3 * 3600
+    utc_to = server_start - 3 * 3600 + 4 * 900
+    bars = worker.rates_in_range("XAUUSD-VIP", "M15", utc_from, utc_to).result()
+
+    # Server bars [0, 2*900] fall inside the UTC window after the -3h shift.
+    assert [bar.time for bar in bars] == [utc_from + i * 900 for i in range(5)]

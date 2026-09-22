@@ -7,7 +7,7 @@ its action (all logged, all visible on ``GET /api/loop/status``):
 |---|---|
 | Heartbeat stale (> ``stall_ms``) | Critical log; supervisor restarts (re-runs recovery) |
 | ``BrokerUnavailable`` N cycles | Entry-halt; auto-resume on recovery + recovery-lite |
-| Persistent bar-parity mismatch | Entry-halt until operator ``POST /api/loop/start`` |
+| Persistent bar-parity mismatch | Entry-halt; operator ``POST /api/loop/start`` (opt-in) |
 | Persistent equity drift | Warning + ``reconciled``-only mode (never an entry halt) |
 | Drawdown/daily-loss gate tripped | Halt per Phase 3; manual review — never auto-resumed |
 | Kill-switch / paused | Flatten (via lifecycle) + full halt until manual re-enable |

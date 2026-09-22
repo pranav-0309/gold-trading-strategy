@@ -62,25 +62,35 @@ def test_close_drift_flagged_with_fields() -> None:
 def test_multiple_divergent_fields_in_canonical_order() -> None:
     polled = _series()
     stored = [bar for bar in _series()]
-    stored[0] = replace(stored[0], high=stored[0].high + 1.0, volume=99)
+    stored[0] = replace(stored[0], high=stored[0].high + 1.0, open=stored[0].open + 2.0)
     result = compare_bars(polled, stored)
     assert not result.match
-    assert result.mismatches[0].fields == ("high", "volume")
+    assert result.mismatches[0].fields == ("open", "high")
 
 
-def test_one_sided_bars_reported_by_timestamp() -> None:
+def test_volume_difference_is_not_divergence() -> None:
+    """Stored volume is a sampled tick count; polled is MT5 tick_volume."""
+    polled = _series()
+    stored = [replace(bar, volume=bar.volume + 500) for bar in _series()]
+    result = compare_bars(polled, stored)
+    assert result.match
+    assert result.mismatches == ()
+
+
+def test_one_sided_bars_do_not_break_match() -> None:
+    """The windows legitimately cover different ranges; coverage is reported."""
     polled = _series()
     stored = _series()[:2]
     result = compare_bars(polled, stored)
-    assert not result.match
+    assert result.match
     assert result.only_polled == (T0 + 2 * STEP,)
     assert result.only_stored == ()
     assert result.compared == 2
 
 
-def test_stored_only_bars_reported() -> None:
+def test_stored_only_bars_reported_without_breaking_match() -> None:
     result = compare_bars(_series()[:1], _series())
-    assert not result.match
+    assert result.match
     assert result.only_stored == (T0 + STEP, T0 + 2 * STEP)
 
 

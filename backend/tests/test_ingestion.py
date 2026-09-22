@@ -68,6 +68,7 @@ async def pipeline_env(
         mt5_login=None,
         mt5_password=None,
         mt5_server=None,
+        mt5_server_utc_offset_hours=0.0,
     )
     fake = FakeMt5()
     fake.specs[GOLD] = make_symbol_info(GOLD)

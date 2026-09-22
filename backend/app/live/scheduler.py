@@ -238,7 +238,12 @@ class SchedulerConfig:
     """Tuning for :class:`LiveScheduler` (all wired from settings by lifespan)."""
 
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S
-    bar_count: int = 100
+    #: Bars fetched per timeframe per poll. Must exceed ``window_bars``: the
+    #: cold start seeds the whole closed prefix of the first poll, so a poll
+    #: shorter than the retained window leaves the H4 EMA under-seeded and the
+    #: detector reads ``neutral-bias`` for days after every restart (H4 only
+    #: gains one closed bar per 4h, so a short seed takes ~17 days to refill).
+    bar_count: int = 300
     window_bars: int = 200
     stagger_s: float = 0.25
     max_unavailable_cycles: int = 3
@@ -255,6 +260,11 @@ class SchedulerConfig:
             raise ValueError(f"bar_count must be >= 1, got {self.bar_count}")
         if self.window_bars < 1:
             raise ValueError(f"window_bars must be >= 1, got {self.window_bars}")
+        if self.bar_count <= self.window_bars:
+            raise ValueError(
+                f"bar_count ({self.bar_count}) must exceed window_bars "
+                f"({self.window_bars}) so the cold start seeds a full, warm window"
+            )
         if self.stagger_s < 0:
             raise ValueError(f"stagger_s must be >= 0, got {self.stagger_s}")
         if self.max_unavailable_cycles < 1:

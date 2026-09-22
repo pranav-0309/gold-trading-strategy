@@ -58,6 +58,7 @@ def _settings(*, tick_poll_ms: int = 10) -> Settings:
         mt5_login=None,
         mt5_password=None,
         mt5_server=None,
+        mt5_server_utc_offset_hours=0.0,
     )
 
 
