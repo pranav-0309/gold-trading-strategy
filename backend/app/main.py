@@ -377,6 +377,19 @@ class GateProbeCache:
         """True once at least one snapshot refresh has succeeded."""
         return self._snapshot is not None
 
+    @property
+    def snapshot(self) -> GateSnapshot:
+        """Return the last-good snapshot; raise before the first refresh.
+
+        The scan only reaches the pipeline after :meth:`probe` succeeded, so a
+        caller on that path can trust this is present. Raises to match
+        :meth:`probe`'s fail-closed contract rather than guess an equity/spec.
+        """
+        snapshot = self._snapshot
+        if snapshot is None:
+            raise RuntimeError("gate-probe snapshot unavailable")
+        return snapshot
+
     def update(self, snapshot: GateSnapshot) -> None:
         """Install a freshly fetched snapshot."""
         self._snapshot = snapshot
@@ -646,7 +659,26 @@ async def _wire_live_loop(
             # Lazy import: services.pipeline pulls langgraph transitively.
             from app.services.pipeline import run_pipeline_for_setup
 
-            return await run_pipeline_for_setup(setup, bars, run_id=run_id)
+            # Freeze the engine inputs at trigger time (plan §9.2) exactly as
+            # the 202 trigger route does: without equity + spec the runner
+            # fail-fasts before the single-flight guard, which the supervisor
+            # would otherwise treat as a crash. The scan only reaches here
+            # after the gate probe succeeded this cycle, so the last-good
+            # snapshot is present (raising here would mean wiring is broken).
+            frozen = probe_cache.snapshot
+            return await run_pipeline_for_setup(
+                setup,
+                bars,
+                reason="live-loop",
+                db=db,
+                ohlc=ohlc_repo,
+                equity=frozen.equity,
+                spec=frozen.spec,
+                config_service=config_service,
+                runtime=runtime,
+                settings=settings,
+                run_id=run_id,
+            )
 
         async def _trade_fn(proposal: OrderProposal, current_price: float) -> OrderOutcome:
             try:

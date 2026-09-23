@@ -346,3 +346,29 @@ def test_gate_probe_trips_only_on_account_gates() -> None:
     )
     cache.update(healthy)
     assert cache.probe() == (False, None)
+
+
+def test_gate_probe_snapshot_freezes_live_risk_inputs() -> None:
+    """The runner's freeze inputs come from the last-good snapshot (equity + gold spec)."""
+    cache = GateProbeCache()
+    try:
+        _ = cache.snapshot
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("empty probe cache must raise (fail-closed)")
+
+    spec = make_spec(GOLD)
+    cache.update(
+        build_trade_gates(
+            equity=123_456.0,
+            gold_spec=spec,
+            now=NOW,
+            risk=_risk(),
+            peak_equity=123_456.0,
+            day_baseline=123_456.0,
+        )
+    )
+    frozen = cache.snapshot
+    assert frozen.equity == 123_456.0
+    assert frozen.spec == spec
