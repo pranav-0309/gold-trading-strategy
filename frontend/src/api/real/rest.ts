@@ -17,6 +17,7 @@ import type {
   AccountSummary,
   AgentRun,
   AgentRunFilter,
+  AiCredits,
   BacktestParams,
   BacktestRun,
   Candle,
@@ -93,6 +94,8 @@ export const realTradingApi = {
         groupBy: filter?.groupBy,
       },
     }),
+
+  getAiCredits: (): Promise<AiCredits> => apiRequest<AiCredits>('/api/ai-credits'),
 
   getRiskConfig: (): Promise<RiskConfig> => apiRequest<RiskConfig>('/api/risk-config'),
 

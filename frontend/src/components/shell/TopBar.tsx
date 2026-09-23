@@ -7,10 +7,11 @@ import { ThemeToggle } from '@/components/shell/ThemeToggle'
 import { useAppStore } from '@/store/app'
 import { useConnectionStore } from '@/store/connection'
 import { useMarketStore } from '@/store/market'
+import { useCreditsStore, CREDITS_POLL_MS } from '@/store/credits'
 import { sessionForHourUtc } from '@/lib/session'
 import { ThresholdBar, exportLossRatio } from '@/lib/threshold'
 import type { TradingSession } from '@/api/contract'
-import { SESSION_LABELS } from '@/components/audit/format'
+import { SESSION_LABELS, fmtUsdPlain } from '@/components/audit/format'
 
 type SessionInfo = { session: TradingSession; label: string }
 
@@ -39,12 +40,20 @@ export function TopBar() {
   const account = useMarketStore((s) => s.account)
   const connStatus = useConnectionStore((s) => s.status)
   const lastEventAt = useConnectionStore((s) => s.lastEventAt)
+  const credits = useCreditsStore((s) => s.credits)
+  const refreshCredits = useCreditsStore((s) => s.refresh)
   const [clock, setClock] = useState(() => new Date())
 
   useEffect(() => {
     const id = setInterval(() => setClock(new Date()), 1000)
     return () => clearInterval(id)
   }, [])
+
+  useEffect(() => {
+    void refreshCredits()
+    const id = setInterval(() => void refreshCredits(), CREDITS_POLL_MS)
+    return () => clearInterval(id)
+  }, [refreshCredits])
 
   const hour = clock.getUTCHours()
   const info: SessionInfo = { session: sessionForHourUtc(hour), label: SESSION_LABELS[sessionForHourUtc(hour)] }
@@ -159,6 +168,22 @@ export function TopBar() {
           <Skeleton className="hidden h-6 w-28 lg:block" />
         </>
       )}
+
+      {/* AI Gateway credit balance — kept fresh by the poll above */}
+      <div
+        className="hidden shrink-0 flex-col justify-center gap-0.5 text-xs lg:flex"
+        title={credits != null && credits.error != null ? credits.error : undefined}
+      >
+        <span className="text-[10px] text-muted-foreground">AI credits</span>
+        <span
+          className={cn(
+            'leading-none font-numeric tabular-nums',
+            credits != null && credits.error != null && 'text-muted-foreground',
+          )}
+        >
+          {credits == null ? '—' : fmtUsdPlain(credits.balance)}
+        </span>
+      </div>
 
       {/* (f) theme toggle */}
       <ThemeToggle />

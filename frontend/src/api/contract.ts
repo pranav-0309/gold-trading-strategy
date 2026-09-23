@@ -230,6 +230,18 @@ export interface CostSummary {
   group_by: string;
 }
 
+/** Current Vercel AI Gateway credit balance, from GET /api/ai-credits. */
+export interface AiCredits {
+  /** Remaining credit balance, in USD. */
+  balance: number;
+  /** Lifetime credits consumed, in USD (upstream field `total_used`). */
+  totalUsed: number;
+  /** 'gateway' when the upstream read succeeded, 'missing' when degraded. */
+  source: string;
+  /** Human reason when the upstream read failed; null when healthy. */
+  error: string | null;
+}
+
 // ---------------------------------------------------------------------------
 // Trades (closed — audit trail)
 // ---------------------------------------------------------------------------
@@ -429,6 +441,7 @@ export interface TradingApi {
   getAgentRuns(filter?: AgentRunFilter): Promise<AgentRun[]>;
   getAiCosts(filter?: CostFilter): Promise<LlmUsage[]>;
   getAiCostSummary(filter?: CostFilter & { groupBy?: string }): Promise<CostSummary>;
+  getAiCredits(): Promise<AiCredits>;
   /**
    * Full run detail for one agent run (GET /api/agent-runs/{id}).
    * The server returns the contract fields plus audit extras (forecast ref,

@@ -35,6 +35,7 @@ import { StaggerIn } from './StaggerIn'
 import { EmptyState, ErrorState, ResultCount, TableSkeleton } from './bits'
 import { fmtDateTime, fmtUsdPlain } from './format'
 import { COST_GROUP_BYS, useCostsStore, type CostGroupBy } from '@/store/costs'
+import { useCreditsStore } from '@/store/credits'
 
 const ALL = 'all'
 
@@ -71,6 +72,7 @@ function SummaryCards() {
   const summaryLoading = useCostsStore((s) => s.summaryLoading)
   const costs = useCostsStore((s) => s.costs)
   const costsLoading = useCostsStore((s) => s.costsLoading)
+  const credits = useCreditsStore((s) => s.credits)
 
   const missing = useMemo(() => costs.filter(isMissingCost).length, [costs])
 
@@ -78,6 +80,10 @@ function SummaryCards() {
     summaryLoading && summary == null
       ? []
       : [
+          {
+            label: 'AI credits left',
+            value: credits != null ? fmtCostUsd(credits.balance) : '—',
+          },
           {
             label: 'Total actual cost',
             value: summary != null ? fmtCostUsd(summary.costUsd) : '—',
@@ -110,7 +116,7 @@ function SummaryCards() {
   }
 
   return (
-    <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+    <div className="grid grid-cols-2 gap-2 lg:grid-cols-5">
       {cards.map((c) => (
         <Card key={c.label}>
           <CardHeader className="pb-1">

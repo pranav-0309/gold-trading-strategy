@@ -21,6 +21,7 @@ from app.api.deps import ContextDep, require_auth
 from app.api.errors import BrokerApiError, ValidationApiError
 from app.db.repositories import LlmUsageRepository
 from app.logging_setup import log_extra
+from app.services.credits import CreditsService
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,18 @@ async def summarize_ai_costs(
     except PyMongoError as exc:
         logger.warning("cost store unavailable", extra=log_extra(error=str(exc)))
         raise BrokerApiError("cost store unavailable") from exc
+
+
+@router.get("/ai-credits")
+async def get_ai_credits(ctx: ContextDep) -> dict[str, Any]:
+    """Current AI Gateway credit balance and lifetime spend (degraded when unreachable)."""
+    credits = await CreditsService(ctx.settings).fetch()
+    return {
+        "balance": credits.balance,
+        "totalUsed": credits.total_used,
+        "source": credits.source,
+        "error": credits.error,
+    }
 
 
 __all__ = ["router"]
