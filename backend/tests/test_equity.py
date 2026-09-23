@@ -234,6 +234,38 @@ async def test_drift_detector_fires_on_crafted_divergence() -> None:
     assert runtime.observed == [95_950.0]
 
 
+async def test_first_reconcile_establishes_baseline_without_drift_warning() -> None:
+    """The first reconcile after boot must not warn: the live fold has no baseline yet.
+
+    Production never calls ``set_baseline`` (only tests do), so the engine's
+    equity starts at ``0.0``. Comparing that against broker truth reported a
+    ~100% drift and logged "Equity drift above threshold" on every boot.
+    """
+    engine = make_engine(drift_warn_pct=1.0)
+    engine.on_tick(symbol=GOLD, bid=2000.0, ask=2000.0, timestamp_ms=1_000)
+
+    broker = FakeBroker()
+    broker.specs[GOLD] = make_spec(GOLD)
+    broker.account = AccountData(
+        login=1, balance=99_000.0, equity=99_500.0, margin=0.0, currency="USD", server="t"
+    )
+    runtime = StubRuntime()
+
+    first = await engine.reconcile(broker, runtime, None, now_ms=61_000)
+
+    assert first.warned is False
+    assert first.drift_pct == 0.0
+    assert engine.drift_warn is False
+    assert engine.drift_count == 0
+    # The baseline is now established, so real divergence is still detected.
+    broker.account = AccountData(
+        login=1, balance=99_000.0, equity=95_000.0, margin=0.0, currency="USD", server="t"
+    )
+    second = await engine.reconcile(broker, runtime, None, now_ms=121_000)
+    assert second.warned is True
+    assert engine.drift_count == 1
+
+
 async def test_small_drift_does_not_warn() -> None:
     engine = make_engine(drift_warn_pct=1.0)
     engine.set_baseline(100_000.0)

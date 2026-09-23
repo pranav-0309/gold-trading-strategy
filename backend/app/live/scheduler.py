@@ -972,8 +972,16 @@ class LiveScheduler:
                 detail=str(exc),
             )
         finally:
+            # Stamp the cleared in-flight heartbeat with the CURRENT time, not
+            # the cycle-start ``stamp_ms``: an LLM pipeline run takes 30-300s,
+            # so the cycle-start stamp is already stale when the supervisor
+            # folds the cycle into the watchdog (``stall_ms`` default 30s).
+            # Every completed setup then looked like a heartbeat stall and the
+            # supervisor restarted the loop, losing the setup.
+            refreshed_ms = utc_to_epoch_ms(self._now_fn())
+            self._last_heartbeat_ms = refreshed_ms
             await self._marker.heartbeat(
-                heartbeat_ms=stamp_ms,
+                heartbeat_ms=refreshed_ms,
                 cycle=cycle,
                 active_tickets=tuple(active_tickets),
                 in_flight_setup_id=None,

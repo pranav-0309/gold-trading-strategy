@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 import pytest
@@ -842,6 +842,42 @@ async def test_run_cycle_stamps_active_tickets() -> None:
     # Default stays empty until the lifecycle wiring passes its managed list.
     await scheduler.run_cycle()
     assert marker.heartbeats[-1].active_tickets == ()
+
+
+async def test_long_pipeline_run_refreshes_heartbeat_past_stall_window() -> None:
+    """A completed setup stamps a fresh heartbeat so the stall watchdog stays quiet.
+
+    An LLM pipeline run takes 30-300s, far beyond ``LOOP_STALL_MS`` (30s). The
+    cleared in-flight heartbeat must carry the post-run wall clock; stamping the
+    cycle-start time made the watchdog declare ``heartbeat-stale`` and restart
+    the loop right after every setup.
+    """
+    clock = {"now": NOW}
+
+    async def _slow_pipeline(*args: Any, **kwargs: Any) -> StubSummary:
+        clock["now"] = NOW + timedelta(seconds=90)  # a real run's wall-clock cost
+        return StubSummary(outcome="pass", reason="trader-pass")
+
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler = LiveScheduler(
+        broker=broker,
+        marker=InMemoryLoopMarker(),
+        lifecycle=StubLifecycle(events),
+        run_pipeline=_slow_pipeline,
+        trade_fn=_trade_stub(events, _stale_outcome()),
+        config=SchedulerConfig(stagger_s=0),
+        detector=_detector_stub(events, _setup_result()),
+        now_fn=lambda: clock["now"],
+        sleep=_no_sleep,
+    )
+    await scheduler.run_cycle()
+    heartbeat_ms = scheduler.status().last_heartbeat_ms
+    # The supervisor observes with the post-pipeline wall clock; the refreshed
+    # heartbeat keeps the age inside the stall window.
+    assert heartbeat_ms == int(clock["now"].timestamp() * 1000)
+    assert int(clock["now"].timestamp() * 1000) - heartbeat_ms < 30_000
 
 
 async def test_stop_strips_and_rejects_blank_reasons() -> None:

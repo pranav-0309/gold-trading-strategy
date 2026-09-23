@@ -158,6 +158,11 @@ class EquityEngine:
         self._drift_pct: float | None = None
         self._drift_warn = False
         self._drift_count = 0
+        #: False until a real fold baseline exists (``set_baseline`` or a prior
+        #: reconcile). Drift is meaningless before that: the live side is the
+        #: default ``0.0``, so comparing it to broker truth would report a
+        #: 100% divergence and warn on every boot.
+        self._has_baseline = False
 
     @property
     def balance(self) -> float:
@@ -192,6 +197,7 @@ class EquityEngine:
     def set_baseline(self, balance: float) -> None:
         """Set the balance baseline (startup / tests); equity resets to it."""
         self._balance = balance
+        self._has_baseline = True
         self._refold(self._last_tick_ms)
 
     def set_positions(self, positions: Iterable[ManagedPosition]) -> None:
@@ -284,12 +290,20 @@ class EquityEngine:
         broker_positions = await broker.positions()
         live_before = self._equity
 
+        # Drift compares the live fold against broker truth, so it is only
+        # meaningful once the live side has a real baseline. On the first
+        # reconcile after boot the fold is still the ``0.0`` default: measuring
+        # against it reports ~100% divergence and fires a spurious
+        # "equity drift above threshold" warning. This reconcile establishes
+        # the baseline, so subsequent reconciles measure drift normally.
+        had_baseline = self._has_baseline
         drift = 0.0
-        if account.equity > 0:
+        if had_baseline and account.equity > 0:
             drift = abs(live_before - account.equity) / account.equity * 100
-        warned = account.equity > 0 and drift >= self._drift_warn_pct
+        warned = had_baseline and account.equity > 0 and drift >= self._drift_warn_pct
 
         self._balance = account.balance
+        self._has_baseline = True
         self._positions = {
             position.ticket: ManagedPosition.from_position(position)
             for position in broker_positions
