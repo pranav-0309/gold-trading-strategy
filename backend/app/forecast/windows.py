@@ -7,9 +7,13 @@ series on bar-open timestamps (inner join on the XAU spine), and packs a joint
 (XAU row 0, DXY row 1). No covariates for v1.
 
 Gap policy (explicit, tested): DXY gaps (index-CFD session quirks) are
-forward-filled at most ``max_dxy_fill`` (default 2) consecutive bars from the
-last seen DXY close; a longer run, or a gap with no prior close, aborts the
-window with :class:`~app.forecast.interface.DxyGapError`. Short history
+forward-filled at most ``max_dxy_fill`` consecutive bars from the last seen
+DXY close; a longer run, or a gap with no prior close, aborts the window with
+:class:`~app.forecast.interface.DxyGapError`. The default budget is 8 because
+``USDX.`` halts daily and publishes no M15 bars 22:00–23:45 UTC (8 bars,
+measured 2026-09-23) while gold trades through — a 512-bar context always
+spans one closure, so a smaller budget would abort every window. A run longer
+than the budget (a genuine multi-hour DXY halt) still aborts. Short history
 (< context aligned bars) raises
 :class:`~app.forecast.interface.ShortHistoryError` — never zero-padded.
 
@@ -42,7 +46,10 @@ DEFAULT_MODEL_ID = "google/timesfm-3.0-pytorch"
 DEFAULT_GOLD_SYMBOL = "XAUUSD-VIP"
 DEFAULT_DXY_SYMBOL = "USDX."
 DEFAULT_TIMEFRAME: Timeframe = "M15"
-DEFAULT_MAX_DXY_FILL = 2
+#: ``USDX.`` halts daily and prints no M15 bars 22:00–23:45 UTC (8 bars) while
+#: gold trades through; a 512-bar context always contains one closure, so the
+#: forward-fill budget must cover it. A longer run still aborts (real halt).
+DEFAULT_MAX_DXY_FILL = 8
 _DXY_LOOKBACK_SLACK = 8
 
 
