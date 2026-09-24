@@ -75,9 +75,11 @@ def test_defaults_match_plan() -> None:
     assert config.gold_symbol == "XAUUSD-VIP"
     assert config.dxy_symbol == "USDX."
     assert config.timeframe == "M15"
-    # 8: USDX. halts daily 22:00-23:45 UTC (8 M15 bars) while gold trades on;
-    # the budget must cover that closure or every 512-bar window aborts.
-    assert config.max_dxy_fill == 8
+    # 24: USDX. halts daily through the rollover (routinely 8 M15 bars, but
+    # 9-12 on longer closings and 13 on holiday eves) while gold trades on;
+    # the budget must clear every benign closure with margin, and 24 sits in
+    # the empty band below genuine multi-day halts (197+ bars).
+    assert config.max_dxy_fill == 24
 
 
 def test_from_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -152,23 +154,24 @@ def test_dxy_three_consecutive_gaps_abort() -> None:
         align_and_fill(xau, dxy, config)
 
 
-def test_default_budget_covers_daily_dxy_closure() -> None:
-    """The real 8-bar USDX. daily halt (22:00-23:45 UTC) forward-fills under 512."""
-    config = ForecastConfig(context_bars=16, horizon_bars=4)
-    xau = make_bars(T0, 16)
-    full = make_bars(T0, 16, 100.0, 0.01)
-    dxy = [bar for i, bar in enumerate(full) if i not in range(6, 14)]  # 8-bar halt
-    window = align_and_fill(xau, dxy, config)
-    assert window.closes[1][6] == pytest.approx(full[5].close)
-    assert window.closes[1][13] == pytest.approx(full[5].close)
+def test_default_budget_covers_benign_dxy_closures() -> None:
+    """Routine (8) and holiday-eve (13) USDX. closures forward-fill under 512."""
+    config = ForecastConfig(context_bars=32, horizon_bars=4)
+    full = make_bars(T0, 32, 100.0, 0.01)
+    for closure in (8, 13):
+        xau = make_bars(T0, 32)
+        dxy = [bar for i, bar in enumerate(full) if i not in range(6, 6 + closure)]
+        window = align_and_fill(xau, dxy, config)
+        assert window.closes[1][6] == pytest.approx(full[5].close)
+        assert window.closes[1][6 + closure - 1] == pytest.approx(full[5].close)
 
 
 def test_gap_longer_than_default_budget_aborts() -> None:
-    """A genuine multi-hour DXY halt (9+ bars) still aborts the window."""
-    config = ForecastConfig(context_bars=16, horizon_bars=4)
-    xau = make_bars(T0, 16)
-    full = make_bars(T0, 16, 100.0, 0.01)
-    dxy = [bar for i, bar in enumerate(full) if i not in range(6, 15)]  # 9-bar halt
+    """A genuine multi-day DXY halt (25+ bars) still aborts the window."""
+    config = ForecastConfig(context_bars=64, horizon_bars=4)
+    xau = make_bars(T0, 64)
+    full = make_bars(T0, 64, 100.0, 0.01)
+    dxy = [bar for i, bar in enumerate(full) if i not in range(6, 6 + 25)]
     with pytest.raises(DxyGapError):
         align_and_fill(xau, dxy, config)
 

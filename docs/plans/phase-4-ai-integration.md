@@ -181,12 +181,13 @@ TimesFM classes. A 3.0 migration later means a new implementation of the same pr
   backtest read — third consumer of one source.
 - Aligns the two series on bar-open timestamps (inner join); DXY gaps (index CFD
   session quirks) are handled by an explicit policy fixed here: **forward-fill at most
-  8 consecutive bars, otherwise abort the window with a named error** (no silent
+  24 consecutive bars, otherwise abort the window with a named error** (no silent
   long-fill across a DXY halt; the pipeline then records a forecast-skipped run).
-  The budget is 8 because ``USDX.`` halts daily and publishes no M15 bars
-  22:00–23:45 UTC (8 bars, measured 2026-09-23 over 2.7 y: 531 daily 8-bar closures;
-  the only longer run is the 2024-12-25/26 holiday, 13 bars, which still aborts)
-  while gold trades through — a 512-bar context always spans one closure.
+  The budget is 24 because ``USDX.`` halts daily through the rollover while gold
+  trades on: routine closures are 8 bars, longer closings run 9–12, and holiday
+  eves reach 13 (measured 2026-09-24 over 2.7 y), while genuine multi-day halts are
+  197–293 bars — 24 clears every benign closure with margin and still aborts a real halt.
+  A 512-bar context always spans one closure.
 - Defaults: **512 context bars, 12-bar horizon**, both from settings (`TIMESFM_CONTEXT_BARS`,
   `TIMESFM_HORIZON_BARS`). Context stays a multiple of the v3 patch length (32).
   Short history (< context) → named error, not zero-padding.

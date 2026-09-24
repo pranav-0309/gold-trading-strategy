@@ -142,8 +142,11 @@ def _require_rationale(fields: dict[str, object], agent: str, raw: str) -> str:
     value = fields.get("rationale")
     if not isinstance(value, str) or not value.strip():
         raise MalformedResponse(agent, "'rationale' must be a non-empty string", raw)
+    # ``rationale`` is display/audit prose only — it feeds no decision. A
+    # verbose model must not cost us the whole analyst verdict, so truncate
+    # to the cap instead of failing the parse (the schema still documents it).
     if len(value) > MAX_RATIONALE_LEN:
-        raise MalformedResponse(agent, f"'rationale' exceeds {MAX_RATIONALE_LEN} chars", raw)
+        return value[:MAX_RATIONALE_LEN]
     return value
 
 

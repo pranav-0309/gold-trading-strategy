@@ -164,9 +164,10 @@ def test_trader_prose_not_json() -> None:
         parse_trader("I think we should buy gold here, stop below support.")
 
 
-def test_rationale_too_long_rejected() -> None:
-    with pytest.raises(MalformedResponse):
-        parse_technical(json.dumps(dict(TECHNICAL_OK, rationale="x" * 501)))
+def test_rationale_too_long_is_truncated_not_rejected() -> None:
+    out, _ = parse_technical(json.dumps(dict(TECHNICAL_OK, rationale="x" * 501)))
+    assert out.direction == "long"
+    assert len(out.rationale) == 500
 
 
 def test_parse_agent_output_dispatch() -> None:

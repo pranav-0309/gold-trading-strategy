@@ -126,6 +126,42 @@ async def test_max_iters_exhaustion_raises_malformed() -> None:
     assert "tool loop exhausted" in excinfo.value.reason
 
 
+async def test_final_round_forces_answer_without_tools() -> None:
+    """The last round drops ``tools`` so the model must answer."""
+    client, seen = _make_client([_tool_call_msg(CALC_TOOL_NAME, CALC_ARGS), _final_msg()])
+    result = await client.chat_with_tools(
+        "forecast",
+        "system",
+        "user",
+        tools=FORECAST_TOOL_SPECS,
+        execute=CalcToolExecutor().execute,
+        max_iters=2,
+    )
+    assert result.raw == FINAL_JSON
+    first = json.loads(seen[0].content.decode("utf-8"))
+    final = json.loads(seen[1].content.decode("utf-8"))
+    assert first["tool_choice"] == "auto"
+    assert first["tools"] == FORECAST_TOOL_SPECS
+    assert "tool_choice" not in final
+    assert "tools" not in final
+
+
+async def test_single_iter_round_keeps_tools_enabled() -> None:
+    """``max_iters=1`` keeps the legacy single tool-enabled round."""
+    client, seen = _make_client([_final_msg()])
+    await client.chat_with_tools(
+        "forecast",
+        "system",
+        "user",
+        tools=FORECAST_TOOL_SPECS,
+        execute=CalcToolExecutor().execute,
+        max_iters=1,
+    )
+    payload = json.loads(seen[0].content.decode("utf-8"))
+    assert payload["tool_choice"] == "auto"
+    assert payload["tools"] == FORECAST_TOOL_SPECS
+
+
 async def test_executor_exception_becomes_error_string() -> None:
     async def boom(name: str, args: dict[str, Any]) -> str:
         raise RuntimeError("executor down")

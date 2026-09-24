@@ -253,7 +253,7 @@ class OpenRouterClient:
         async with httpx.AsyncClient(
             transport=self._transport, timeout=self._config.openrouter_timeout_s
         ) as http:
-            for _ in range(max_iters):
+            for iteration in range(max_iters):
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -261,16 +261,26 @@ class OpenRouterClient:
                     request_timeout = min(remaining, self._config.openrouter_timeout_s)
                 else:
                     request_timeout = self._config.openrouter_timeout_s
-                payload = {
+                # Reserve the last round for a forced answer: the model gets
+                # ``max_iters - 1`` tool rounds, then one completion with the
+                # ``tools`` key REMOVED so it must emit its JSON instead of
+                # calling tools until the budget runs out (the "tool loop
+                # exhausted" failure). Omitting ``tools`` is the only reliable
+                # force: some gateway models (e.g. deepseek-v4.1-flash) ignore
+                # ``tool_choice="none"`` and keep returning tool calls.
+                # ``max_iters <= 1`` keeps the legacy single tool-enabled round.
+                is_final = max_iters > 1 and iteration == max_iters - 1
+                payload: dict[str, Any] = {
                     "model": resolved_model,
                     "messages": messages,
                     "temperature": self._config.temperature_for(agent),
-                    "tools": tools,
-                    "tool_choice": "auto",
                     "reasoning": {"effort": effort},
                     "reasoning_effort": effort,
                     "thinking": {"type": "enabled"},
                 }
+                if not is_final:
+                    payload["tools"] = tools
+                    payload["tool_choice"] = "auto"
                 response = await self._post_with_retry(
                     http, url, headers, payload, agent, timeout=request_timeout
                 )

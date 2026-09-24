@@ -9,13 +9,15 @@ series on bar-open timestamps (inner join on the XAU spine), and packs a joint
 Gap policy (explicit, tested): DXY gaps (index-CFD session quirks) are
 forward-filled at most ``max_dxy_fill`` consecutive bars from the last seen
 DXY close; a longer run, or a gap with no prior close, aborts the window with
-:class:`~app.forecast.interface.DxyGapError`. The default budget is 8 because
-``USDX.`` halts daily and publishes no M15 bars 22:00–23:45 UTC (8 bars,
-measured 2026-09-23) while gold trades through — a 512-bar context always
-spans one closure, so a smaller budget would abort every window. A run longer
-than the budget (a genuine multi-hour DXY halt) still aborts. Short history
-(< context aligned bars) raises
-:class:`~app.forecast.interface.ShortHistoryError` — never zero-padded.
+:class:`~app.forecast.interface.DxyGapError`. The default budget is 24 because
+``USDX.`` halts daily through the rollover (routinely 8 M15 bars, but 9–12 on
+longer closings and 13 on holiday eves while gold trades through), so a
+512-bar context always spans one closure: the budget must clear every benign
+closure, and 24 sits in the wide, empty band between those (observed max 13)
+and genuine multi-day DXY halts (197–293 bars), which still abort. The
+previous budget of 8 equalled the routine closure exactly, so any longer
+rollover aborted the whole forecast. Short history (< context aligned bars)
+raises :class:`~app.forecast.interface.ShortHistoryError` — never zero-padded.
 
 Input transform (documented, tested): closes → log-returns for model input,
 ``r[0] = 0.0`` and ``r[t] = ln(c[t] / c[t-1])`` for ``t > 0`` (length-preserving
@@ -46,10 +48,15 @@ DEFAULT_MODEL_ID = "google/timesfm-3.0-pytorch"
 DEFAULT_GOLD_SYMBOL = "XAUUSD-VIP"
 DEFAULT_DXY_SYMBOL = "USDX."
 DEFAULT_TIMEFRAME: Timeframe = "M15"
-#: ``USDX.`` halts daily and prints no M15 bars 22:00–23:45 UTC (8 bars) while
-#: gold trades through; a 512-bar context always contains one closure, so the
-#: forward-fill budget must cover it. A longer run still aborts (real halt).
-DEFAULT_MAX_DXY_FILL = 8
+#: ``USDX.`` halts daily and prints no M15 bars through the 22:00–23:45 UTC
+#: rollover (routinely 8 bars, but 9–12 on longer closings and 13 on holiday
+#: eves) while gold trades through, so a 512-bar context always contains one
+#: closure. The budget must clear every benign closure with margin, and 24
+#: sits in the wide, empty band between those (observed max 13) and genuine
+#: multi-day DXY halts (197–293 bars), which still abort. The older budget of
+#: 8 equalled the routine closure exactly, so any longer rollover aborted the
+#: whole forecast.
+DEFAULT_MAX_DXY_FILL = 24
 _DXY_LOOKBACK_SLACK = 8
 
 
