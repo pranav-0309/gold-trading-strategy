@@ -67,7 +67,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from statistics import median
@@ -76,8 +76,13 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from app.agents.fusion import (
+    DEFAULT_FORECASTER_ONLY_THRESHOLD_PCT,
+    forecaster_direction,
+    forecaster_move_pct,
+)
 from app.backtest.adapter import run_cerebro
-from app.backtest.bt_strategy import DecisionRecord
+from app.backtest.bt_strategy import DecisionRecord, sim_close_pnl
 from app.backtest.costs import (
     CostConfig,
     Direction,
@@ -90,19 +95,20 @@ from app.backtest.stats import classify_trade, compute_stats, downsample_curve
 from app.backtest.warmup import required_fetch_start
 from app.broker.base import Bar, SymbolSpec
 from app.db.client import MongoDatabase
-from app.db.models import DEFAULT_RISK_CONFIG
+from app.db.models import DEFAULT_RISK_CONFIG, StrategyMethod
 from app.db.repositories import OhlcRepository
+from app.forecast.interface import ForecastResult
 from app.market.history_backfill import (
     BackfillReport,
     HistoryBackfillService,
     RangeBroker,
 )
 from app.risk.engine import sl_distance_from_atr, tp_distance
-from app.risk.session import BlockedWindow
+from app.risk.session import BlockedWindow, TradingSession
+from app.risk.session import session_for_timestamp as session_for_timestamp
 from app.strategy import indicators
 from app.strategy.params import StrategyParams
 
-TradingSession = Literal["asian", "london", "newyork", "rollover"]
 BacktestTimeframe = Literal["M5", "M15", "H1", "H4"]
 
 DEFAULT_SYMBOL = "XAUUSD-VIP"
@@ -162,6 +168,12 @@ class BacktestParams(BaseModel):
     dateTo: str
     atrPeriod: int = Field(ge=1)
     autoBackfill: bool = True
+    #: Strategy evaluation method (P2-1). Defaults to the legacy baseline so
+    #: runs stored before the selector existed stay valid. ``multi_agent`` and
+    #: ``detector_only`` are the parity baseline; ``forecaster_only`` requires a
+    #: forecast stream; ``fixed_fusion`` runs the deterministic fusion rule with
+    #: proxy seats (P2-3 option 1).
+    method: StrategyMethod = "multi_agent"
 
 
 class BlockedWindowInput(BaseModel):
@@ -189,23 +201,6 @@ def default_gold_spec() -> SymbolSpec:
         volume_step=0.01,
         visible=True,
     )
-
-
-def session_for_timestamp(epoch_ms: int) -> TradingSession:
-    """Map a UTC timestamp to the contract ``TradingSession`` (GMT estimate).
-
-    Rollover 21:00–22:00 GMT is its own session; overnight 22:00–08:00 counts
-    as Asian. Boundaries are estimates for trade labelling, not gate logic.
-    """
-    moment = datetime.fromtimestamp(epoch_ms / 1000, tz=UTC)
-    mins = moment.hour * 60 + moment.minute
-    if 21 * 60 <= mins < 22 * 60:
-        return "rollover"
-    if mins >= 22 * 60 or mins < 8 * 60:
-        return "asian"
-    if mins < 13 * 60:
-        return "london"
-    return "newyork"
 
 
 def _now_ms() -> int:
@@ -264,6 +259,16 @@ class _OpenSim:
     sl_dist: float
     entry_ms: int
     kelly_pct: float | None = None
+    #: Lots still running after any scaled-out leg (``None`` = ``lots``).
+    remaining_lots: float | None = None
+    partial_taken: bool = False
+    #: Net USD already banked by scaled-out legs of this position.
+    banked_partial_pnl: float = 0.0
+
+    @property
+    def open_lots(self) -> float:
+        """Lots still running (``lots`` until a partial scales out)."""
+        return self.lots if self.remaining_lots is None else self.remaining_lots
 
 
 def _as_direction(value: str | None) -> Direction | None:
@@ -289,6 +294,13 @@ class _RunRequest:
     blocked: tuple[BlockedWindow, ...] = ()
     flat_time: str = "21:45"
     bar_delay_s: float = 0.0
+    method: str = "multi_agent"
+    #: Forecast stream keyed by anchor bar-open second (``ForecastResult.max_bar_time``):
+    #: the terminal point-path direction ("long"/"short"/None) the P2-2 decision
+    #: core reads per setup. Empty means "no forecast stream supplied": then
+    #: ``fixed_fusion`` proxies every bar with ``flat`` (non-contradiction holds)
+    #: and ``forecaster_only`` is refused earlier by :meth:`start`.
+    forecast_by_anchor: dict[int, str | None] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -350,12 +362,59 @@ class _ThreadHook:
         self._pending.clear()
 
 
+def _forecast_stream_by_anchor(
+    stream: Sequence[ForecastResult] | None,
+    *,
+    threshold_pct: float = 0.0,
+) -> dict[int, str | None]:
+    """Index a supplied forecast stream by anchor second -> terminal direction.
+
+    Only successful results with a point path and anchor time are indexed.
+    ``threshold_pct`` is the move threshold applied to the terminal move:
+    ``forecaster_only`` passes :data:`DEFAULT_FORECASTER_ONLY_THRESHOLD_PCT`
+    (below-threshold -> ``None``), ``fixed_fusion`` passes 0.0 (sign only, for
+    non-contradiction). Duplicate anchors keep the last result.
+    """
+    if not stream:
+        return {}
+    indexed: dict[int, str | None] = {}
+    for result in stream:
+        if not result.success or result.point is None:
+            continue
+        anchor = int(result.max_bar_time)
+        if anchor <= 0:
+            continue
+        indexed[anchor] = forecaster_direction(
+            forecaster_move_pct(result), threshold_pct=threshold_pct
+        )
+    return indexed
+
+
+def _forecast_direction_at(forecast_by_anchor: Mapping[int, str | None], bar: Bar) -> str | None:
+    """Forecast proxy direction for one M15 bar (lookahead-safe).
+
+    The stream is keyed by anchor bar-open second. The forecast that anchors on
+    bar ``t`` (``max_bar_time == t``) is only known at that bar's close, so it is
+    applied from the *next* bar (``t + 900``) onward; a bar with no earlier
+    anchor resolves to ``None`` (no contradiction). ``None`` here means
+    "non-contradicting" for ``fixed_fusion`` and "no trade" for
+    ``forecaster_only`` — the caller's rule decides.
+    """
+    if not forecast_by_anchor:
+        return None
+    candidates = [anchor for anchor in forecast_by_anchor if anchor < bar.time]
+    if not candidates:
+        return None
+    return forecast_by_anchor[max(candidates)]
+
+
 def _execute_cerebro(
     req: _RunRequest,
     m15: list[Bar],
     h1: list[Bar],
     h4: list[Bar],
     hook: _ThreadHook | None,
+    forecast_directions: tuple[str | None, ...] = (),
 ) -> _SyncResult:
     """Run Cerebro synchronously (always called inside ``asyncio.to_thread``).
 
@@ -363,7 +422,8 @@ def _execute_cerebro(
     and records sizing decisions; the runner derives the books from those
     decisions (see :func:`_simulate`) instead of broker fills. The engine
     itself is driven by :func:`app.backtest.adapter.run_cerebro` — this
-    module holds no Backtrader reference.
+    module holds no Backtrader reference. ``forecast_directions`` is the
+    index-aligned forecast proxy for the P2-2 decision core.
     """
     decisions = run_cerebro(
         m15,
@@ -379,10 +439,27 @@ def _execute_cerebro(
         atr_trail_multiplier=float(req.risk_config.get("atrTrailMultiplier", 2.0)),
         break_even_buffer_points=float(req.risk_config.get("breakEvenBufferPoints", 10.0)),
         trade_enabled=False,
+        method=req.method,
+        forecast_directions=forecast_directions,
         hook=hook,
     )
     consumed = hook.count if hook is not None else len(m15)
     return _SyncResult(decisions=decisions, consumed=consumed)
+
+
+def _forecast_proxy_directions(req: _RunRequest, m15: list[Bar]) -> tuple[str | None, ...]:
+    """Index-aligned forecast directions for ``m15`` (P2-3).
+
+    With a supplied ``forecast_by_anchor`` stream the direction is resolved per
+    bar. Without one the proxy is ``None`` for every bar — the plan's "else
+    neutral (non-contradiction then trivially holds)" — so the deterministic
+    fusion rule is backtested for its consensus/contradiction behaviour without
+    a non-reproducible (and slow) real-TimesFM-per-anchor run. ``forecaster_only``
+    never reaches here without a stream (refused by :meth:`start`).
+    """
+    if req.forecast_by_anchor:
+        return tuple(_forecast_direction_at(req.forecast_by_anchor, bar) for bar in m15)
+    return ()
 
 
 def _atr_at(entry_s: int, m15: list[Bar], sparams: StrategyParams) -> float:
@@ -424,6 +501,30 @@ def _simulate(
     open_pos: _OpenSim | None = None
     for bar in m15:
         decision = by_time.get(bar.time)
+        if open_pos is not None and decision is not None and decision.partial_lots > 0.0:
+            # Scaled-out leg booked by the strategy on this bar. One exit
+            # commission; the entry side is charged once by the final leg.
+            partial_mid = decision.partial_exit_mid
+            if partial_mid is None:
+                at_r = sparams.partial_tp_at_r if sparams.partial_tp_at_r is not None else 1.0
+                partial_mid = (
+                    open_pos.entry_mid + open_pos.sl_dist * at_r
+                    if open_pos.direction == "long"
+                    else open_pos.entry_mid - open_pos.sl_dist * at_r
+                )
+            partial_pnl = sim_close_pnl(
+                open_pos.direction,
+                decision.partial_lots,
+                open_pos.entry_mid,
+                partial_mid,
+                costs,
+                spec,
+                commission_sides=1.0,
+            )
+            realized += partial_pnl
+            open_pos.banked_partial_pnl += partial_pnl
+            open_pos.remaining_lots = open_pos.open_lots - decision.partial_lots
+            open_pos.partial_taken = True
         if (
             open_pos is not None
             and decision is not None
@@ -461,11 +562,21 @@ def _simulate(
             else:
                 stop = open_pos.entry_mid + open_pos.sl_dist
                 target = open_pos.entry_mid - tp_distance(open_pos.sl_dist, risk_config)
-            notional = open_pos.lots * spec.contract_size
+            final_lots = open_pos.open_lots
+            final_notional = final_lots * spec.contract_size
+            # MFE/MAE stay on the ORIGINAL entry size over the full
+            # entry→final-exit window (unchanged semantics; a partial does not
+            # rescale the reported excursion).
+            excursion_notional = open_pos.lots * spec.contract_size
             gross = exit_fill - entry_fill
             if open_pos.direction == "short":
                 gross = -gross
-            pnl_net = gross * notional - 2 * commission
+            # The final leg carries entry + exit commission (2 sides); any
+            # banked partial leg already paid its own exit side.
+            pnl_net = gross * final_notional - 2 * commission
+            total_pnl = pnl_net + open_pos.banked_partial_pnl
+            # rMultiple/direction/lots are always on the ORIGINAL risk basis
+            # (full entry size and stop distance), so a partial never rescales R.
             risk_usd = open_pos.lots * open_pos.sl_dist * spec.contract_size
             window = [b for b in m15 if open_pos.entry_ms // 1000 <= b.time <= bar.time]
             if window:
@@ -475,7 +586,7 @@ def _simulate(
                 else:
                     mfe = max(0.0, open_pos.entry_mid - min(b.low for b in window))
                     mae = max(0.0, max(b.high for b in window) - open_pos.entry_mid)
-                mfe, mae = mfe * notional, mae * notional
+                mfe, mae = mfe * excursion_notional, mae * excursion_notional
             else:
                 mfe, mae = 0.0, 0.0
             trades.append(
@@ -483,15 +594,15 @@ def _simulate(
                     "id": uuid4().hex,
                     "direction": open_pos.direction,
                     "lots": open_pos.lots,
-                "entry": entry_fill,
-                "exit": exit_fill,
-                "sl": stop,
-                "tp": target,
+                    "entry": entry_fill,
+                    "exit": exit_fill,
+                    "sl": stop,
+                    "tp": target,
                     "openedAt": open_pos.entry_ms,
                     "closedAt": bar.time * 1000,
-                    "pnl": pnl_net,
-                    "rMultiple": pnl_net / risk_usd if risk_usd > 0 else 0.0,
-                    "outcome": classify_trade(pnl_net, round_trip_usd_cost(open_pos.lots, costs)),
+                    "pnl": total_pnl,
+                    "rMultiple": total_pnl / risk_usd if risk_usd > 0 else 0.0,
+                    "outcome": classify_trade(total_pnl, round_trip_usd_cost(open_pos.lots, costs)),
                     "session": session_for_timestamp(open_pos.entry_ms),
                     "mfe": mfe,
                     "mae": mae,
@@ -528,7 +639,7 @@ def _simulate(
             diff = bar.close - open_pos.entry_mid
             if open_pos.direction == "short":
                 diff = -diff
-            unreal = diff * open_pos.lots * spec.contract_size
+            unreal = diff * open_pos.open_lots * spec.contract_size
         equity_values.append(equity + realized + unreal)
     return trades, equity_values
 
@@ -637,13 +748,18 @@ class BacktestRunner:
         risk_overrides: dict[str, Any] | None = None,
         strategy_params: StrategyParams | None = None,
         bar_delay_s: float = 0.0,
+        forecast_stream: Sequence[ForecastResult] | None = None,
     ) -> str:
         """Validate, persist the ``queued`` run, and launch its worker. Returns the run id.
 
         ``BacktestParams`` fields are the contract verbatim; ``atrPeriod``
         flows into the ``StrategyParams`` sidecar unless ``strategy_params``
         is passed explicitly. ``bar_delay_s`` paces the run per bar (a
-        cooperative-cancellation and test aid).
+        cooperative-cancellation and test aid). ``forecast_stream`` supplies
+        the TimesFM forecasts the P2-2 decision core reads for
+        ``forecaster_only`` (required) and ``fixed_fusion`` (optional proxy);
+        without one ``fixed_fusion`` proxies every bar as neutral (the plan's
+        P2-3 fallback) and ``forecaster_only`` is refused.
         """
         if isinstance(params, BacktestParams):
             validated = params
@@ -660,6 +776,38 @@ class BacktestRunner:
                 f"(biasTimeframe={validated.biasTimeframe!r}, "
                 f"entryTimeframe={validated.entryTimeframe!r}): "
                 "only biasTimeframe='H4' with entryTimeframe='M15' is supported"
+            )
+        # P2-2: every method now has an engine branch. ``multi_agent`` and
+        # ``detector_only`` are the legacy engine (detector direction IS the
+        # trade; parity baseline). ``fixed_fusion`` runs the deterministic fusion
+        # rule with proxy seats; ``forecaster_only`` drives the direction from a
+        # forecast stream. Genuinely unknown values are still refused loudly.
+        if validated.method not in (
+            "multi_agent",
+            "detector_only",
+            "forecaster_only",
+            "fixed_fusion",
+        ):
+            raise BacktestValidationError(
+                f"unknown strategy method {validated.method!r}; supported methods: "
+                "'multi_agent', 'detector_only', 'forecaster_only', 'fixed_fusion'"
+            )
+        forecast_by_anchor = _forecast_stream_by_anchor(
+            forecast_stream,
+            threshold_pct=(
+                DEFAULT_FORECASTER_ONLY_THRESHOLD_PCT
+                if validated.method == "forecaster_only"
+                else 0.0
+            ),
+        )
+        if validated.method == "forecaster_only" and not forecast_by_anchor:
+            # Method B's engine branch only exists with a forecast stream. The
+            # P1-1 harness (``scripts/evaluate_forecast.py``) is the honest tool
+            # for a real Method B backtest; faking the stream here would be
+            # dishonest, and running TimesFM per bar in this engine is not wired.
+            raise BacktestValidationError(
+                "forecaster_only backtests require a forecast stream; use "
+                "scripts/evaluate_forecast.py"
             )
         if equity <= 0:
             raise BacktestValidationError(f"equity must be > 0, got {equity}")
@@ -731,6 +879,22 @@ class BacktestRunner:
                 "atrPeriod": resolved_sparams.atr_period,
                 "atrSlMultiplier": resolved_sparams.atr_sl_multiplier,
                 "riskReward": resolved_sparams.risk_reward,
+                "breakEvenAtR": resolved_sparams.break_even_at_r,
+                "partialTpFraction": resolved_sparams.partial_tp_fraction,
+                "partialTpAtR": resolved_sparams.partial_tp_at_r,
+                # P3-3 long-book / session-honesty knobs (additive provenance;
+                # defaults are behaviour-preserving).
+                "allowLongs": resolved_sparams.allow_longs,
+                "blockedHoursUtc": list(resolved_sparams.blocked_hours_utc),
+                "sessionRsiBands": [
+                    {
+                        "session": band.session,
+                        "side": band.side,
+                        "min": band.min,
+                        "max": band.max,
+                    }
+                    for band in resolved_sparams.session_rsi_bands
+                ],
             },
             costs={
                 "spreadUsd": resolved_costs.spread_usd,
@@ -758,9 +922,35 @@ class BacktestRunner:
             blocked=tuple(blocked),
             flat_time=flat_time,
             bar_delay_s=bar_delay_s,
+            method=validated.method,
+            forecast_by_anchor=forecast_by_anchor,
         )
         self._tasks[run_id] = asyncio.create_task(self._execute(req, validated))
         return run_id
+
+    async def _record_provenance(
+        self,
+        req: _RunRequest,
+        provenance: dict[str, Any],
+    ) -> None:
+        """Stamp the run's method + decision-core provenance (P2-1/P2-2).
+
+        Every provenance write funnels through here so the method (and the
+        fixed-fusion proxy semantics) survive partial-progress overwrites (the
+        backfill phase writes a partial provenance dict before the final one).
+        """
+        if req.method == "fixed_fusion":
+            forecast_proxy = "stream" if req.forecast_by_anchor else "none"
+            provenance = {
+                "decision_core": "fixed_fusion",
+                "fusion_proxies": {
+                    "technical": "detector-bias",
+                    "macro": "calendar-gate",
+                    "forecast": forecast_proxy,
+                },
+                **provenance,
+            }
+        await self._runs.set_provenance(req.run_id, {"method": req.method, **provenance})
 
     async def get(self, run_id: str) -> dict[str, Any]:
         """Return the full contract-shaped run; raises :class:`BacktestNotFoundError`."""
@@ -890,8 +1080,8 @@ class BacktestRunner:
             scaled = 0.15 * min(1.0, max(0.0, frac))
             progress["value"] = scaled
             await self._runs.update_progress(req.run_id, scaled)
-            await self._runs.set_provenance(
-                req.run_id,
+            await self._record_provenance(
+                req,
                 {"phase": "backfill", "timeframe": tf, "done": done, "total": total},
             )
 
@@ -929,8 +1119,8 @@ class BacktestRunner:
                     return
             fetch_from = required_fetch_start(start_s, req.strategy_params)
             bars = await self._load_bars(req.symbol, start_s, end_s, req.strategy_params)
-            await self._runs.set_provenance(
-                req.run_id,
+            await self._record_provenance(
+                req,
                 self._provenance(
                     req.symbol,
                     bars,
@@ -973,8 +1163,17 @@ class BacktestRunner:
                 bar_delay_s=req.bar_delay_s,
             )
             try:
+                forecast_directions = await asyncio.to_thread(
+                    _forecast_proxy_directions, req, eval_bars.m15
+                )
                 result = await asyncio.to_thread(
-                    _execute_cerebro, req, eval_bars.m15, eval_bars.h1, eval_bars.h4, hook
+                    _execute_cerebro,
+                    req,
+                    eval_bars.m15,
+                    eval_bars.h1,
+                    eval_bars.h4,
+                    hook,
+                    forecast_directions,
                 )
             except _CancelRun:
                 await hook.drain()
@@ -1034,9 +1233,7 @@ class BacktestRunner:
             trades=trades,
         )
 
-    async def _persist_cancelled(
-        self, req: _RunRequest, consumed: int, bars: _SeededBars
-    ) -> None:
+    async def _persist_cancelled(self, req: _RunRequest, consumed: int, bars: _SeededBars) -> None:
         """Persist a cancelled run with partial progress, curves, and trades.
 
         Re-runs the consumed prefix through the same code path (no cancel
@@ -1052,8 +1249,17 @@ class BacktestRunner:
             prefix_h1 = [b for b in bars.h1 if b.time <= cutoff]
             prefix_h4 = [b for b in bars.h4 if b.time <= cutoff]
             if prefix_h1 and prefix_h4:
+                forecast_directions = await asyncio.to_thread(
+                    _forecast_proxy_directions, req, prefix_m15
+                )
                 partial = await asyncio.to_thread(
-                    _execute_cerebro, req, prefix_m15, prefix_h1, prefix_h4, None
+                    _execute_cerebro,
+                    req,
+                    prefix_m15,
+                    prefix_h1,
+                    prefix_h4,
+                    None,
+                    forecast_directions,
                 )
                 trades, equity_values = _simulate(
                     partial.decisions,

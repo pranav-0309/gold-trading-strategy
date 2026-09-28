@@ -27,6 +27,7 @@ from app.broker.base import (
 from app.broker.fake import FakeBroker, make_spec
 from app.broker.symbols import SymbolMap, SymbolRegistry
 from app.db.models import DEFAULT_RISK_CONFIG
+from app.forecast.interface import ForecastResult
 from app.live.equity import EquityEngine
 from app.live.lifecycle import CycleResult
 from app.live.orders import GateSnapshot, OrderOutcome, OrderProposal
@@ -35,6 +36,7 @@ from app.live.scheduler import (
     InMemoryLoopMarker,
     LiveScheduler,
     SchedulerConfig,
+    build_detector_proposal,
     make_orders_trade_fn,
 )
 from app.risk.session import BlockedWindow
@@ -237,6 +239,8 @@ def _make(
     config: SchedulerConfig | None = None,
     stored_bars_fn: Callable[[Timeframe], Sequence[Bar]] | None = None,
     on_parity_mismatch: Callable[[ParityResult], Awaitable[None]] | None = None,
+    method_fn: Callable[[], str] | None = None,
+    forecast_fn: Callable[..., Awaitable[ForecastResult]] | None = None,
 ) -> tuple[LiveScheduler, InMemoryLoopMarker, StubLifecycle]:
     marker = InMemoryLoopMarker()
     lifecycle = StubLifecycle(events)
@@ -260,6 +264,8 @@ def _make(
         sleep=_no_sleep,
         stored_bars_fn=stored_bars_fn,
         on_parity_mismatch=on_parity_mismatch,
+        method_fn=method_fn,
+        forecast_fn=forecast_fn,
     )
     return scheduler, marker, lifecycle
 
@@ -828,7 +834,12 @@ async def test_run_cycle_stamps_active_tickets() -> None:
     _seed_rates(broker)
     summary = StubSummary(outcome="pass", reason="why-pass")
     scheduler, marker, _ = _make(
-        broker, events, detector_result=_setup_result(), pipeline_result=summary
+        broker,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=summary,
+        # Two managed tickets here are about heartbeat stamping, not the cap.
+        config=SchedulerConfig(stagger_s=0, max_open_positions=3),
     )
     await scheduler.run_cycle(active_tickets=["T-1", "T-2"])
     assert marker.heartbeats[0].active_tickets == ("T-1", "T-2")
@@ -1012,3 +1023,596 @@ async def test_cold_start_seeds_full_window_from_first_poll() -> None:
     await scheduler.run_cycle()
     # Every retained window saturates at window_bars on the first scan.
     assert seen == {"h4": 200, "h1": 200, "m15": 200}
+
+
+# ---------------------------------------------------------------------------
+# P0-4: per-symbol position cap + per-setup dedup across restarts
+# ---------------------------------------------------------------------------
+
+
+def _fill_outcome(ticket: int = 777) -> OrderOutcome:
+    return OrderOutcome(
+        status="filled",
+        setup_id="setup-1",
+        run_id="run-1",
+        ticket=ticket,
+        reason=None,
+        gate=None,
+        attempts=1,
+        comment="live-setup-1",
+    )
+
+
+def _reject_outcome() -> OrderOutcome:
+    return OrderOutcome(
+        status="rejected",
+        setup_id="setup-1",
+        run_id="run-1",
+        ticket=None,
+        reason="rejected",
+        gate=None,
+        attempts=1,
+        comment="live-setup-1",
+    )
+
+
+def _trade_proposal_summary() -> StubSummary:
+    return StubSummary(
+        outcome="trade",
+        run_id="run-9",
+        proposal={
+            "direction": "long",
+            "entry": ENTRY + 1,
+            "sl": ENTRY + 1 - 5.0,
+            "tp": ENTRY + 1 + 10.0,
+            "lots": 0.01,
+        },
+    )
+
+
+def _forecast_result(point_last: float, last_close: float = ENTRY) -> ForecastResult:
+    """Minimal successful ForecastResult with a single terminal point."""
+    point = tuple([last_close - 0.5, point_last])
+    return ForecastResult(
+        success=True,
+        model_id="timesfm-stub",
+        timeframe="M15",
+        symbol_gold=GOLD,
+        symbol_dxy="USDX.",
+        context_bars=32,
+        horizon_bars=2,
+        quantile_levels=(0.1, 0.5, 0.9),
+        max_bar_time=1_700_000_900,
+        last_closes=(last_close, 100.0),
+        point=(point, (100.0, 100.0)),
+    )
+
+
+# --- P2-2 forecaster_only ----------------------------------------------------
+
+
+async def test_forecaster_only_trades_on_threshold_matching_setup() -> None:
+    """A terminal move clearing the threshold in the setup direction trades.
+
+    The setup is ``long``; a terminal point well above +X% yields a ``long``
+    forecast, so the proposal is built with no LLM call. The pipeline must
+    never run — cost is zero.
+    """
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    seen: list[OrderProposal] = []
+    forecast_calls = {"n": 0}
+
+    async def _forecast(*args: Any, **kwargs: Any) -> ForecastResult:
+        forecast_calls["n"] += 1
+        return _forecast_result(point_last=ENTRY + 5.0)  # ~0.19% ≫ 0.075%
+
+    async def _trade(proposal: OrderProposal, current_price: float) -> OrderOutcome:
+        events.append("trade")
+        seen.append(proposal)
+        return _fill_outcome()
+
+    marker = InMemoryLoopMarker()
+    scheduler = LiveScheduler(
+        broker=broker,
+        marker=marker,
+        lifecycle=StubLifecycle(events),
+        run_pipeline=_pipeline_stub(events, StubSummary()),  # type: ignore[arg-type]
+        trade_fn=_trade,
+        config=SchedulerConfig(stagger_s=0),
+        detector=_detector_stub(events, _setup_result()),
+        paused_fn=lambda: False,
+        now_fn=lambda: NOW,
+        calendar_fn=lambda: (),
+        gate_probe_fn=lambda: (False, None),
+        tick_fn=lambda: (ENTRY, ENTRY),
+        sleep=_no_sleep,
+        method_fn=lambda: "forecaster_only",
+        forecast_fn=_forecast,
+    )
+    report = await scheduler.run_cycle()
+    assert "pipeline" not in events  # zero LLM spend
+    assert "trade" in events
+    assert forecast_calls["n"] == 1
+    assert [record.reason for record in report.decisions] == ["superseded", "trade-filled"]
+    (proposal,) = seen
+    assert proposal.method == "forecaster_only"
+    assert proposal.direction == "long"
+
+
+async def test_forecaster_only_passes_when_below_threshold() -> None:
+    """A sub-threshold terminal move is a ``forecaster-pass`` skip, no trade."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+
+    async def _forecast(*args: Any, **kwargs: Any) -> ForecastResult:
+        return _forecast_result(point_last=ENTRY + 0.01)  # ~0.0004% < 0.075%
+
+    scheduler = LiveScheduler(
+        broker=broker,
+        marker=InMemoryLoopMarker(),
+        lifecycle=StubLifecycle(events),
+        run_pipeline=_pipeline_stub(events, StubSummary()),  # type: ignore[arg-type]
+        trade_fn=_trade_stub(events, _fill_outcome()),
+        config=SchedulerConfig(stagger_s=0),
+        detector=_detector_stub(events, _setup_result()),
+        paused_fn=lambda: False,
+        now_fn=lambda: NOW,
+        calendar_fn=lambda: (),
+        gate_probe_fn=lambda: (False, None),
+        tick_fn=lambda: (ENTRY, ENTRY),
+        sleep=_no_sleep,
+        method_fn=lambda: "forecaster_only",
+        forecast_fn=_forecast,
+    )
+    report = await scheduler.run_cycle()
+    assert "pipeline" not in events and "trade" not in events
+    assert [record.reason for record in report.decisions] == ["superseded", "forecaster-pass"]
+
+
+async def test_forecaster_only_contradiction_passes() -> None:
+    """A threshold-clearing forecast against the setup direction is skipped."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+
+    async def _forecast(*args: Any, **kwargs: Any) -> ForecastResult:
+        return _forecast_result(point_last=ENTRY - 5.0)  # short vs long setup
+
+    scheduler = LiveScheduler(
+        broker=broker,
+        marker=InMemoryLoopMarker(),
+        lifecycle=StubLifecycle(events),
+        run_pipeline=_pipeline_stub(events, StubSummary()),  # type: ignore[arg-type]
+        trade_fn=_trade_stub(events, _fill_outcome()),
+        config=SchedulerConfig(stagger_s=0),
+        detector=_detector_stub(events, _setup_result()),
+        paused_fn=lambda: False,
+        now_fn=lambda: NOW,
+        calendar_fn=lambda: (),
+        gate_probe_fn=lambda: (False, None),
+        tick_fn=lambda: (ENTRY, ENTRY),
+        sleep=_no_sleep,
+        method_fn=lambda: "forecaster_only",
+        forecast_fn=_forecast,
+    )
+    report = await scheduler.run_cycle()
+    assert "trade" not in events
+    assert [record.reason for record in report.decisions] == [
+        "superseded",
+        "forecaster-contradiction",
+    ]
+
+
+async def test_forecaster_only_fails_closed_on_forecast_error() -> None:
+    """A raising forecast is a skip, never a trade (fail-closed)."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+
+    async def _forecast(*args: Any, **kwargs: Any) -> ForecastResult:
+        raise RuntimeError("timesfm down")
+
+    scheduler = LiveScheduler(
+        broker=broker,
+        marker=InMemoryLoopMarker(),
+        lifecycle=StubLifecycle(events),
+        run_pipeline=_pipeline_stub(events, StubSummary()),  # type: ignore[arg-type]
+        trade_fn=_trade_stub(events, _fill_outcome()),
+        config=SchedulerConfig(stagger_s=0),
+        detector=_detector_stub(events, _setup_result()),
+        paused_fn=lambda: False,
+        now_fn=lambda: NOW,
+        calendar_fn=lambda: (),
+        gate_probe_fn=lambda: (False, None),
+        tick_fn=lambda: (ENTRY, ENTRY),
+        sleep=_no_sleep,
+        method_fn=lambda: "forecaster_only",
+        forecast_fn=_forecast,
+    )
+    report = await scheduler.run_cycle()
+    assert "trade" not in events
+    assert [record.reason for record in report.decisions] == [
+        "superseded",
+        "forecaster-failed",
+    ]
+
+
+async def test_forecaster_only_without_forecast_fn_is_a_skip() -> None:
+    """No injected forecast_fn → a named skip, never a crash/trade."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, _, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        method_fn=lambda: "forecaster_only",
+    )
+    report = await scheduler.run_cycle()
+    assert [record.reason for record in report.decisions] == [
+        "superseded",
+        "forecaster-unavailable",
+    ]
+
+
+async def test_forecaster_only_named_failure_is_fail_closed() -> None:
+    """A ``success=False`` ForecastResult never trades (fail-closed)."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    failed = ForecastResult(
+        success=False,
+        model_id="timesfm-stub",
+        timeframe="M15",
+        symbol_gold=GOLD,
+        symbol_dxy="USDX.",
+        context_bars=32,
+        horizon_bars=2,
+        error_code="short-history",
+    )
+
+    async def _forecast(*args: Any, **kwargs: Any) -> ForecastResult:
+        return failed
+
+    scheduler = LiveScheduler(
+        broker=broker,
+        marker=InMemoryLoopMarker(),
+        lifecycle=StubLifecycle(events),
+        run_pipeline=_pipeline_stub(events, StubSummary()),  # type: ignore[arg-type]
+        trade_fn=_trade_stub(events, _fill_outcome()),
+        config=SchedulerConfig(stagger_s=0),
+        detector=_detector_stub(events, _setup_result()),
+        paused_fn=lambda: False,
+        now_fn=lambda: NOW,
+        calendar_fn=lambda: (),
+        gate_probe_fn=lambda: (False, None),
+        tick_fn=lambda: (ENTRY, ENTRY),
+        sleep=_no_sleep,
+        method_fn=lambda: "forecaster_only",
+        forecast_fn=_forecast,
+    )
+    report = await scheduler.run_cycle()
+    assert "trade" not in events
+    assert [record.reason for record in report.decisions] == ["superseded", "forecaster-failed"]
+
+
+
+
+def test_precheck_position_cap_blocks_at_cap_and_passes_below() -> None:
+    """A global open-ticket cap: at/over the cap skips, below it proceeds."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, _, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        config=SchedulerConfig(stagger_s=0, max_open_positions=1),
+    )
+    now = NOW
+    assert scheduler._precheck(now=now, paused=False, windows=(), active_tickets=[]) is None
+    tripped = scheduler._precheck(now=now, paused=False, windows=(), active_tickets=["T-1"])
+    assert tripped == ("position-cap", "position-cap", "1 open >= cap 1")
+    # A configured cap of 2 admits one ticket but blocks two.
+    scheduler._config = SchedulerConfig(stagger_s=0, max_open_positions=2)
+    assert scheduler._precheck(now=now, paused=False, windows=(), active_tickets=["T-1"]) is None
+    assert scheduler._precheck(
+        now=now, paused=False, windows=(), active_tickets=["T-1", "T-2"]
+    ) == ("position-cap", "position-cap", "2 open >= cap 2")
+
+
+async def test_position_cap_skips_scan_before_pipeline() -> None:
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, marker, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_fill_outcome(),
+        config=SchedulerConfig(stagger_s=0, max_open_positions=1),
+    )
+    report = await scheduler.run_cycle(active_tickets=["T-1"])
+    assert "detector" in events  # detector-first: the pre-check follows it
+    assert "pipeline" not in events  # cap blocks the spend
+    assert "trade" not in events
+    assert [record.reason for record in report.decisions] == [
+        "superseded",
+        "position-cap",
+    ]
+    cap_record = report.decisions[-1]
+    assert cap_record.gate == "position-cap"
+    assert "cap 1" in (cap_record.detail or "")
+    assert scheduler.status().skip_counts["position-cap"] == 1
+    assert marker.skip_count == 2  # superseded + position-cap
+
+
+def test_precheck_tickets_unavailable_fails_cap_closed() -> None:
+    """Review F2: an unreadable managed-ticket list must skip, not look empty."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, _, _ = _make(broker, events, config=SchedulerConfig(stagger_s=0))
+    now = NOW
+    # Unknown open set → fail closed even though ``active_tickets`` is empty.
+    tripped = scheduler._precheck(
+        now=now, paused=False, windows=(), active_tickets=[], tickets_unavailable=True
+    )
+    assert tripped is not None
+    assert tripped[0] == "tickets-unavailable"
+    assert tripped[1] == "position-cap"
+    # A normal (readable) empty list still proceeds.
+    assert (
+        scheduler._precheck(
+            now=now, paused=False, windows=(), active_tickets=[], tickets_unavailable=False
+        )
+        is None
+    )
+
+
+def test_detector_proposal_uses_live_risk_config_sl_tp_spine() -> None:
+    """Review F4: detector_only SL/TP follow the operator RiskConfig, not defaults."""
+    from app.db.models import DEFAULT_RISK_CONFIG
+
+    params = StrategyParams()  # defaults 1.5 / 2.0
+    overridden = DEFAULT_RISK_CONFIG.model_copy(update={"atrSlMultiplier": 3.0, "riskReward": 1.0})
+    setup = _setup_result().setup
+    assert setup is not None
+
+    proposal = build_detector_proposal(
+        symbol="XAUUSD-VIP",
+        setup_id="M15@1",
+        run_id="r1",
+        setup=setup,
+        params=params,
+        risk_config=overridden,
+    )
+    assert proposal is not None
+    expected_sl = setup.atr_at_trigger * 3.0
+    assert abs(proposal.entry - proposal.sl) == pytest.approx(expected_sl)
+    # TP = SL * riskReward(1.0), not SL * StrategyParams 2.0.
+    assert abs(proposal.tp - proposal.entry) == pytest.approx(expected_sl)
+
+    # No risk config → StrategyParams defaults (1.5) preserved.
+    default_proposal = build_detector_proposal(
+        symbol="XAUUSD-VIP",
+        setup_id="M15@1",
+        run_id="r1",
+        setup=setup,
+        params=params,
+    )
+    assert default_proposal is not None
+    assert abs(default_proposal.entry - default_proposal.sl) == pytest.approx(
+        setup.atr_at_trigger * 1.5
+    )
+
+
+async def test_duplicate_setup_skipped_before_pipeline() -> None:
+    """A setup already traded (persisted marker) never re-runs the pipeline."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, marker, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_fill_outcome(),
+    )
+    # The latest M15 close is the scanned setup id; pre-mark it as traded.
+    setup_id = f"M15@{(1_700_000_000 + _M15_STEP) * 1000}"
+    marker.lastTradedSetupId = setup_id  # noqa: N815
+    report = await scheduler.run_cycle()
+    assert "pipeline" not in events  # deduped before any spend
+    assert "trade" not in events
+    assert [record.reason for record in report.decisions] == [
+        "superseded",
+        "setup-duplicate",
+    ]
+    dup = report.decisions[-1]
+    assert dup.setup_id == setup_id
+    assert dup.gate == "setup-dedup"
+    assert scheduler.status().skip_counts["setup-duplicate"] == 1
+    assert marker.skip_count == 2
+
+
+async def test_detector_only_skips_pipeline_and_still_trades() -> None:
+    """P2-1: ``detector_only`` never calls the LLM pipeline but still proposes.
+
+    The detector setup is the entry; the proposal is built from it (ATR SL /
+    RR TP) and flows through the injected trade fn with the method tagged.
+    """
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    seen: list[OrderProposal] = []
+
+    async def _trade(proposal: OrderProposal, current_price: float) -> OrderOutcome:
+        events.append("trade")
+        seen.append(proposal)
+        return _fill_outcome()
+
+    marker = InMemoryLoopMarker()
+    lifecycle = StubLifecycle(events)
+    scheduler = LiveScheduler(
+        broker=broker,
+        marker=marker,
+        lifecycle=lifecycle,
+        run_pipeline=_pipeline_stub(events, StubSummary()),  # type: ignore[arg-type]
+        trade_fn=_trade,
+        config=SchedulerConfig(stagger_s=0),
+        detector=_detector_stub(events, _setup_result()),
+        paused_fn=lambda: False,
+        now_fn=lambda: NOW,
+        calendar_fn=lambda: (),
+        gate_probe_fn=lambda: (False, None),
+        tick_fn=lambda: (ENTRY, ENTRY),
+        sleep=_no_sleep,
+        method_fn=lambda: "detector_only",
+    )
+    report = await scheduler.run_cycle()
+    assert "pipeline" not in events  # no LLM spend for detector_only
+    assert "trade" in events
+    assert [record.reason for record in report.decisions] == ["superseded", "trade-filled"]
+    (proposal,) = seen
+    assert proposal.method == "detector_only"
+    assert proposal.direction == "long"
+    assert proposal.entry == ENTRY
+    assert proposal.sl < proposal.entry < proposal.tp
+
+
+async def test_multi_agent_still_calls_the_pipeline() -> None:
+    """The legacy default routing is unchanged: the pipeline runs."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, _, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_fill_outcome(),
+        method_fn=lambda: "multi_agent",
+    )
+    await scheduler.run_cycle()
+    assert "pipeline" in events
+    assert "trade" in events
+
+
+async def test_default_method_is_multi_agent_when_unwired() -> None:
+    """No ``method_fn`` wired → the legacy baseline, pipeline still runs."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, _, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_fill_outcome(),
+    )
+    assert scheduler._method_fn() == "multi_agent"
+    await scheduler.run_cycle()
+    assert "pipeline" in events
+
+
+async def test_duplicate_marker_honored_after_restart() -> None:
+    """A marker persisted before a "restart" dedups the re-promoted setup.
+
+    Simulates the RC-3 mechanism: a fresh ``LiveScheduler`` (cold ``BarTracker``)
+    re-promotes the newest closed bar on its first poll; the persisted marker
+    from the previous process must suppress the duplicate pipeline/order.
+    """
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    # Process 1: fill a setup, which persists the marker.
+    first, first_marker, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_fill_outcome(),
+    )
+    await first.run_cycle()
+    assert "trade-filled" in [record.reason for record in first.records]
+    assert first_marker.lastTradedSetupId is not None
+
+    # Process 2: a brand-new scheduler (cold BarTracker) sees the same close.
+    # The marker is the persistence seam: carry the stored id across the
+    # "restart" exactly as the DB doc would.
+    events.clear()
+    second, second_marker, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_fill_outcome(),
+    )
+    second_marker.lastTradedSetupId = first_marker.lastTradedSetupId  # noqa: N815
+    report = await second.run_cycle()
+    assert "pipeline" not in events  # the pre-restart marker suppressed it
+    assert [record.reason for record in report.decisions] == [
+        "superseded",
+        "setup-duplicate",
+    ]
+
+
+async def test_fill_records_setup_marker_but_rejection_does_not() -> None:
+    """Only a real fill dedups the setup; rejected/failed stays viable."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, marker, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_fill_outcome(ticket=4242),
+    )
+    await scheduler.run_cycle()
+    assert scheduler.records[-1].reason == "trade-filled"
+    assert marker.lastTradedSetupId == f"M15@{(1_700_000_000 + _M15_STEP) * 1000}"  # noqa: N815
+    assert marker.lastTradedAtMs == int(NOW.timestamp() * 1000)  # noqa: N815
+
+    # A rejected outcome must not set the marker.
+    events.clear()
+    broker2 = RecordingBroker()
+    _seed_rates(broker2)
+    rejected, rejected_marker, _ = _make(
+        broker2,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_reject_outcome(),
+    )
+    await rejected.run_cycle()
+    assert rejected.records[-1].reason == "order-rejected"
+    assert rejected_marker.lastTradedSetupId is None  # noqa: N815
+    assert rejected_marker.lastTradedAtMs == 0  # noqa: N815
+
+
+async def test_dedup_read_failure_does_not_stall_the_loop() -> None:
+    """A marker whose read raises degrades to "not a duplicate", never a crash."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    summary = StubSummary(outcome="pass", reason="why-pass")
+    scheduler, marker, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=summary,
+    )
+
+    async def _raising_get() -> object:
+        raise RuntimeError("mongo down")
+
+    marker.get = _raising_get  # type: ignore[method-assign]
+    report = await scheduler.run_cycle()
+    assert "pipeline" in events  # fail-open: the scan still spends
+    assert [record.reason for record in report.decisions] == ["superseded", "pass"]

@@ -17,9 +17,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 
 ROLLOVER_START_MIN = 21 * 60
 ROLLOVER_END_MIN = 22 * 60
+
+TradingSession = Literal["asian", "london", "newyork", "rollover"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +50,23 @@ def is_rollover(ts: datetime) -> bool:
     t = _as_utc(ts)
     secs = t.hour * 3600 + t.minute * 60 + t.second
     return 21 * 3600 <= secs <= 22 * 3600
+
+
+def session_for_timestamp(epoch_ms: int) -> TradingSession:
+    """Map a UTC timestamp to the contract ``TradingSession`` (GMT estimate).
+
+    Rollover 21:00–22:00 GMT is its own session; overnight 22:00–08:00 counts
+    as Asian. Boundaries are estimates for trade labelling, not gate logic.
+    """
+    moment = datetime.fromtimestamp(epoch_ms / 1000, tz=UTC)
+    mins = moment.hour * 60 + moment.minute
+    if 21 * 60 <= mins < 22 * 60:
+        return "rollover"
+    if mins >= 22 * 60 or mins < 8 * 60:
+        return "asian"
+    if mins < 13 * 60:
+        return "london"
+    return "newyork"
 
 
 def is_weekend_closed(
@@ -96,8 +116,10 @@ def should_flatten(ts: datetime, *, flat_time: str = "21:45") -> bool:
 
 __all__ = [
     "BlockedWindow",
+    "TradingSession",
     "entry_allowed",
     "is_rollover",
     "is_weekend_closed",
+    "session_for_timestamp",
     "should_flatten",
 ]

@@ -24,6 +24,7 @@ const PARAM_LABELS: Record<string, string> = {
   trailingStopEnabled: 'Trailing stop',
   atrPeriod: 'ATR period',
   maxPositionPct: 'Max position',
+  strategyMethod: 'Strategy method',
 }
 
 function formatTs(ms: number): string {

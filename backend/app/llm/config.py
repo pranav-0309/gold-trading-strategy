@@ -19,12 +19,22 @@ DEFAULT_MODEL = "zai/glm-5.3-flash"
 AI_GATEWAY_BASE_URL = "https://ai-gateway.vercel.sh/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_TIMEOUT_S = 60.0
-PROMPT_VERSION = "phase4-v1"
+PROMPT_VERSION = "phase4-v2"
 
-# Rough Sonnet-class estimates, USD per 1K tokens. Labelled estimates until
-# measured against OpenRouter invoices (plan §9, step 4).
-PRICE_PER_1K_PROMPT_USD = 0.003
-PRICE_PER_1K_COMPLETION_USD = 0.015
+# USD per 1K tokens, calibrated 2026-09-27 against gateway-actual costs rather
+# than Sonnet-class guesses. Basis: the 91 ``llm_usage`` rows in Mongo
+# (``gold_trading``, ``costSource="gateway"``) that carry both ``costUsd`` and
+# token counts. A two-variable least-squares fit of
+# ``cost = promptTokens/1K * rp + completionTokens/1K * rc`` over the 50
+# default-model (``zai/glm-5.3-flash``) calls reproduces their summed cost
+# exactly (0.012970 USD) at rp=0.00015, rc=0.00050 (i.e. ~$0.15/M prompt and
+# ~$0.50/M completion). The previous flat Sonnet estimate (0.003/0.015) was
+# ~10-25x too high for the current models (post-mortem: ~$0.0068/run actual vs
+# ~$0.078/run estimated). Models whose rates differ can be pinned exactly via
+# ``price_table`` (observed 2026-09-27: ``zai/glm-5.3`` ~= 0.00148/0.00407,
+# ``deepseek/deepseek-v4.1-flash`` ~= 0.00021/0.00200).
+PRICE_PER_1K_PROMPT_USD = 0.00015
+PRICE_PER_1K_COMPLETION_USD = 0.0005
 
 AGENT_NAMES = ("technical", "forecast", "macro", "trader")
 

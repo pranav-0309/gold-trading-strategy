@@ -80,7 +80,7 @@ def _ok_search_handler(request: httpx.Request) -> httpx.Response:
     body = json.loads(request.content.decode("utf-8"))
     name = body["params"]["name"]
     if name == WEB_FETCH_TOOL_NAME:
-        url = body["params"]["arguments"]["url"]
+        url = body["params"]["arguments"]["urls"][0]
         return _mcp_response(_fetch_result(f"Article body for {url}. " * 200))
     return _mcp_response(
         _search_result(
@@ -182,8 +182,97 @@ async def test_fetch_happy_path_caps_body() -> None:
     result = await executor.execute(WEB_FETCH_TOOL_NAME, {"urls": urls})
     for url in urls:
         assert url in result
-    # ~3000 chars per URL body plus the "## url" headers.
-    assert len(result) <= 2 * 3000 + sum(len(url) + 5 for url in urls)
+    # ~3000 chars per URL body plus the "## url" headers and the summary line.
+    assert len(result) <= 2 * 3000 + sum(len(url) + 5 for url in urls) + 60
+    assert "fetch-summary: 2 ok, 0 error" in result
+
+
+async def test_fetch_sends_urls_array_to_mcp() -> None:
+    """The MCP schema requires ``urls``; a single ``url`` key 422s every call."""
+    executor, seen = _make_executor(_ok_search_handler)
+    await executor.execute(WEB_FETCH_TOOL_NAME, {"urls": ["https://reuters.com/gold-1"]})
+    sent_args = json.loads(seen[0].content.decode("utf-8"))["params"]["arguments"]
+    assert sent_args == {"urls": ["https://reuters.com/gold-1"]}
+    assert "url" not in sent_args
+
+
+async def test_fetch_isolates_per_url_mcp_error_in_batch() -> None:
+    bad = "https://kitco.com/news/article/bad"
+    good = ["https://reuters.com/gold-1", "https://bloomberg.com/dollar-1"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        url = body["params"]["arguments"]["urls"][0]
+        if url == bad:
+            return _mcp_response(
+                {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "MCP error -32602: Input validation error: "
+                                "Invalid arguments for tool web_fetch_exa"
+                            ),
+                        }
+                    ]
+                }
+            )
+        return _mcp_response(_fetch_result(f"Article body for {url}. " * 200))
+
+    executor, seen = _make_executor(handler)
+    result = await executor.execute(WEB_FETCH_TOOL_NAME, {"urls": [*good, bad]})
+
+    assert len(seen) == 3
+    for url in good:
+        assert f"## {url}" in result
+        assert f"Article body for {url}" in result
+    assert f"## {bad}" in result
+    assert "MCP error" not in result
+    assert "-32602" in result
+    assert "error: exa-mcp-" in result
+    assert "fetch-summary: 2 ok, 1 error" in result
+
+
+async def test_fetch_jsonrpc_error_member_preserves_code() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {"code": -32602, "message": "Input validation error"},
+            },
+        )
+
+    executor, _ = _make_executor(handler)
+    result = await executor.execute(WEB_FETCH_TOOL_NAME, {"urls": ["https://x.invalid/a"]})
+    assert "-32602" in result
+    assert "fetch-summary: 0 ok, 1 error" in result
+
+
+async def test_fetch_all_urls_error_is_not_a_whole_call_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _mcp_response(
+            {"content": [{"type": "text", "text": "MCP error -32602: nope"}]}
+        )
+
+    executor, seen = _make_executor(handler)
+    result = await executor.execute(
+        WEB_FETCH_TOOL_NAME, {"urls": ["https://a.invalid/1", "https://a.invalid/2"]}
+    )
+    assert not result.startswith("error: invalid-args")
+    assert len(seen) == 2
+    assert "fetch-summary: 0 ok, 2 error" in result
+
+
+async def test_fetch_args_validation_still_returns_invalid_args() -> None:
+    executor, seen = _make_executor(_ok_search_handler)
+    assert await executor.execute(WEB_FETCH_TOOL_NAME, {}) == "error: invalid-args"
+    assert await executor.execute(WEB_FETCH_TOOL_NAME, {"urls": []}) == "error: invalid-args"
+    assert await executor.execute(WEB_FETCH_TOOL_NAME, {"urls": "https://x"}) == (
+        "error: invalid-args"
+    )
+    assert seen == []
 
 
 async def test_search_caches_second_call() -> None:

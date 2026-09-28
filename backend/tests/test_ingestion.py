@@ -7,6 +7,7 @@ rather than sleeping for a fixed interval.
 """
 
 import asyncio
+import logging
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from types import SimpleNamespace
@@ -14,14 +15,16 @@ from types import SimpleNamespace
 import pytest
 from pymongo.asynchronous.database import AsyncDatabase
 
+from app.broker.base import Bar, TickData
 from app.broker.mt5_client import Mt5Client
 from app.broker.mt5_worker import Mt5Worker
 from app.db.models import TickDoc
 from app.db.repositories import OhlcRepository, TickRepository
-from app.market.aggregator import BarAggregator
+from app.market.aggregator import BarAggregator, CompletedBar
 from app.market.ingestion import IngestionPipeline
 from app.services.broadcaster import Broadcaster
 from app.settings import Settings
+from app.timeframes import Timeframe
 from tests.fake_mt5 import FakeMt5, make_symbol_info, make_tick
 
 GOLD = "XAUUSD-VIP"
@@ -275,3 +278,145 @@ async def test_gold_m5_candles_returns_contract_shape(pipeline_env: SimpleNamesp
     if forming is not None:
         for attribute in ("time", "open", "high", "low", "close", "volume"):
             assert hasattr(forming, attribute)
+
+
+# ---------------------------------------------------------------------------
+# _persist: independent tick/bar persistence, bounded bar retry, dropped-bars
+# ---------------------------------------------------------------------------
+
+
+class _RecordingTickRepository:
+    """In-memory ``TickRepository`` double that can be told to fail."""
+
+    def __init__(self, *, fail_times: int = 0) -> None:
+        self.batches: list[list[TickDoc]] = []
+        self.fail_times = fail_times
+
+    async def insert_ticks(self, ticks: Sequence[TickDoc]) -> int:
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise RuntimeError("tick write boom")
+        self.batches.append(list(ticks))
+        return len(ticks)
+
+
+class _RecordingOhlcRepository:
+    """In-memory ``OhlcRepository`` double that can be told to fail N calls."""
+
+    def __init__(self, *, fail_times: int = 0) -> None:
+        self.writes: dict[tuple[str, Timeframe], list[list[Bar]]] = {}
+        self.fail_times = fail_times
+
+    async def upsert_bars(self, symbol: str, timeframe: Timeframe, bars: Sequence[Bar]) -> int:
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise RuntimeError("bar write boom")
+        self.writes.setdefault((symbol, timeframe), []).append(list(bars))
+        return len(bars)
+
+    def bars(self, symbol: str, timeframe: Timeframe) -> list[Bar]:
+        """Flatten every successful write for one pair, in write order."""
+        return [bar for batch in self.writes.get((symbol, timeframe), []) for bar in batch]
+
+
+def _make_pipeline(
+    env: SimpleNamespace,
+    *,
+    tick_repo: object,
+    ohlc_repo: object,
+    aggregator: BarAggregator | None = None,
+) -> IngestionPipeline:
+    """Build an ``IngestionPipeline`` directly on the supplied repo doubles."""
+    return IngestionPipeline(
+        client=env.client,
+        aggregator=aggregator if aggregator is not None else BarAggregator(),
+        ohlc_repo=ohlc_repo,  # type: ignore[arg-type]
+        tick_repo=tick_repo,  # type: ignore[arg-type]
+        broadcaster=env.broadcaster,
+        settings=env.settings,
+    )
+
+
+def _completed(bar: Bar, timeframe: Timeframe = "M15") -> CompletedBar:
+    return CompletedBar(symbol=GOLD, timeframe=timeframe, bar=bar)
+
+
+def _ticks(count: int, base_ms: int = 1_700_000_000_000) -> list[TickData]:
+    return [
+        TickData(symbol=GOLD, epoch_ms=base_ms + i * 1000, bid=2000.0, ask=2000.5)
+        for i in range(count)
+    ]
+
+
+BAR = Bar(time=1_700_000_000, open=2000.0, high=2001.0, low=1999.0, close=2000.5, volume=42)
+
+
+async def test_persist_keeps_bars_when_tick_write_fails(pipeline_env: SimpleNamespace) -> None:
+    ticks = _RecordingTickRepository(fail_times=1)
+    ohlc = _RecordingOhlcRepository()
+    pipeline = _make_pipeline(pipeline_env, tick_repo=ticks, ohlc_repo=ohlc)
+
+    await pipeline._persist(_ticks(3), [_completed(BAR)])
+
+    assert ohlc.bars(GOLD, "M15") == [BAR]
+    stats = pipeline.stats()
+    assert stats.dropped_batches == 1
+    assert stats.dropped_bars == 0
+    assert stats.bars_written == 1
+    assert stats.ticks_ingested == 0
+
+
+async def test_persist_retries_bar_write_once(pipeline_env: SimpleNamespace) -> None:
+    ticks = _RecordingTickRepository()
+    ohlc = _RecordingOhlcRepository(fail_times=1)
+    pipeline = _make_pipeline(pipeline_env, tick_repo=ticks, ohlc_repo=ohlc)
+
+    await pipeline._persist(_ticks(3), [_completed(BAR)])
+
+    assert ohlc.bars(GOLD, "M15") == [BAR]
+    stats = pipeline.stats()
+    assert stats.dropped_bars == 0
+    assert stats.bars_written == 1
+    assert stats.ticks_ingested == 3
+
+
+async def test_persist_counts_dropped_bars_after_exhausted_retry(
+    pipeline_env: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    ticks = _RecordingTickRepository()
+    ohlc = _RecordingOhlcRepository(fail_times=99)
+    pipeline = _make_pipeline(pipeline_env, tick_repo=ticks, ohlc_repo=ohlc)
+
+    with caplog.at_level(logging.ERROR, logger="app.market.ingestion"):
+        await pipeline._persist(_ticks(3), [_completed(BAR)])
+
+    assert ohlc.bars(GOLD, "M15") == []
+    stats = pipeline.stats()
+    assert stats.dropped_bars == 1
+    assert stats.bars_written == 0
+    assert stats.ticks_ingested == 3
+    assert len(ticks.batches[0]) == 3
+    failed = [record for record in caplog.records if "bars dropped" in record.getMessage()]
+    assert failed
+    assert getattr(failed[0], "bar_times", None) == [BAR.time]
+
+
+async def test_persist_happy_path_writes_each_group_once(pipeline_env: SimpleNamespace) -> None:
+    ticks = _RecordingTickRepository()
+    ohlc = _RecordingOhlcRepository()
+    pipeline = _make_pipeline(pipeline_env, tick_repo=ticks, ohlc_repo=ohlc)
+
+    bars = [
+        _completed(Bar(time=1_700_000_000, open=1.0, high=1.0, low=1.0, close=1.0, volume=1), "M1"),
+        _completed(Bar(time=1_700_000_300, open=2.0, high=2.0, low=2.0, close=2.0, volume=2), "M5"),
+    ]
+    await pipeline._persist(_ticks(2), bars)
+
+    # Exactly one tick-batch write and exactly one upsert per bar group: no retries.
+    assert len(ticks.batches) == 1
+    assert ohlc.writes[(GOLD, "M1")] == [[bars[0].bar]]
+    assert ohlc.writes[(GOLD, "M5")] == [[bars[1].bar]]
+    stats = pipeline.stats()
+    assert stats.bars_written == 2
+    assert stats.dropped_bars == 0
+    assert stats.dropped_batches == 0

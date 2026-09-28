@@ -12,9 +12,9 @@ from typing import Literal
 
 import pytest
 
-from app.broker.base import DealData, OrderRejected, PositionData
+from app.broker.base import Bar, DealData, OrderRejected, PositionData
 from app.broker.fake import FakeBroker
-from app.live.lifecycle import InMemoryTradeStore, LifecycleConfig, LifecycleManager
+from app.live.lifecycle import BarsReader, InMemoryTradeStore, LifecycleConfig, LifecycleManager
 from app.risk.trailing import compute_trailing_stop
 
 GOLD = "XAUUSD-VIP"
@@ -109,6 +109,29 @@ def _manager(
 ) -> LifecycleManager:
     config = LifecycleConfig(**overrides)  # type: ignore[arg-type]
     return LifecycleManager(store, broker, config=config)
+
+
+GOLD_CONTRACT_SIZE = 100.0
+
+
+def _bars(*, high: float, low: float, from_ms: int, to_ms: int) -> list[Bar]:
+    """Two M15 bars spanning the window, all with the same extreme."""
+    return [
+        Bar(time=from_ms // 1000, open=ENTRY, high=high, low=low, close=ENTRY, volume=1),
+        Bar(time=to_ms // 1000, open=ENTRY, high=high, low=low, close=ENTRY, volume=1),
+    ]
+
+
+def _manager_with_bars(
+    store: InMemoryTradeStore,
+    broker: FakeBroker,
+    bars_fn: BarsReader,
+    **overrides: object,
+) -> LifecycleManager:
+    config = LifecycleConfig(**overrides)  # type: ignore[arg-type]
+    return LifecycleManager(
+        store, broker, config=config, bars_fn=bars_fn, contract_size=GOLD_CONTRACT_SIZE
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -594,3 +617,210 @@ async def test_unknown_exit_appends_reconcile_note() -> None:
     assert leg is not None
     assert [event["kind"] for event in leg["lifecycle"]] == ["open", "reconcile", "close"]
     assert leg["lifecycle"][-1]["kind"] == "close"
+
+
+# ---------------------------------------------------------------------------
+# P0-2 — adopt session/openedAt from the broker position
+# ---------------------------------------------------------------------------
+
+
+async def test_adopt_uses_position_time_and_classified_session() -> None:
+    from app.risk.session import session_for_timestamp
+
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    position = _position(777)
+    broker.open_positions = [position]
+    manager = _manager(store, broker)
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 1.0), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+
+    assert result.adopted == ("777",)
+    leg = await store.get_by_ticket("777")
+    assert leg is not None
+    assert leg["openedAt"] == position.time_ms
+    assert leg["session"] == session_for_timestamp(position.time_ms)
+    assert leg["session"] != "unknown"
+    assert leg["session"] in ("asian", "london", "newyork", "rollover")
+
+
+# ---------------------------------------------------------------------------
+# P0-3 — live MAE/MFE + rMultiple with an M15 bar reader
+# ---------------------------------------------------------------------------
+
+
+async def test_deal_close_with_bars_records_mfe_mae_and_r_multiple() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+    broker.open_positions = []
+    broker.deals = [_deal(101, price=ENTRY + 6.0, profit=600.0)]
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return _bars(high=ENTRY + 8.0, low=ENTRY - 4.0, from_ms=from_ms, to_ms=to_ms)
+
+    manager = _manager_with_bars(store, broker, bars_fn)
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 6.0), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+
+    assert result.broker_closed == ("101",)
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    # Long: mfe = (high - entry) * lots * contract = 8 * 1 * 100; mae = 4 * 100.
+    assert leg["mfe"] == 800.0
+    assert leg["mae"] == 400.0
+    # risk_usd = lots * |entry - sl| * contract = 1 * 3 * 100 = 300; pnl 600.
+    assert leg["rMultiple"] == 2.0
+
+
+async def test_flatten_with_bars_records_mfe_mae_and_r_multiple() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "201")
+    broker.open_positions = [_position(201, profit=100.0)]
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return _bars(high=ENTRY + 5.0, low=ENTRY - 1.0, from_ms=from_ms, to_ms=to_ms)
+
+    manager = _manager_with_bars(store, broker, bars_fn)
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 2.0), now_ms=NOW, now_utc=_friday(21, 46)
+    )
+
+    assert result.weekend_closed == ("201",)
+    leg = await store.get_by_ticket("201")
+    assert leg is not None
+    assert leg["mfe"] == 500.0
+    assert leg["mae"] == 100.0
+    # risk_usd = 1 * 3 * 100 = 300; pnl 100 → 1/3.
+    assert leg["rMultiple"] == pytest.approx(1.0 / 3.0)
+
+
+async def test_short_close_with_bars_mirrors_excursions() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "102", direction="short", sl=SHORT_SL, tp=SHORT_TP)
+    broker.open_positions = []
+    broker.deals = [_deal(102, price=ENTRY - 6.0, profit=600.0)]
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return _bars(high=ENTRY + 4.0, low=ENTRY - 8.0, from_ms=from_ms, to_ms=to_ms)
+
+    manager = _manager_with_bars(store, broker, bars_fn)
+
+    await manager.run_cycle(prices=_prices(ENTRY - 6.0), now_ms=NOW, now_utc=_wednesday_noon())
+
+    leg = await store.get_by_ticket("102")
+    assert leg is not None
+    # Short: mfe = (entry - low) * 100 = 8 * 100; mae = (high - entry) * 100 = 4 * 100.
+    assert leg["mfe"] == 800.0
+    assert leg["mae"] == 400.0
+
+
+async def test_no_bars_reader_falls_back_to_zero_excursions_but_keeps_r_multiple() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+    broker.open_positions = []
+    broker.deals = [_deal(101, price=ENTRY + 6.0, profit=600.0)]
+
+    manager = LifecycleManager(store, broker, config=LifecycleConfig(), contract_size=100.0)
+
+    await manager.run_cycle(prices=_prices(ENTRY + 6.0), now_ms=NOW, now_utc=_wednesday_noon())
+
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["mfe"] == 0.0
+    assert leg["mae"] == 0.0
+    assert leg["rMultiple"] == 2.0
+
+
+async def test_bars_reader_failure_never_raises_and_records_zero() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+    broker.open_positions = []
+    broker.deals = [_deal(101, price=ENTRY + 6.0, profit=600.0)]
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        raise RuntimeError("history unavailable")
+
+    manager = _manager_with_bars(store, broker, bars_fn)
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 6.0), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+
+    assert result.broker_closed == ("101",)
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["mfe"] == 0.0
+    assert leg["mae"] == 0.0
+    assert leg["rMultiple"] == 2.0
+
+
+async def test_unknown_exit_records_excursions_with_zero_r_multiple() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+    broker.open_positions = []
+    broker.deals = []
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return _bars(high=ENTRY + 7.0, low=ENTRY - 2.0, from_ms=from_ms, to_ms=to_ms)
+
+    manager = _manager_with_bars(store, broker, bars_fn)
+
+    result = await manager.run_cycle(prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon())
+
+    assert result.unknown_exits == ("101",)
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["pnl"] == 0.0
+    assert leg["rMultiple"] == 0.0
+    assert leg["mfe"] == 700.0
+    assert leg["mae"] == 200.0
+
+
+async def test_r_multiple_uses_initial_sl_after_trailing_moves_stop() -> None:
+    """Review P1: rMultiple must use the entry-time stop, not the trailed one."""
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")  # entry ENTRY, sl = LONG_SL (1R = |ENTRY-LONG_SL|)
+    # Trail/BE the working stop to just above entry — the old code read this.
+    moved = await store.record_modify("101", sl=ENTRY + 0.10, tp=LONG_TP, timestamp_ms=NOW - 1000)
+    assert moved is True
+    broker.open_positions = []
+    broker.deals = [_deal(101, price=ENTRY + 6.0, profit=600.0)]
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return _bars(high=ENTRY + 6.0, low=ENTRY, from_ms=from_ms, to_ms=to_ms)
+
+    manager = _manager_with_bars(store, broker, bars_fn)
+
+    await manager.run_cycle(prices=_prices(ENTRY + 6.0), now_ms=NOW, now_utc=_wednesday_noon())
+
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    # risk basis frozen at open: lots 1.0 * |ENTRY - LONG_SL| * 100 = 300.
+    assert leg["rMultiple"] == pytest.approx(600.0 / 300.0)
+    assert leg["rMultiple"] == pytest.approx(2.0)  # not the ~600 the trailed stop implied
+
+
+async def test_flatten_r_multiple_uses_initial_sl_after_trailing_moves_stop() -> None:
+    """Review P1: the weekend-flatten path has the same entry-time basis."""
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "201")
+    await store.record_modify("201", sl=ENTRY + 0.10, tp=LONG_TP, timestamp_ms=NOW - 1000)
+    broker.open_positions = [_position(201, profit=250.0, swap=0.0)]
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return _bars(high=ENTRY + 5.0, low=ENTRY - 1.0, from_ms=from_ms, to_ms=to_ms)
+
+    manager = _manager_with_bars(store, broker, bars_fn)
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 2.0), now_ms=NOW, now_utc=_friday(21, 46)
+    )
+
+    assert result.weekend_closed == ("201",)
+    leg = await store.get_by_ticket("201")
+    assert leg is not None
+    assert leg["rMultiple"] == pytest.approx(250.0 / 300.0)

@@ -394,6 +394,7 @@ def test_old_stored_config_loads_with_new_defaults() -> None:
         "riskReward",
         "atrTrailMultiplier",
         "breakEvenBufferPoints",
+        "strategyMethod",
     ):
         phase2.pop(key)
     loaded = RiskConfig.model_validate(phase2)
@@ -403,6 +404,25 @@ def test_old_stored_config_loads_with_new_defaults() -> None:
     assert loaded.riskReward == 2.0
     assert loaded.atrTrailMultiplier == 2.0
     assert loaded.breakEvenBufferPoints == 10
+    assert loaded.strategyMethod == "multi_agent"
+
+
+def test_strategy_method_accepts_all_four_and_defaults_to_multi_agent() -> None:
+    """P2-1: every contract method validates; the model default is legacy."""
+    assert DEFAULT_RISK_CONFIG.strategyMethod == "multi_agent"
+    # A stored config missing the field takes the default on load.
+    without = DEFAULT_RISK_CONFIG.model_dump()
+    without.pop("strategyMethod")
+    assert RiskConfig.model_validate(without).strategyMethod == "multi_agent"
+    for method in ("multi_agent", "forecaster_only", "detector_only", "fixed_fusion"):
+        cfg = RiskConfig(**{**DEFAULT_RISK_CONFIG.model_dump(), "strategyMethod": method})
+        assert cfg.strategyMethod == method
+
+
+def test_strategy_method_rejects_unknown_value() -> None:
+    base = DEFAULT_RISK_CONFIG.model_dump()
+    with pytest.raises(ValidationError):
+        RiskConfig(**{**base, "strategyMethod": "no-such-method"})
 
 
 def test_new_field_bounds_rejected() -> None:

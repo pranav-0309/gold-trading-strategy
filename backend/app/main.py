@@ -19,7 +19,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -60,6 +60,7 @@ from app.db.repositories import (
     RuntimeStateRepository,
     TickRepository,
 )
+from app.forecast.interface import ForecastResult
 from app.live.equity import EquityEngine
 from app.live.lifecycle import LifecycleConfig, LifecycleManager
 from app.live.orders import (
@@ -76,13 +77,18 @@ from app.live.repository import (
     LoopStateRepository,
     TradeLifecycleRepository,
 )
-from app.live.scheduler import DecisionRecord, LiveScheduler, SchedulerConfig
+from app.live.scheduler import (
+    DEFAULT_STRATEGY_METHOD,
+    DecisionRecord,
+    LiveScheduler,
+    SchedulerConfig,
+)
 from app.live.watchdog import Watchdog, WatchdogConfig, WatchdogDecision
 from app.logging_setup import configure_logging, log_extra, set_request_id
 from app.market.aggregator import BarAggregator
 from app.market.bar_warmup import warm_up
 from app.market.ingestion import IngestionPipeline
-from app.news.cache import NewsCache
+from app.news.cache import CalendarSnapshotRecord, NewsCache
 from app.news.calendar import CalendarConfig, parse_calendar_payload
 from app.news.windows import WindowsConfig, evaluate_calendar
 from app.risk import engine as risk_engine
@@ -346,6 +352,25 @@ class CalendarWindowCache:
             logger.warning("Calendar snapshot build failed; keeping last-good", exc_info=True)
             return
         self._windows = snapshot.windows
+
+    async def calendar_snapshots(
+        self,
+        *,
+        from_date: date | None = None,
+        to_date: date | None = None,
+        limit: int = 60,
+    ) -> list[CalendarSnapshotRecord]:
+        """Forensics read of the dated calendar archive (post-mortem §7.3).
+
+        Read-only audit path over ``calendar_history`` — the last-good read
+        (:meth:`refresh`) is unaffected. There is no route for it today; an
+        operator can reach it by resolving the live context (``app.state.ctx``)
+        or by calling :meth:`NewsCache.list_calendar_snapshots` directly.
+        Never raises (returns ``[]`` on failure).
+        """
+        return await NewsCache(self._db).list_calendar_snapshots(
+            from_date=from_date, to_date=to_date, limit=limit
+        )
 
 
 #: Scheduler reasons whose ``gate`` field feeds the watchdog gate latch.
@@ -642,8 +667,23 @@ async def _wire_live_loop(
             )
             risk_initial = DEFAULT_RISK_CONFIG
         friday_cutoff, sunday_reopen = scheduler_cutoffs_from_risk(risk_initial)
-        lifecycle = LifecycleManager(store, broker, config=lifecycle_config_from_risk(risk_initial))
         gold = settings.mt5_symbol_gold
+
+        async def _lifecycle_bars(symbol: str, from_ms: int, to_ms: int) -> Sequence[Bar]:
+            # OhlcRepository.get_range speaks epoch SECONDS; the lifecycle
+            # hands over epoch MILLISECONDS (PositionData.time_ms).
+            return await ohlc_repo.get_range(symbol, "M15", from_ms // 1000, to_ms // 1000)
+
+        gold_spec = (
+            symbol_registry.get_spec(gold) if symbol_registry.has(gold) else broker.spec_for(gold)
+        )
+        lifecycle = LifecycleManager(
+            store,
+            broker,
+            config=lifecycle_config_from_risk(risk_initial),
+            bars_fn=_lifecycle_bars,
+            contract_size=gold_spec.contract_size if gold_spec is not None else None,
+        )
 
         engine = EquityEngine(
             symbol_registry,
@@ -655,7 +695,9 @@ async def _wire_live_loop(
         calendar_cache = CalendarWindowCache(db, settings)
         probe_cache = GateProbeCache()
 
-        async def _pipeline_runner(setup: SetupBundle, bars: BarBundle, *, run_id: str) -> Any:
+        async def _pipeline_runner(
+            setup: SetupBundle, bars: BarBundle, *, run_id: str, method: str = "multi_agent"
+        ) -> Any:
             # Lazy import: services.pipeline pulls langgraph transitively.
             from app.services.pipeline import run_pipeline_for_setup
 
@@ -678,6 +720,7 @@ async def _wire_live_loop(
                 runtime=runtime,
                 settings=settings,
                 run_id=run_id,
+                method=method,
             )
 
         async def _trade_fn(proposal: OrderProposal, current_price: float) -> OrderOutcome:
@@ -740,6 +783,8 @@ async def _wire_live_loop(
                 current_price=current_price,
                 gates=gates,
                 max_entry_slippage_points=settings.max_entry_slippage_points,
+                trades=store,
+                opened_at_ms=utc_to_epoch_ms(now_utc()),
             )
 
         def _tick_fn() -> tuple[float, float] | None:
@@ -759,6 +804,60 @@ async def _wire_live_loop(
             # Probe failures raise → the scheduler seam records a fail-closed
             # ``probe-error`` skip (never a task crash, never a silent pass).
             return probe_cache.probe()
+
+        # P2-1 method + risk-config resolution: sync readers over the latest
+        # operator config. Both cells are refreshed by the THROTTLED gate-probe
+        # read (``GATE_PROBE_REFRESH_S``) that already fetches ``config_service``
+        # — no extra per-scan Mongo round-trip. The method resolves per setup
+        # (an edit applies to the next scan, bounded by the throttle window);
+        # the risk config feeds the detector_only/forecaster_only SL/TP spine so
+        # all four methods share one geometry source (P2-1 / review F4-F5).
+        method_cell = {"value": getattr(risk_initial, "strategyMethod", DEFAULT_STRATEGY_METHOD)}
+        risk_config_cell: dict[str, Any] = {"value": risk_initial}
+
+        def _method_fn() -> str:
+            return method_cell["value"]
+
+        def _risk_config_fn() -> Any:
+            return risk_config_cell["value"]
+
+        async def _forecast_fn(
+            h4: Sequence[Bar],
+            h1: Sequence[Bar],
+            m15: Sequence[Bar],
+            params: StrategyParams,
+        ) -> ForecastResult:
+            """Method B (forecaster_only): build the window + run TimesFM, no LLM.
+
+            The scheduler's polled (h4, h1, m15) windows are deliberately not
+            used: the bivariate TimesFM window needs aligned gold **and** DXY
+            M15 bars, and the scheduler polls gold only. The window is built
+            from stored ``ticks_ohlc`` (the same path ``multi_agent`` uses), so
+            the forecast is identical whether the method runs live or through
+            the pipeline. ``build_forecast_window`` / the singleton forecaster
+            are imported lazily so a loop-free boot never pulls numpy.
+            """
+            _ = (h4, h1, m15, params)  # window rebuilt from stored bars (needs DXY)
+            from app.forecast.interface import ForecastError
+            from app.forecast.timesfm_service import get_singleton as get_forecaster
+            from app.forecast.windows import ForecastConfig, build_forecast_window
+
+            config = ForecastConfig.from_settings(settings)
+            try:
+                window = await build_forecast_window(ohlc_repo, config)
+            except ForecastError as exc:
+                return ForecastResult(
+                    success=False,
+                    model_id=config.model_id,
+                    timeframe=config.timeframe,
+                    symbol_gold=config.gold_symbol,
+                    symbol_dxy=config.dxy_symbol,
+                    context_bars=config.context_bars,
+                    horizon_bars=config.horizon_bars,
+                    quantile_levels=config.quantile_levels,
+                    error_code=exc.error_code,
+                )
+            return await get_forecaster(config).forecast(window)
 
         async def _on_parity_mismatch(result: ParityResult) -> None:
             await record_parity_mismatch(
@@ -781,6 +880,8 @@ async def _wire_live_loop(
                 friday_cutoff=friday_cutoff,
                 sunday_reopen=sunday_reopen,
             ),
+            method_fn=_method_fn,
+            risk_config_fn=_risk_config_fn,
             params=resolve_strategy_params(),
             paused_fn=lambda: runtime.system_state == "paused",
             calendar_fn=calendar_cache.read,
@@ -789,6 +890,7 @@ async def _wire_live_loop(
             equity=engine,
             stored_bars_fn=parity_cache.read if settings.parity_check_enabled else None,
             on_parity_mismatch=_on_parity_mismatch,
+            forecast_fn=_forecast_fn,
         )
         watchdog = Watchdog(
             config=WatchdogConfig(
@@ -825,6 +927,10 @@ async def _wire_live_loop(
             except Exception:
                 logger.warning("Gate-probe refresh failed; probe keeps last-good", exc_info=True)
                 return
+            # P2-1: the method + risk-config cells refresh on this same
+            # throttled read — one Mongo round-trip, not three (review F4/F5).
+            method_cell["value"] = getattr(risk, "strategyMethod", DEFAULT_STRATEGY_METHOD)
+            risk_config_cell["value"] = risk
             probe_spec: SymbolSpec | None = None
             if symbol_registry.has(gold):
                 probe_spec = symbol_registry.get_spec(gold)
@@ -885,15 +991,24 @@ async def _wire_live_loop(
             await _refresh_gate_probe()
             # Managed tickets are INPUT to run_cycle (stamped on the
             # heartbeat): previous-cycle DB truth, fetched before the cycle.
+            # A failed read must NOT look like "no positions open" — it fails
+            # the P0-4 cap closed via ``tickets_unavailable``.
+            tickets_unavailable = False
             try:
                 open_legs = await store.list_open()
             except Exception:
-                logger.warning("Open-leg list failed; stamping empty ticket list", exc_info=True)
+                logger.warning(
+                    "Open-leg list failed; failing the position cap closed",
+                    exc_info=True,
+                )
                 open_legs = []
+                tickets_unavailable = True
             tickets = [
                 str(leg.get("ticket", "")) for leg in open_legs if str(leg.get("ticket", ""))
             ]
-            report = await scheduler.run_cycle(active_tickets=tickets)
+            report = await scheduler.run_cycle(
+                active_tickets=tickets, tickets_unavailable=tickets_unavailable
+            )
             now_ms = utc_to_epoch_ms(now_utc())
             # Watchdog observe + verdict wiring (no new scheduler params: wrapped here).
             verdict, last_parity = observe_loop_watchdog(

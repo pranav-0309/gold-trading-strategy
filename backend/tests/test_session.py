@@ -9,6 +9,7 @@ from app.risk.session import (
     entry_allowed,
     is_rollover,
     is_weekend_closed,
+    session_for_timestamp,
     should_flatten,
 )
 
@@ -95,3 +96,17 @@ def test_should_flatten_not_other_days() -> None:
 def test_should_flatten_configurable_time() -> None:
     assert should_flatten(_utc(*FRI, 21, 30), flat_time="21:30") is True
     assert should_flatten(_utc(*FRI, 21, 29), flat_time="21:30") is False
+
+
+def _epoch_ms(y: int, m: int, d: int, hh: int, mm: int) -> int:
+    return int(_utc(y, m, d, hh, mm).timestamp() * 1000)
+
+
+def test_session_for_timestamp_boundaries() -> None:
+    # Wednesday 2026-09-16: rollover 21:00-22:00, asian 22:00-08:00,
+    # london 08:00-13:00, newyork from 13:00.
+    assert session_for_timestamp(_epoch_ms(*WED, 21, 0)) == "rollover"
+    assert session_for_timestamp(_epoch_ms(*WED, 23, 0)) == "asian"
+    assert session_for_timestamp(_epoch_ms(*WED, 3, 0)) == "asian"
+    assert session_for_timestamp(_epoch_ms(*WED, 9, 0)) == "london"
+    assert session_for_timestamp(_epoch_ms(*WED, 15, 0)) == "newyork"

@@ -65,13 +65,22 @@ from app.broker.base import (
 )
 from app.logging_setup import log_extra
 from app.risk.engine import TradeIdea, evaluate
-from app.risk.session import BlockedWindow
+from app.risk.session import BlockedWindow, session_for_timestamp
 from app.risk.types import SizingResult
 
 logger = logging.getLogger(__name__)
 
 OrderStatus = Literal["filled", "gate-veto", "entry-stale", "rejected", "failed"]
 OrderSide = Literal["long", "short"]
+
+#: Contract ``TradingSession`` values accepted verbatim as a proposal session
+#: (mirrors ``app.risk.session.TradingSession``).
+ORDER_SESSIONS = ("asian", "london", "newyork", "rollover")
+
+#: Lifecycle actors accepted by the open-leg writer (mirrors
+#: ``app.live.repository.LifecycleActor``); keeps ``OpenLegWriter`` structurally
+#: compatible with ``TradeLifecycleRepository``.
+OrderActor = Literal["loop", "broker", "operator", "weekend", "kill-switch"]
 
 #: MT5 order comments are capped at 31 characters.
 MAX_ORDER_COMMENT_LEN = 31
@@ -99,6 +108,18 @@ class OrderProposal:
     setup_id: str
     run_id: str
     session: str = "live"
+    #: Strategy method that produced the proposal (P2-1). Threaded onto the
+    #: open leg so every trade is attributable to its method; ``None`` when
+    #: the caller does not tag one.
+    method: str | None = None
+    #: Entry ATR at trigger (review F3). Persisted on the open leg as
+    #: ``riskInputs.atr`` so live ATR trailing/break-even has the entry volatility
+    #: it needs — without it ``_trail_one`` skips (``trailingStopEnabled`` was a
+    #: no-op live). ``None`` when unknown (then trailing stays skipped, as today).
+    atr: float | None = None
+    #: Entry SL distance in price units (review F3/F4); persisted alongside the
+    #: ATR for the trailing/BE math. ``None`` when unknown.
+    sl_distance: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,8 +181,9 @@ class OpenLegWriter(Protocol):
         agent_run_id: str | None = None,
         risk_inputs: dict[str, Any] | None = None,
         externally_opened: bool = False,
-        actor: str = "loop",
+        actor: OrderActor = "loop",
         reason: str | None = None,
+        method: str | None = None,
     ) -> str:
         """Insert the open leg for ``ticket`` and return the inserted id."""
         ...
@@ -247,16 +269,34 @@ async def _new_fill_since(
     """Return a position opened since the snapshot, or None.
 
     Never raises: a reconcile read that itself fails just means "unknown",
-    and the caller retries the send on its normal backoff.
+    and the caller retries the send on its normal backoff. The failure is
+    logged at warning level so a journal review can tell "reconcile
+    unreadable" apart from "no fill found" (P0-5).
     """
     try:
         current = await broker.positions()
-    except BrokerError:
+    except BrokerError as exc:
+        logger.warning(
+            "Ambiguous-send reconcile read failed; treating as no fill",
+            extra=log_extra(symbol=symbol, error=str(exc)),
+        )
         return None
     for position in current:
         if position.ticket not in tickets_before and position.symbol == symbol:
             return position
     return None
+
+
+def _session_for(proposal: OrderProposal, opened_at_ms: int) -> str:
+    """Return a valid ``TradingSession`` for the open leg.
+
+    ``OrderProposal.session`` defaults to the literal ``"live"``, which is not
+    a contract session. Keep it when it already names one; otherwise derive
+    the honest session from the placement timestamp (P0-2).
+    """
+    if proposal.session in ORDER_SESSIONS:
+        return proposal.session
+    return session_for_timestamp(opened_at_ms)
 
 
 async def _record_fill(
@@ -271,6 +311,16 @@ async def _record_fill(
     """Persist the open leg through ``trades`` when one is wired in."""
     if trades is None:
         return
+    risk_inputs: dict[str, Any] | None = None
+    if proposal.atr is not None or proposal.sl_distance is not None:
+        # Review F3: freeze the entry ATR + SL distance so live trailing/BE can
+        # resolve 1R (``_entry_atr``/``_sl_distance`` read these keys) — without
+        # it ``_trail_one`` skips and ``trailingStopEnabled`` is a silent no-op.
+        risk_inputs = {}
+        if proposal.atr is not None:
+            risk_inputs["atr"] = proposal.atr
+        if proposal.sl_distance is not None:
+            risk_inputs["slDistance"] = proposal.sl_distance
     await trades.record_open(
         str(ticket),
         symbol=proposal.symbol,
@@ -280,9 +330,11 @@ async def _record_fill(
         sl=proposal.sl,
         tp=proposal.tp,
         opened_at_ms=opened_at_ms,
-        session=proposal.session,
+        session=_session_for(proposal, opened_at_ms),
         setup_id=proposal.setup_id,
         agent_run_id=proposal.run_id,
+        risk_inputs=risk_inputs,
+        method=proposal.method,
     )
 
 

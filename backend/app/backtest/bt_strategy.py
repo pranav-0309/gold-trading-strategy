@@ -39,12 +39,40 @@ parity test — decisions are still recorded, no broker orders are placed.
 Run-scoped inputs the runner forwards inside ``risk_config`` (read
 defensively, defaults in parentheses): ``sessionWindows`` (None — all
 sessions allowed; otherwise entries only when the bar's session is listed),
+``blocked_hours_utc`` rides on ``strategy_params`` instead (default ``()`` —
+no hour block; otherwise entries halt at those UTC hours with the ``"hour"``
+veto, a distinct reason from the session gate — post-mortem §4.4 / P3-3),
 ``costSpreadUsd`` / ``costSlippageUsdPerSide`` / ``costCommissionUsdPerSide``
 (the :mod:`app.backtest.costs` defaults — used for the simulated net-PnL
 legs that feed the Kelly window, with the same math as the runner's books).
 Each close records ``DecisionRecord.exit_mid`` (rolled stop / target / bar
 close) so the runner books exits at the trailed stop, and
 ``DecisionRecord.kelly_pct`` (the Kelly pct applied to that bar's sizing).
+
+Strategy method (P2-2/P2-3)
+---------------------------
+The runner passes ``method`` plus, for ``fixed_fusion`` backtests, a resolved
+``forecast_direction`` proxy (see :func:`app.backtest.runner.forecast_direction_at`).
+The decision core runs **after** detection/sizing and only ever *replaces the
+direction* on an otherwise-valid, risk-cleared setup; no LLM is ever called in
+a backtest:
+
+* ``multi_agent`` — the legacy engine: the detector direction IS the trade
+  (byte-for-byte unchanged).
+* ``detector_only`` — identical to ``multi_agent`` (parity baseline).
+* ``fixed_fusion`` — :func:`app.agents.fusion.fuse_votes` with **deterministic
+  proxies for the LLM seats** (P2-3 option 1): the detector bias stands in for
+  the technical seat (so consensus holds by construction under
+  ``FIXED_FUSION_BACKTEST_MIN_AGREEMENT``) and macro is the calendar/session
+  gate already applied by the engine (no macro sentiment vote). The forecast
+  proxy is the real TimesFM terminal direction when a forecast stream is
+  supplied, else ``flat`` (non-contradiction then trivially holds). The rule
+  therefore only ever *vetoes* on a forecast contradiction — which is exactly
+  the fusion constraint this cheap, deterministic backtest is meant to test.
+  The LLM technical/macro *votes* are **not** tested here.
+* ``forecaster_only`` — refused by the runner without a forecast stream (honest
+  error); with a stream the direction comes from the TimesFM terminal path vs
+  the fixed threshold in :mod:`app.agents.fusion`.
 """
 
 from __future__ import annotations
@@ -56,6 +84,10 @@ from typing import Any
 
 import backtrader as bt  # type: ignore[import-untyped]
 
+from app.agents.fusion import (
+    FIXED_FUSION_BACKTEST_MIN_AGREEMENT,
+    fuse_votes,
+)
 from app.backtest.costs import (
     DEFAULT_SLIPPAGE_USD,
     DEFAULT_SPREAD_USD,
@@ -68,7 +100,7 @@ from app.risk import engine, trailing
 from app.risk.kelly import KellyTrade, kelly_risk_pct
 from app.risk.session import BlockedWindow, should_flatten
 from app.strategy import detector
-from app.strategy.detector import Direction
+from app.strategy.detector import DetectorResult, Direction
 from app.strategy.params import StrategyParams
 
 
@@ -87,6 +119,12 @@ class DecisionRecord:
     sim_open: bool
     trailing_sl: float | None
     exit_mid: float | None = None
+    #: Scaled-out leg on this bar (0.0 = none). A partial leaves the position
+    #: open, so ``sim_event == "partial"`` carries the leg and ``exit_mid`` is
+    #: None; a same-bar partial-then-TP close carries it alongside a ``"tp"``
+    #: event. The runner replays the leg into the trade's total P&L.
+    partial_lots: float = 0.0
+    partial_exit_mid: float | None = None
     kelly_pct: float | None = None
 
 
@@ -102,6 +140,27 @@ class SimPosition:
     entry_atr: float
     risk_distance: float
     excursion: float
+    #: Lots still running after any scaled-out leg (``None`` means ``lots``).
+    remaining_lots: float | None = None
+    partial_taken: bool = False
+    #: Net USD already banked by scaled-out legs of this position.
+    realized_partial_pnl: float = 0.0
+
+    @property
+    def open_lots(self) -> float:
+        """Lots still running (``lots`` until a partial scales out)."""
+        return self.lots if self.remaining_lots is None else self.remaining_lots
+
+
+@dataclass(frozen=True, slots=True)
+class SimRoll:
+    """Outcome of rolling one position over one bar (see :func:`roll_sim_position])."""
+
+    position: SimPosition | None
+    event: str | None
+    exit_mid: float | None = None
+    partial_lots: float = 0.0
+    partial_exit_mid: float | None = None
 
 
 def _rcfg(config: Any, name: str, default: Any) -> Any:
@@ -129,21 +188,62 @@ def _session_for_timestamp_ms(epoch_ms: int) -> str:
     return "newyork"
 
 
-def _sim_net_pnl(
+def sim_close_pnl(
     direction: Direction,
     lots: float,
     entry_mid: float,
     exit_mid: float,
     costs: CostConfig,
     spec: SymbolSpec,
+    *,
+    commission_sides: float = 2.0,
 ) -> float:
-    """Net USD outcome of one closed simulated trade (same math as the runner)."""
+    """Net USD of one closed leg, worsened by costs (shared by strategy + runner).
+
+    ``commission_sides`` is how many per-side commissions this leg owes. A
+    single all-in trade pays 2 (entry + exit, the historical behaviour); a
+    scaled-out leg pays 1 (its own exit) and the final leg keeps paying 2
+    (entry + its exit), so a partial adds exactly one side of commission.
+    """
     entry_fill = entry_fill_price(entry_mid, direction, costs)
     exit_fill = exit_fill_price(exit_mid, direction, costs)
     gross = exit_fill - entry_fill
     if direction == "short":
         gross = -gross
-    return gross * lots * spec.contract_size - 2 * costs.commission_usd_per_side
+    return gross * lots * spec.contract_size - commission_sides * costs.commission_usd_per_side
+
+
+def _maybe_partial(
+    pos: SimPosition,
+    *,
+    reach: float,
+    fraction: float | None,
+    at_r: float | None,
+    enabled: bool,
+) -> tuple[SimPosition, float, float] | None:
+    """Return ``(position-with-partial-banked, level, lots)`` or None (no partial).
+
+    ``reach`` is the bar's favourable extreme (high for longs, low for shorts);
+    the level is one R distance from entry (``entry ± risk * at_r``). The leg's
+    lots are the fraction of the still-open lots, so a partial is only ever
+    scaled off the remainder. Deciding on the closed bar's extreme keeps the
+    convention lookahead-safe (same as the SL/TP checks).
+    """
+    if not enabled or pos.partial_taken or fraction is None or at_r is None:
+        return None
+    if pos.direction == "long":
+        level = pos.entry + pos.risk_distance * at_r
+        reached = reach >= level
+    else:
+        level = pos.entry - pos.risk_distance * at_r
+        reached = reach <= level
+    if not reached:
+        return None
+    lots = pos.open_lots * fraction
+    if lots <= 0.0:
+        return None
+    updated = replace(pos, remaining_lots=pos.open_lots - lots, partial_taken=True)
+    return updated, level, lots
 
 
 def roll_sim_position(
@@ -154,16 +254,28 @@ def roll_sim_position(
     atr_trail_multiplier: float,
     break_even_buffer_points: float,
     point: float,
-) -> tuple[SimPosition | None, str | None, float | None]:
+    break_even_at_r: float | None = None,
+    partial_tp_fraction: float | None = None,
+    partial_tp_at_r: float | None = None,
+) -> SimRoll:
     """Roll ``pos`` over one closed ``bar``.
 
-    Returns ``(updated-or-None, event, exit_mid)`` where ``event`` is ``"sl``
-    / ``"tp"`` when the bar's extreme took the stop/target, else None.
-    ``exit_mid`` is the mid exit level for closes — the rolled (trailing-aware)
-    stop on ``"sl"``, the target on ``"tp"`` — else None. Excursion and the
-    ATR trail come from :func:`app.risk.trailing.compute_trailing_stop` with
-    the position's original risk distance (1R never drifts with the stop).
+    Returns a :class:`SimRoll`: the updated position (``None`` when the bar
+    closed it), the event (``"sl"`` / ``"tp"`` / ``"partial"`` / None), the
+    final-leg ``exit_mid`` on a close, and the scaled-out leg (``partial_lots``
+    + ``partial_exit_mid``) when a partial fired.
+
+    Ordering is conservative and matches the module's SL-before-TP tie-break:
+    the rolled (break-even/trailing-aware) stop is checked first, so a bar that
+    reaches both the partial level and a stop books the stop on the whole
+    position and takes no partial. A partial followed by the final TP on the
+    same bar is allowed (both are favourable) and books the partial first.
+    Excursion and the ATR trail come from
+    :func:`app.risk.trailing.compute_trailing_stop` with the position's original
+    risk distance (1R never drifts with the stop); ``break_even_at_r`` and a set
+    ``partial_tp_*`` only change behaviour when a sweep explicitly opts in.
     """
+    partial_enabled = partial_tp_fraction is not None and partial_tp_at_r is not None
     if pos.direction == "long":
         excursion = max(pos.excursion, bar.high)
         candidate = trailing.compute_trailing_stop(
@@ -178,14 +290,26 @@ def roll_sim_position(
             point=point,
             sl_distance=pos.risk_distance,
             current_sl=pos.sl,
+            break_even_at_r=break_even_at_r,
         )
         stop = candidate if candidate is not None else pos.sl
         updated = replace(pos, excursion=excursion, sl=stop)
         if bar.low <= stop:
-            return None, "sl", stop
+            return SimRoll(None, "sl", stop)
+        roll = SimRoll(updated, None, None)
+        partial_leg = _maybe_partial(
+            updated,
+            reach=bar.high,
+            fraction=partial_tp_fraction,
+            at_r=partial_tp_at_r,
+            enabled=partial_enabled,
+        )
+        if partial_leg is not None:
+            updated, partial_mid, partial_lots = partial_leg
+            roll = SimRoll(updated, "partial", None, partial_lots, partial_mid)
         if bar.high >= pos.tp:
-            return None, "tp", pos.tp
-        return updated, None, None
+            return SimRoll(None, "tp", pos.tp, roll.partial_lots, roll.partial_exit_mid)
+        return roll
     excursion = min(pos.excursion, bar.low)
     candidate = trailing.compute_trailing_stop(
         entry=pos.entry,
@@ -199,14 +323,26 @@ def roll_sim_position(
         point=point,
         sl_distance=pos.risk_distance,
         current_sl=pos.sl,
+        break_even_at_r=break_even_at_r,
     )
     stop = candidate if candidate is not None else pos.sl
     updated = replace(pos, excursion=excursion, sl=stop)
     if bar.high >= stop:
-        return None, "sl", stop
+        return SimRoll(None, "sl", stop)
+    roll = SimRoll(updated, None, None)
+    partial_leg = _maybe_partial(
+        updated,
+        reach=bar.low,
+        fraction=partial_tp_fraction,
+        at_r=partial_tp_at_r,
+        enabled=partial_enabled,
+    )
+    if partial_leg is not None:
+        updated, partial_mid, partial_lots = partial_leg
+        roll = SimRoll(updated, "partial", None, partial_lots, partial_mid)
     if bar.low <= pos.tp:
-        return None, "tp", pos.tp
-    return updated, None, None
+        return SimRoll(None, "tp", pos.tp, roll.partial_lots, roll.partial_exit_mid)
+    return roll
 
 
 class GoldStrategy(bt.Strategy):  # type: ignore[misc]
@@ -226,6 +362,8 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
         ("atr_trail_multiplier", 2.0),
         ("break_even_buffer_points", 10.0),
         ("trade_enabled", True),
+        ("method", "multi_agent"),
+        ("forecast_directions", ()),
     )
 
     def __init__(self) -> None:
@@ -247,6 +385,14 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
         self._trail_mult: float = float(self.p.atr_trail_multiplier)
         self._be_buffer: float = float(self.p.break_even_buffer_points)
         self._trade_enabled: bool = bool(self.p.trade_enabled)
+        self._method: str = str(self.p.method)
+        # Index-aligned forecast proxies over ``p.m15_bars`` (empty = none). Each
+        # entry is a setup direction ("long"/"short") or None (no usable
+        # forecast). ``fixed_fusion`` reads it as the TimesFM terminal direction;
+        # ``forecaster_only`` reads it as the resolved method direction. The
+        # runner builds it from a supplied ``ForecastResult`` stream, else from
+        # the real TimesFM terminal path per anchor (lazy, one window per setup).
+        self._forecast_directions: tuple[str | None, ...] = tuple(self.p.forecast_directions or ())
         self._cursor = 0
         self._h1_end = 0
         self._h4_end = 0
@@ -295,6 +441,44 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
             if self.getposition(data).size != 0:
                 self.close(data=data)
 
+    def _method_allows(
+        self, outcome: DetectorResult, direction: Direction, *, bar_index: int
+    ) -> bool:
+        """Apply the P2-2 decision core to an already-valid setup (no LLM).
+
+        ``multi_agent``/``detector_only`` return True unchanged. ``fixed_fusion``
+        runs :func:`app.agents.fusion.fuse_votes` with deterministic proxies: the
+        detector bias is the technical vote, macro is the engine's calendar gate
+        (no sentiment vote, so it abstains), and the forecast proxy is the
+        bar-indexed stream entry (``flat`` when unknown). The bias always equals
+        the detector direction here, so the rule's only reachable outcome beyond
+        pass-through is a forecast-contradiction veto. ``forecaster_only``
+        requires the resolved forecast direction to match the detector setup.
+        """
+        _ = outcome
+        if self._method in ("multi_agent", "detector_only"):
+            return True
+        resolved = self._method_direction(bar_index)
+        if self._method == "forecaster_only":
+            return resolved is not None and resolved == direction
+        if self._method == "fixed_fusion":
+            fused = fuse_votes(
+                bias=direction,
+                technical_vote=direction,
+                macro_vote="neutral",
+                forecast_direction=resolved or "flat",
+                trader_veto=False,
+                min_agreement=FIXED_FUSION_BACKTEST_MIN_AGREEMENT,
+            )
+            return fused.decision == "trade"
+        return True
+
+    def _method_direction(self, bar_index: int) -> str | None:
+        """Resolved forecast direction for the bar at ``bar_index`` (or None)."""
+        if 0 <= bar_index < len(self._forecast_directions):
+            return self._forecast_directions[bar_index]
+        return None
+
     def _on_bar(self) -> None:
         if self._cursor >= len(self._m15):
             return
@@ -322,7 +506,7 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
             diff = bar.close - self._sim.entry
             if self._sim.direction == "short":
                 diff = -diff
-            unreal = diff * self._sim.lots * self._spec.contract_size
+            unreal = diff * self._sim.open_lots * self._spec.contract_size
         equity_now = self._base_equity + self._realized + unreal
         day_key = ts.date()
         if self._day_key is None:
@@ -338,6 +522,11 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
         session_allowed = self._allowed_sessions is None or (
             _session_for_timestamp_ms(bar.time * 1000) in self._allowed_sessions
         )
+        # Hour-level entry block (``StrategyParams.blocked_hours_utc``, post-mortem
+        # §4.4 / P3-3): a distinct reason from the session veto so the operator can
+        # tell which gate fired. Empty by default → no behavioural change.
+        hour_blocked = ts.hour in self._sparams.blocked_hours_utc
+        entry_allowed = session_allowed and not hour_blocked
         # Kelly window (plan §5.2) from SIMULATED closed trades in this run:
         # last 50, min 20, 12-month guard. Below the minimum kelly_risk_pct
         # returns the fixed cap, i.e. no shrink — identical to skipping Kelly.
@@ -355,7 +544,7 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
                     ticket=self._next_ticket,
                     symbol=self._spec.symbol,
                     side=self._sim.direction,
-                    volume=self._sim.lots,
+                    volume=self._sim.open_lots,
                     price_open=self._sim.entry,
                     sl=self._sim.sl,
                     tp=self._sim.tp,
@@ -375,13 +564,11 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
             direction = setup.direction
             entry_price = setup.trigger_price
             sl_dist = engine.sl_distance_from_atr(atr_value, self._risk_config)
-            if not session_allowed:
-                veto_gate = "session"
+            if not entry_allowed:
+                veto_gate = "hour" if session_allowed else "session"
             else:
                 sizing = engine.evaluate(
-                    engine.TradeIdea(
-                        sl_distance=sl_dist, price=entry_price, direction=direction
-                    ),
+                    engine.TradeIdea(sl_distance=sl_dist, price=entry_price, direction=direction),
                     equity=equity_now,
                     config=self._risk_config,
                     spec=self._spec,
@@ -402,51 +589,96 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
                     lots = sizing.lots
                 else:
                     veto_gate = sizing.veto.gate
-                    if veto_gate == "drawdown" and isinstance(
-                        sizing.veto.observed, (int, float)
-                    ):
-                        cooldown_h = float(
-                            _rcfg(self._risk_config, "coolingOffHours", 24)
-                        )
+                    if veto_gate == "drawdown" and isinstance(sizing.veto.observed, (int, float)):
+                        cooldown_h = float(_rcfg(self._risk_config, "coolingOffHours", 24))
                         self._dd_cooldown_until = ts + timedelta(hours=cooldown_h)
-        elif not session_allowed and setup is not None:
-            veto_gate = "session"
+        elif not entry_allowed and setup is not None:
+            veto_gate = "hour" if session_allowed else "session"
+        # P2-2/P2-3 method decision core: runs after detection/sizing and only
+        # ever replaces an already-valid direction. A non-trade method outcome
+        # clears the size so the open block below cannot fire.
+        if (
+            setup is not None
+            and direction is not None
+            and not self._method_allows(outcome, direction, bar_index=self._cursor - 1)
+        ):
+            direction = None
+            entry_price = None
+            lots = 0.0
         flatten = should_flatten(ts, flat_time=self._flat_time)
 
         event: str | None = None
         exit_mid: float | None = None
+        partial_lots = 0.0
+        partial_exit_mid: float | None = None
         if self._sim is not None:
-            rolled, event, exit_mid = roll_sim_position(
-                self._sim,
+            closed = self._sim
+            rolled = roll_sim_position(
+                closed,
                 bar,
                 trailing_enabled=self._trailing_enabled,
                 atr_trail_multiplier=self._trail_mult,
                 break_even_buffer_points=self._be_buffer,
                 point=self._spec.point,
+                break_even_at_r=self._sparams.break_even_at_r,
+                partial_tp_fraction=self._sparams.partial_tp_fraction,
+                partial_tp_at_r=self._sparams.partial_tp_at_r,
             )
-            if event in ("sl", "tp") and self._sim is not None and exit_mid is not None:
-                closed = self._sim
-                pnl = _sim_net_pnl(
+            event, exit_mid = rolled.event, rolled.exit_mid
+            partial_lots, partial_exit_mid = rolled.partial_lots, rolled.partial_exit_mid
+            # Total P&L banked by scaled-out legs (prior bars + this bar).
+            banked = closed.realized_partial_pnl
+            if partial_lots > 0.0 and partial_exit_mid is not None:
+                # The scaled-out leg pays one exit commission; the entry side is
+                # charged once by the final leg, matching an all-in trade's two
+                # sides. The remainder keeps running to the original TP/SL.
+                leg_pnl = sim_close_pnl(
                     closed.direction,
-                    closed.lots,
+                    partial_lots,
+                    closed.entry,
+                    partial_exit_mid,
+                    self._costs,
+                    self._spec,
+                    commission_sides=1.0,
+                )
+                self._realized += leg_pnl
+                banked += leg_pnl
+            if event in ("sl", "tp") and exit_mid is not None:
+                final_lots = closed.open_lots - partial_lots
+                pnl = sim_close_pnl(
+                    closed.direction,
+                    final_lots,
                     closed.entry,
                     exit_mid,
                     self._costs,
                     self._spec,
                 )
                 self._realized += pnl
-                self._closed.append(KellyTrade(pnl=pnl, closed_at_ms=bar.time * 1000))
+                self._closed.append(KellyTrade(pnl=pnl + banked, closed_at_ms=bar.time * 1000))
                 self._next_ticket += 1
-            self._sim = rolled
+            elif event == "partial" and rolled.position is not None:
+                rolled = SimRoll(
+                    replace(rolled.position, realized_partial_pnl=banked), event, exit_mid
+                )
+            self._sim = rolled.position
         if flatten and self._sim is not None and event is None:
             closed = self._sim
             exit_mid = bar.close
-            pnl = _sim_net_pnl(
-                closed.direction, closed.lots, closed.entry, exit_mid,
-                self._costs, self._spec,
+            pnl = sim_close_pnl(
+                closed.direction,
+                closed.open_lots,
+                closed.entry,
+                exit_mid,
+                self._costs,
+                self._spec,
             )
             self._realized += pnl
-            self._closed.append(KellyTrade(pnl=pnl, closed_at_ms=bar.time * 1000))
+            self._closed.append(
+                KellyTrade(
+                    pnl=pnl + closed.realized_partial_pnl,
+                    closed_at_ms=bar.time * 1000,
+                )
+            )
             self._next_ticket += 1
             self._sim = None
             event = "flatten-close"
@@ -454,7 +686,7 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
             self._sim is None
             and event is None
             and not flatten
-            and session_allowed
+            and entry_allowed
             and entry_price is not None
             and direction is not None
             and atr_value is not None
@@ -495,7 +727,7 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
             post_diff = bar.close - self._sim.entry
             if self._sim.direction == "short":
                 post_diff = -post_diff
-            post_unreal = post_diff * self._sim.lots * self._spec.contract_size
+            post_unreal = post_diff * self._sim.open_lots * self._spec.contract_size
         self._prev_equity = self._base_equity + self._realized + post_unreal
         self._peak = max(self._peak, self._prev_equity)
 
@@ -512,9 +744,18 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
                 sim_open=self._sim is not None,
                 trailing_sl=self._sim.sl if self._sim is not None else None,
                 exit_mid=exit_mid,
+                partial_lots=partial_lots,
+                partial_exit_mid=partial_exit_mid,
                 kelly_pct=kelly_pct,
             )
         )
 
 
-__all__ = ["DecisionRecord", "GoldStrategy", "SimPosition", "roll_sim_position"]
+__all__ = [
+    "DecisionRecord",
+    "GoldStrategy",
+    "SimPosition",
+    "SimRoll",
+    "roll_sim_position",
+    "sim_close_pnl",
+]

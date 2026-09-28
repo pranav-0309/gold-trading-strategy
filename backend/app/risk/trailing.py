@@ -12,6 +12,13 @@ Behaviour (gated by ``enabled``):
   (default 2.0) behind the excursion, ratcheting only in the favourable
   direction — never loosening past ``current_sl``.
 
+``break_even_at_r`` (default ``None`` = 1.0, i.e. the historical behaviour)
+overrides the R multiple at which the stop first moves: the break-even level
+and the ATR trail both trigger off it. Setting it also arms a break-even-only
+move when ``enabled=False`` — so an operator can run "break even at +0.5R"
+without the ATR trail (the post-mortem §4.2 lever). ``None`` reproduces the
+previous byte-for-byte behaviour.
+
 Pure module: stdlib only. No MT5/Mongo/FastAPI/Backtrader imports.
 """
 
@@ -35,6 +42,7 @@ def compute_trailing_stop(
     point: float = 0.01,
     sl_distance: float | None = None,
     current_sl: float | None = None,
+    break_even_at_r: float | None = None,
 ) -> float | None:
     """Return the new stop price, or ``None`` to hold the current stop.
 
@@ -42,25 +50,38 @@ def compute_trailing_stop(
     entry. ``sl_distance`` defaults to ``entry_atr × 1.5`` (plan §5.1.1);
     1R is measured from it. ``current`` is accepted for call-site symmetry
     with the Phase 5 loop and is otherwise unused.
+
+    ``break_even_at_r`` is the R multiple at which the stop first moves to
+    entry ± buffer (and the ATR trail is armed). ``None`` preserves the
+    historical +1R trigger. A value below the default arms only the
+    break-even move when ``enabled`` is False, letting a caller run
+    R-triggered break-even without the trailing trail.
     """
     _ = current
-    if not enabled:
+    trigger_r = 1.0 if break_even_at_r is None else break_even_at_r
+    if trigger_r <= 0.0:
+        return None
+    if not enabled and break_even_at_r is None:
         return None
     risk = sl_distance if sl_distance is not None else entry_atr * 1.5
     if risk <= 0.0:
         return None
     buffer = break_even_buffer_points * point
-    trail_dist = entry_atr * atr_trail_multiplier
+    trigger = risk * trigger_r
     if direction == "long":
-        if excursion < entry + risk:
+        if excursion < entry + trigger:
             return None
-        candidate = max(entry + buffer, excursion - trail_dist)
+        candidate = entry + buffer
+        if enabled:
+            candidate = max(candidate, excursion - entry_atr * atr_trail_multiplier)
         if current_sl is not None:
             candidate = max(candidate, current_sl)
         return candidate
-    if excursion > entry - risk:
+    if excursion > entry - trigger:
         return None
-    candidate = min(entry - buffer, excursion + trail_dist)
+    candidate = entry - buffer
+    if enabled:
+        candidate = min(candidate, excursion + entry_atr * atr_trail_multiplier)
     if current_sl is not None:
         candidate = min(candidate, current_sl)
     return candidate

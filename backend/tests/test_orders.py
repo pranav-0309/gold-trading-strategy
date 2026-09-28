@@ -12,8 +12,10 @@ scripted subclass, plus in-memory writer/audit doubles. No Mongo fixture.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
+
+import pytest
 
 from app.broker.base import MarketClosed, PositionData, TransientIpcError
 from app.broker.fake import FakeBroker, make_spec
@@ -22,15 +24,19 @@ from app.live.orders import (
     GateSnapshot,
     InMemoryOrderAudit,
     OrderProposal,
+    _new_fill_since,
+    _record_fill,
     build_order_comment,
     entry_drift_points,
     place_order,
     revalidate,
 )
+from app.risk.session import session_for_timestamp
 
 GOLD = "XAUUSD-VIP"
 ENTRY = 2650.0
 NOW = datetime(2026, 9, 16, 12, 0, 0)  # Wednesday noon UTC: session open, no rollover
+NOW_MS = int(datetime(2026, 9, 16, 12, 0, tzinfo=UTC).timestamp() * 1000)
 
 
 async def _no_sleep(_: float) -> None:
@@ -92,6 +98,7 @@ class MemoryLegWriter:
         externally_opened: bool = False,
         actor: str = "loop",
         reason: str | None = None,
+        method: str | None = None,
     ) -> str:
         self.opens.append(
             {
@@ -100,8 +107,12 @@ class MemoryLegWriter:
                 "direction": direction,
                 "lots": lots,
                 "entry": entry,
+                "session": session,
+                "openedAt": opened_at_ms,
                 "setupId": setup_id,
                 "agentRunId": agent_run_id,
+                "method": method,
+                "riskInputs": risk_inputs,
             }
         )
         return f"mem-{ticket}"
@@ -461,3 +472,82 @@ async def test_invalid_lots_never_sends() -> None:
     assert outcome.reason == "invalid-lots"
     assert outcome.attempts == 0
     assert broker.orders_sent == []
+
+
+# ---------------------------------------------------------------------------
+# P0-2 — session derivation + P0-5 reconcile-read observability
+# ---------------------------------------------------------------------------
+
+
+async def test_record_fill_derives_valid_session_from_opened_at_ms() -> None:
+    trades = MemoryLegWriter()
+    await _record_fill(
+        trades,
+        ticket=42,
+        proposal=_proposal(),  # session defaults to the literal "live"
+        lots=0.01,
+        fill_price=ENTRY,
+        opened_at_ms=NOW_MS,
+    )
+
+    assert len(trades.opens) == 1
+    assert trades.opens[0]["session"] == session_for_timestamp(NOW_MS)
+    assert trades.opens[0]["session"] == "london"
+    assert trades.opens[0]["session"] != "live"
+
+
+async def test_record_fill_keeps_explicit_known_session() -> None:
+    trades = MemoryLegWriter()
+    await _record_fill(
+        trades,
+        ticket=42,
+        proposal=_proposal(session="newyork"),
+        lots=0.01,
+        fill_price=ENTRY,
+        opened_at_ms=NOW_MS,
+    )
+
+    assert trades.opens[0]["session"] == "newyork"
+
+
+async def test_new_fill_since_logs_warning_and_returns_none_on_broker_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    broker = FakeBroker()
+    broker.fail_with["positions"] = MarketClosed("no quotes")
+
+    with caplog.at_level(logging.WARNING):
+        result = await _new_fill_since(broker, frozenset(), GOLD)
+
+    assert result is None
+    assert "reconcile read failed" in caplog.text
+
+
+async def test_record_fill_persists_entry_atr_and_sl_distance() -> None:
+    """Review F3: entry ATR/SL distance ride onto the leg so live trailing works."""
+    trades = MemoryLegWriter()
+    await _record_fill(
+        trades,
+        ticket=42,
+        proposal=_proposal(atr=2.5, sl_distance=5.0),
+        lots=0.01,
+        fill_price=ENTRY,
+        opened_at_ms=NOW_MS,
+    )
+    assert trades.opens[0]["riskInputs"] == {"atr": 2.5, "slDistance": 5.0}
+
+
+async def test_record_fill_omits_risk_inputs_when_atr_unknown() -> None:
+    """No ATR → no riskInputs, so behaviour is exactly as before (trailing skipped)."""
+    trades = MemoryLegWriter()
+    await _record_fill(
+        trades,
+        ticket=42,
+        proposal=_proposal(),  # atr/sl_distance default None
+        lots=0.01,
+        fill_price=ENTRY,
+        opened_at_ms=NOW_MS,
+    )
+    assert trades.opens[0]["riskInputs"] is None

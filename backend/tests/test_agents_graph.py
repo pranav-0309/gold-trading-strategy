@@ -201,8 +201,132 @@ async def test_graph_forecast_error_flags_degraded_and_proceeds() -> None:
     assert forecast_steps[0].error_code == "dxy-gap-abort"
 
 
-# --- repository (§8.5) ------------------------------------------------------
+async def test_graph_threads_detector_bias_into_forecast_prompt() -> None:
+    """P1-3: the setup's H4 bias reaches the forecast LLM user prompt."""
+    llm = FakeLLM()
+    result = await run_pipeline(make_deps(llm))  # make_setup() bias="bullish"
+    assert result.outcome == "trade"
+    forecast_calls = [call for call in llm.calls if call[0] == "forecast"]
+    assert forecast_calls
+    assert "Detector H4 bias: bullish." in forecast_calls[0][2]
 
+
+# --- P2-2 strategy method: fixed_fusion -------------------------------------
+
+
+def _fusion_deps(llm: FakeLLM, **overrides: Any) -> GraphDeps:
+    return make_deps(llm, method="fixed_fusion", **overrides)
+
+
+async def test_multi_agent_default_is_behaviorally_unchanged() -> None:
+    """Guard: no method (legacy) == explicit ``multi_agent``; no fusion node."""
+    implicit = await run_pipeline(make_deps(FakeLLM()))
+    explicit = await run_pipeline(make_deps(FakeLLM(), method="multi_agent"))
+    assert implicit.outcome == explicit.outcome == "trade"
+    assert implicit.proposal == explicit.proposal
+    assert [s.agent for s in implicit.steps] == [s.agent for s in explicit.steps]
+    assert "fusion" not in {s.agent for s in explicit.steps}
+
+
+async def test_fixed_fusion_applies_rule_for_consensus_trade() -> None:
+    """Technical long + macro bullish + forecast up agree with the long bias."""
+    llm = FakeLLM()
+    llm.script(
+        "macro",
+        '{"sentiment": "bullish", "event_risk": "none", "confidence": 0.6, '
+        '"rationale": "USD soft."}',
+    )
+    result = await run_pipeline(_fusion_deps(llm))
+    assert result.outcome == "trade"
+    assert result.proposal is not None
+    assert result.proposal["direction"] == "long"
+    assert result.proposal["entry"] == 2650.0
+    fusion_steps = [step for step in result.steps if step.agent == "fusion"]
+    assert len(fusion_steps) == 1
+    assert fusion_steps[0].output["rule_trace"]["rule"] == "fusion-trade"
+
+
+async def test_fixed_fusion_llm_trade_with_one_vote_never_initiates() -> None:
+    """The LLM trader says "trade long" but only one seat agrees → pass.
+
+    Default fixture: technical long, macro neutral (abstains) → only 1 of 2
+    agreeing seats, so the fused rule abstains despite the LLM's trade call.
+    """
+    result = await run_pipeline(_fusion_deps(FakeLLM()))
+    assert result.outcome == "pass"
+    assert result.reason == "fusion-no-consensus"
+    assert result.proposal is None
+    fusion_steps = [step for step in result.steps if step.agent == "fusion"]
+    assert len(fusion_steps) == 1
+    assert fusion_steps[0].output["rule_trace"]["agreement_count"] == 1
+
+
+async def test_fixed_fusion_llm_pass_is_a_veto() -> None:
+    """Consensus + forecast agree but the LLM trader passes → veto."""
+    llm = FakeLLM()
+    llm.script(
+        "macro",
+        '{"sentiment": "bullish", "event_risk": "none", "confidence": 0.6, '
+        '"rationale": "USD soft."}',
+    )
+    llm.script(
+        "trader",
+        '{"decision": "pass", "direction": "none", "confidence": 0.4, '
+        '"rationale": "Not convinced."}',
+    )
+    result = await run_pipeline(_fusion_deps(llm))
+    assert result.outcome == "pass"
+    assert result.reason == "fusion-trader-veto"
+    assert result.proposal is None
+
+
+async def test_fixed_fusion_forecast_contradiction_abstains() -> None:
+    """Consensus long but the forecast points down → contradiction ⇒ pass."""
+    llm = FakeLLM()
+    llm.script(
+        "macro",
+        '{"sentiment": "bullish", "event_risk": "none", "confidence": 0.6, '
+        '"rationale": "USD soft."}',
+    )
+    llm.script_tools(
+        "forecast",
+        [
+            {
+                "final": '{"direction": "down", "expected_move_pct": 0.25, '
+                '"uncertainty": 0.3, "rationale": "Bands widen lower."}'
+            }
+        ],
+    )
+    result = await run_pipeline(_fusion_deps(llm))
+    assert result.outcome == "pass"
+    assert result.reason == "fusion-forecast-contradiction"
+
+
+async def test_fixed_fusion_noncontradicting_forecast_still_trades() -> None:
+    """A flat forecast never blocks an otherwise-valid fused trade."""
+    llm = FakeLLM()
+    llm.script(
+        "macro",
+        '{"sentiment": "bullish", "event_risk": "none", "confidence": 0.6, '
+        '"rationale": "USD soft."}',
+    )
+    llm.script_tools(
+        "forecast",
+        [
+            {
+                "final": '{"direction": "flat", "expected_move_pct": 0.0, '
+                '"uncertainty": 0.5, "rationale": "Ranges."}'
+            }
+        ],
+    )
+    result = await run_pipeline(_fusion_deps(llm))
+    assert result.outcome == "trade"
+    assert result.proposal["direction"] == "long"
+
+
+
+
+# --- repository (§8.5) ------------------------------------------------------
 
 async def test_repository_round_trip_shapes_contract_agent_run() -> None:
     result = await run_pipeline(make_deps(FakeLLM(), run_id="run-contract-1"))

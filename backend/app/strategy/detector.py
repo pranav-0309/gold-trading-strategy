@@ -17,19 +17,59 @@ Pipeline (fixed order, first applicable stage decides the reasons):
 2. H1 levels (fractal-2 swings over ``level_lookback`` bars + round numbers
    every ``round_step`` USD via :mod:`app.strategy.levels`): the M15 trigger
    close must sit within ``level_touch_atr`` × M15 ATR-at-trigger of a level
-   (boundary inclusive).
+   (boundary inclusive). With ``reject_near_level_entries=True`` only tested
+   swings (≥2 touches) qualify — bare round numbers are dropped (see
+   :mod:`app.strategy.levels`, post-mortem F8).
 3. M15 confirmation on the closed trigger bar: RSI in the directional zone
    (inclusive bounds) AND a rejection candle (``wick_fraction`` via
    :mod:`app.strategy.candles`). A bar confirming only the counter-bias
    direction reports ``wrong-bias``.
+4. Exhaustion/reversal gates (post-mortem RC-1, remediation F6), appended
+   after the existing bias/level checks and after the counter-bias veto, so a
+   counter-trend bar still reports ``wrong-bias`` rather than hiding behind a
+   trend-aligned gate. Each is inert unless its ``StrategyParams`` knob is set.
+   They are evaluated **bias-first**, so the most explanatory reason wins:
+
+   a. ``min_distance_from_extreme_atr`` (X) → ``too-close-to-extreme``: block a
+      short whose trigger close is within ``X × ATR`` of the low of the prior
+      ``atr_period`` bars (shorting into the low after a rejection off it);
+      mirrored for longs vs the window high. The trigger bar itself is excluded
+      from the window so the gate reads the *pre-trigger* extreme, not the bar
+      being judged. Blocks when ``close - low <= X × ATR`` (boundary inclusive:
+      exactly X × ATR counts as too close).
+   b. ``require_new_low_bars`` (M) → ``no-new-extreme``: a short is allowed
+      when the trigger bar is the lowest of the last ``M + 1`` bars (it made a
+      new M-bar low), **or** when some bar within the last ``M`` undercut its
+      own prior-``M`` lows (a recent new low — the move is still extending).
+      It is blocked when the trigger is not the window minimum and no recent
+      bar made a new low: the down-move has stopped extending, i.e. it is
+      exhausted (Sep-24: four shorts after the 4244 bottom, none after a new
+      low). Mirrored via ``require_new_high_bars`` for longs.
+   c. ``max_consecutive_higher_lows`` (K) → ``structure-reversal``: block a
+      short when the last K+1 M15 bars print consecutively higher lows (the
+      bounce structure); mirrored via ``max_consecutive_lower_highs``.
+
+   The gates apply **symmetrically** — the same rules run for the aligned
+   direction whichever side the bias is on (mirroring ``wrong-bias``).
 
 Reason vocabulary: ``forming-bar``, ``insufficient-data``, ``neutral-bias``
 (plus ``ema-cross`` | ``ema-separation`` | ``price-vs-ema-fail``),
-``no-level-touch``, ``rsi-zone-fail``, ``no-rejection``, ``wrong-bias``,
-``setup-ok``.
+``no-level-touch``, ``long-disabled``, ``rsi-zone-fail``, ``no-rejection``,
+``wrong-bias``, ``too-close-to-extreme``, ``no-new-extreme``,
+``structure-reversal``, ``setup-ok``.
 
-Pure module: :mod:`app.broker.base` value types + Wave 1 strategy modules
-only. No MT5/Mongo/FastAPI/Backtrader imports.
+Long-book / session knobs (post-mortem §4.4, remediation P3-3), all inert at
+their defaults:
+
+* ``allow_longs=False`` blocks a long-bias candidate (level touched) with
+  ``long-disabled``; short bias is untouched. Placed after the level check so
+  ``no-level-touch`` stays the more specific reason.
+* ``session_rsi_bands`` replaces a ``(session, side)`` RSI zone for the
+  trigger bar's session (classified with the same UTC-hour classifier the
+  backtest/live session gate uses). Only the confirmation zone is affected.
+
+Pure module: :mod:`app.broker.base` / :mod:`app.risk` value types + Wave 1
+strategy modules only. No MT5/Mongo/FastAPI/Backtrader imports.
 """
 
 from __future__ import annotations
@@ -37,6 +77,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from app.risk.session import session_for_timestamp
 from app.risk.types import BarSeries
 from app.strategy import candles, indicators, levels
 from app.strategy.params import StrategyParams
@@ -69,6 +110,29 @@ class DetectorResult:
     atr: float | None
 
 
+def _rsi_zones(
+    trigger_time_s: int, params: StrategyParams
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Resolve the ``(long_zone, short_zone)`` RSI bounds for this trigger bar.
+
+    Global bounds by default; a :class:`~app.strategy.params.SessionRsiBand`
+    whose session matches the trigger bar replaces the matching side's zone.
+    """
+    long_zone = (params.rsi_long_min, params.rsi_long_max)
+    short_zone = (params.rsi_short_min, params.rsi_short_max)
+    if not params.session_rsi_bands:
+        return long_zone, short_zone
+    session = session_for_timestamp(trigger_time_s * 1000)
+    for band in params.session_rsi_bands:
+        if band.session != session:
+            continue
+        if band.side == "long":
+            long_zone = (band.min, band.max)
+        else:
+            short_zone = (band.min, band.max)
+    return long_zone, short_zone
+
+
 def _h4_bias(h4: BarSeries, params: StrategyParams) -> tuple[Bias, str | None]:
     """H4 EMA bias; second element is the neutral detail (None when biased)."""
     closes = [b.close for b in h4]
@@ -89,12 +153,15 @@ def _h4_bias(h4: BarSeries, params: StrategyParams) -> tuple[Bias, str | None]:
     return ("neutral", "price-vs-ema-fail")
 
 
-def _touched_level(
-    price: float, h1: BarSeries, atr: float, params: StrategyParams
-) -> float | None:
+def _touched_level(price: float, h1: BarSeries, atr: float, params: StrategyParams) -> float | None:
     """Nearest H1 level within ``level_touch_atr`` × ATR (inclusive), if any."""
     candidate_levels = levels.find_levels(
-        h1, lookback=params.level_lookback, round_step=params.round_step
+        h1,
+        lookback=params.level_lookback,
+        round_step=params.round_step,
+        require_tested=params.reject_near_level_entries,
+        touch_atr=params.level_touch_atr,
+        atr=atr,
     )
     if not candidate_levels:
         return None
@@ -106,6 +173,85 @@ def _touched_level(
         if dist <= tolerance + _EPS and (best is None or dist < best_dist):
             best, best_dist = lvl, dist
     return best
+
+
+def _window_high_low(m15: BarSeries, trigger_idx: int, lookback: int) -> tuple[float, float]:
+    """High/low of the bars *before* ``trigger_idx`` over at most ``lookback`` bars."""
+    start = max(0, trigger_idx - lookback)
+    window = m15[start:trigger_idx]
+    if not window:
+        return (m15[trigger_idx].high, m15[trigger_idx].low)
+    return (max(b.high for b in window), min(b.low for b in window))
+
+
+def _made_new_extreme(direction: Direction, m15: BarSeries, j: int, bars: int) -> bool:
+    """True when bar ``j`` undercut the prior ``bars`` lows (mirror: overshot highs)."""
+    start = max(0, j - bars)
+    if start == j:
+        return False
+    if direction == "short":
+        return m15[j].low < min(m15[k].low for k in range(start, j))
+    return m15[j].high > max(m15[k].high for k in range(start, j))
+
+
+def _too_close_to_extreme(
+    direction: Direction, m15: BarSeries, trigger_idx: int, atr: float, params: StrategyParams
+) -> bool:
+    """Block a setup whose close sits within X × ATR of the pre-trigger extreme."""
+    mult = params.min_distance_from_extreme_atr
+    if mult is None:
+        return False
+    close = m15[trigger_idx].close
+    high, low = _window_high_low(m15, trigger_idx, params.atr_period)
+    distance = close - low if direction == "short" else high - close
+    return distance <= mult * atr + _EPS
+
+
+def _no_new_extreme(
+    direction: Direction, m15: BarSeries, trigger_idx: int, params: StrategyParams
+) -> bool:
+    """Block a setup when the extreme stopped extending (failed-low/high rule).
+
+    A short is allowed while the newest of the last ``bars + 1`` bars is the
+    lowest (the trigger undercut its M predecessors); otherwise it is allowed
+    only when the most recent new low is *not* stale, i.e. some bar within the
+    last ``bars`` undercut its own prior-``bars`` lows. When neither holds the
+    move has stopped making lows → blocked.
+    """
+    bars = params.require_new_low_bars if direction == "short" else params.require_new_high_bars
+    if bars is None:
+        return False
+    extreme_idx = (
+        min(range(max(0, trigger_idx - bars), trigger_idx + 1), key=lambda i: m15[i].low)
+        if direction == "short"
+        else max(range(max(0, trigger_idx - bars), trigger_idx + 1), key=lambda i: m15[i].high)
+    )
+    if extreme_idx == trigger_idx:
+        return False
+    return not any(
+        _made_new_extreme(direction, m15, j, bars)
+        for j in range(max(bars, trigger_idx - bars), trigger_idx)
+    )
+
+
+def _structure_reversal(
+    direction: Direction, m15: BarSeries, trigger_idx: int, params: StrategyParams
+) -> bool:
+    """Block a setup preceded by K consecutively higher lows / lower highs."""
+    k = (
+        params.max_consecutive_higher_lows
+        if direction == "short"
+        else params.max_consecutive_lower_highs
+    )
+    if k is None:
+        return False
+    start = trigger_idx - k
+    if start < 0:
+        return False
+    return all(
+        m15[i].low > m15[i - 1].low if direction == "short" else m15[i].high < m15[i - 1].high
+        for i in range(start + 1, trigger_idx + 1)
+    )
 
 
 def evaluate(
@@ -123,9 +269,7 @@ def evaluate(
     need_h4 = max(resolved.ema_slow + 1, resolved.atr_period)
     need_m15 = max(resolved.rsi_period + 1, resolved.atr_period)
     if len(h4) < need_h4 or len(h1) < 1 or len(m15) < need_m15:
-        return DetectorResult(
-            bias="neutral", setup=None, reasons=("insufficient-data",), atr=None
-        )
+        return DetectorResult(bias="neutral", setup=None, reasons=("insufficient-data",), atr=None)
     bias, bias_detail = _h4_bias(h4, resolved)
     atr_trigger = indicators.atr(m15, resolved.atr_period)[-1]
     trigger = m15[-1]
@@ -137,12 +281,17 @@ def evaluate(
         )
     touched = _touched_level(price, h1, atr_trigger, resolved)
     if touched is None:
-        return DetectorResult(
-            bias=bias, setup=None, reasons=("no-level-touch",), atr=atr_trigger
-        )
+        return DetectorResult(bias=bias, setup=None, reasons=("no-level-touch",), atr=atr_trigger)
+    if bias == "long" and not resolved.allow_longs:
+        # Long book gated off (post-mortem §4.4): report the specific reason
+        # rather than falling through to a misleading RSI/rejection failure.
+        return DetectorResult(bias=bias, setup=None, reasons=("long-disabled",), atr=atr_trigger)
+    long_zone, short_zone = _rsi_zones(trigger.time, resolved)
+    long_min, long_max = long_zone
+    short_min, short_max = short_zone
     rsi_last = indicators.rsi([b.close for b in m15], resolved.rsi_period)[-1]
-    long_rsi = resolved.rsi_long_min <= rsi_last <= resolved.rsi_long_max
-    short_rsi = resolved.rsi_short_min <= rsi_last <= resolved.rsi_short_max
+    long_rsi = long_min <= rsi_last <= long_max
+    short_rsi = short_min <= rsi_last <= short_max
     long_rej = candles.is_bullish_rejection(
         trigger.open, trigger.high, trigger.low, trigger.close, resolved.wick_fraction
     )
@@ -157,10 +306,24 @@ def evaluate(
     else:
         aligned_ok, counter_ok = short_ok, long_ok
     if not aligned_ok and counter_ok:
-        return DetectorResult(
-            bias=bias, setup=None, reasons=("wrong-bias",), atr=atr_trigger
-        )
+        return DetectorResult(bias=bias, setup=None, reasons=("wrong-bias",), atr=atr_trigger)
     if aligned_ok:
+        trigger_idx = len(m15) - 1
+        # Exhaustion/reversal gates: only reachable for a trend-aligned bar
+        # that would otherwise fire, so they refine a candidate rather than
+        # mask a counter-trend (``wrong-bias``) or confirmation failure.
+        if _too_close_to_extreme(bias, m15, trigger_idx, atr_trigger, resolved):
+            return DetectorResult(
+                bias=bias, setup=None, reasons=("too-close-to-extreme",), atr=atr_trigger
+            )
+        if _no_new_extreme(bias, m15, trigger_idx, resolved):
+            return DetectorResult(
+                bias=bias, setup=None, reasons=("no-new-extreme",), atr=atr_trigger
+            )
+        if _structure_reversal(bias, m15, trigger_idx, resolved):
+            return DetectorResult(
+                bias=bias, setup=None, reasons=("structure-reversal",), atr=atr_trigger
+            )
         setup = Setup(
             direction=bias,
             bias=bias,

@@ -6,6 +6,14 @@ Trader; the Trader's proposal flows into the Risk node, which is terminal.
 TimesFM inference runs once, before the graph, and its result is injected via
 ``GraphDeps`` — the Forecast node interprets, never re-invokes.
 
+Strategy method (P2-2): ``deps.method`` selects the decision core. The legacy
+``multi_agent`` wires trader → risk directly (unchanged). ``fixed_fusion``
+inserts a deterministic fusion node between trader and risk that applies
+:func:`app.agents.fusion.synthesize_fixed_fusion` to the trader's proposal —
+the LLM trader may only veto, and the fused direction/entry/SL/TP replace the
+raw proposal before the risk gate sees it. ``detector_only`` / ``forecaster_only``
+never reach the graph (the scheduler and backtest route them earlier).
+
 Failure mapping (§8.4) is owned by :func:`run_pipeline`: analyst slots marked
 ``unavailable`` flow through, the trader short-circuits to ``pass`` with
 ``llm-unavailable`` when every analyst is down, and the risk verdict maps to
@@ -22,6 +30,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.agents.forecast_node import ForecastNodeConfig, run_forecast
+from app.agents.fusion import FusedDecision, synthesize_fixed_fusion
 from app.agents.macro import MacroConfig, run_macro
 from app.agents.risk_node import RiskInputs, RiskVerdict, run_risk, verdict_to_step_output
 from app.agents.state import (
@@ -36,7 +45,7 @@ from app.agents.state import (
     sha256_hex,
 )
 from app.agents.technical import TechnicalConfig, run_technical
-from app.agents.trader import TraderConfig, TraderResult, run_trader
+from app.agents.trader import TraderConfig, TraderResult, expected_sl_tp, run_trader
 from app.forecast.interface import ForecastResult
 from app.llm.config import AgentLLMConfig
 from app.llm.tools import CalcToolExecutor
@@ -47,6 +56,13 @@ if TYPE_CHECKING:
     # ToolExecutor is typing-only here: importing exa_tools at runtime would
     # pull httpx/NewsCache into the graph module (import cycle risk).
     from app.llm.tools import ToolExecutor
+
+
+#: Methods the graph may wire. ``detector_only``/``forecaster_only`` are routed
+#: by the scheduler and backtest *before* the graph, so they never reach here;
+#: anything else is a programming error and must fail loudly rather than
+#: silently fall through to the LLM trader → risk path.
+_GRAPH_METHODS: frozenset[str] = frozenset({"multi_agent", "fixed_fusion"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +88,11 @@ class GraphDeps:
     # on Currents context, forecast falls back to a local calculator.
     exa_tools: ToolExecutor | None = None  # ExaMCPToolExecutor for macro
     forecast_tools: ToolExecutor | None = None  # CalcToolExecutor for forecast
+    #: Resolved strategy method (P2-2). ``multi_agent`` is the legacy default
+    #: (trader LLM decides); ``fixed_fusion`` applies the deterministic
+    #: veto-gated fusion rule to the trader's proposal (see :mod:`app.agents.fusion`).
+    #: ``detector_only``/``forecaster_only`` never reach the graph.
+    method: str = "multi_agent"
 
 
 class TradingState(TypedDict, total=False):
@@ -158,8 +179,102 @@ def _risk_step(verdict: RiskVerdict, proposal: TraderProposal) -> StepRecord:
     )
 
 
+def _fusion_step(decision: FusedDecision, proposal: TraderProposal) -> StepRecord:
+    """Audit row for the deterministic fusion node (no LLM, cost 0)."""
+    return StepRecord(
+        agent="fusion",
+        input_hash=sha256_hex(
+            f"fusion:{decision.rule_trace.get('bias')}:{decision.reason or 'trade'}"
+            f":{decision.rule_trace.get('agreement_count')}"
+        ),
+        output={
+            "decision": decision.decision,
+            "direction": decision.direction,
+            "confidence": decision.confidence,
+            "rationale": decision.rationale,
+            "reason": decision.reason,
+            "rule_trace": decision.rule_trace,
+            "proposal_direction": proposal.direction,
+        },
+        model="phase4-fusion",
+        prompt_version="n/a",
+        latency_ms=0.0,
+        prompt_tokens=0,
+        completion_tokens=0,
+        cost_usd=0.0,
+        error_code=None if decision.decision == "trade" else decision.reason,
+        timestamp_ms=now_ms(),
+        cost_usd_actual=None,
+        cost_source="missing",
+        generation_id=None,
+    )
+
+
+def _apply_fixed_fusion(
+    trader_result: TraderResult, state: TradingState, deps: GraphDeps
+) -> TraderResult:
+    """Replace the trader proposal with the deterministic fused decision.
+
+    The trader LLM's only power is the veto: a ``pass`` proposal vetoes. When
+    the rule trades, the direction is the detector-bias direction and the
+    entry/SL/TP are recomputed by the same ATR math the trader node uses — the
+    LLM still contributes nothing to the levels. ``confidence`` is the rule's
+    deterministic fraction, never the LLM's number.
+    """
+    trader_proposal = trader_result.proposal
+    trader_veto = trader_proposal.decision != "trade"
+    decision = synthesize_fixed_fusion(
+        bias=deps.setup.bias,
+        technical=state["technical"],
+        macro=state["macro_out"],
+        forecast=state["forecast_out"],
+        trader_veto=trader_veto,
+    )
+    if decision.decision == "trade" and decision.direction in ("long", "short"):
+        config = deps.trader_config if deps.trader_config is not None else TraderConfig.from_env()
+        entry = float(deps.setup.trigger_price)
+        sl, tp = expected_sl_tp(decision.direction, entry, deps.setup.atr, config)
+        proposal = TraderProposal(
+            decision="trade",
+            direction=decision.direction,
+            entry=entry,
+            sl=sl,
+            tp=tp,
+            confidence=decision.confidence,
+            rationale=decision.rationale,
+            reason=None,
+        )
+    else:
+        proposal = TraderProposal(
+            decision="pass",
+            direction="none",
+            entry=None,
+            sl=None,
+            tp=None,
+            confidence=0.0,
+            rationale=decision.rationale,
+            reason=decision.reason,
+        )
+    step = _fusion_step(decision, trader_proposal)
+    return TraderResult(proposal=proposal, step=step)
+
+
 def build_graph(deps: GraphDeps) -> Any:
-    """Compile the fan-out → trader → risk graph bound to ``deps``."""
+    """Compile the fan-out → trader → risk graph bound to ``deps``.
+
+    ``deps.method`` selects the decision core: ``multi_agent`` wires
+    trader → risk directly, ``fixed_fusion`` inserts the deterministic fusion
+    node between them. ``detector_only``/``forecaster_only`` are routed by the
+    scheduler (and the backtest engine) before the graph, so they are rejected
+    here with a clear :class:`ValueError` instead of silently running the LLM
+    pipeline — a programmatic caller that passes one has a bug.
+    """
+    if deps.method not in _GRAPH_METHODS:
+        raise ValueError(
+            f"unsupported strategy method for the graph: {deps.method!r} "
+            f"(expected one of {sorted(_GRAPH_METHODS)}; detector_only/"
+            f"forecaster_only are routed in the scheduler, not the graph)"
+        )
     llm_config = deps.llm_config
 
     async def technical_node(state: TradingState) -> dict[str, Any]:
@@ -173,6 +288,7 @@ def build_graph(deps: GraphDeps) -> Any:
         result = await run_forecast(
             deps.forecast, deps.llm, llm_config, deps.forecast_config,
             tools=forecast_tools,
+            bias=deps.setup.bias,
         )
         degraded = not deps.forecast.success
         return {"forecast_out": result, "steps": [result.step], "forecast_degraded": degraded}
@@ -196,6 +312,10 @@ def build_graph(deps: GraphDeps) -> Any:
         )
         return {"trader": result, "steps": [result.step]}
 
+    def fusion_node(state: TradingState) -> dict[str, Any]:
+        result = _apply_fixed_fusion(state["trader"], state, deps)
+        return {"trader": result, "steps": [result.step]}
+
     def risk_gate(state: TradingState) -> dict[str, Any]:
         proposal = state["trader"].proposal
         carried: dict[str, Any] = asdict(proposal)
@@ -214,7 +334,15 @@ def build_graph(deps: GraphDeps) -> Any:
     builder.add_edge("technical", "trader")
     builder.add_edge("forecast", "trader")
     builder.add_edge("macro", "trader")
-    builder.add_edge("trader", "risk")
+    if deps.method == "fixed_fusion":
+        # The deterministic fusion rule sits between trader and risk, so the
+        # risk/terminal gate always evaluates the fused proposal, never the raw
+        # LLM one. ``multi_agent`` keeps the direct trader → risk edge.
+        builder.add_node("fusion", fusion_node)
+        builder.add_edge("trader", "fusion")
+        builder.add_edge("fusion", "risk")
+    else:
+        builder.add_edge("trader", "risk")
     builder.add_edge("risk", END)
     return builder.compile()
 

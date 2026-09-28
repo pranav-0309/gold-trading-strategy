@@ -90,6 +90,12 @@ class AccountSummary(ContractModel):
 
 SystemState = Literal["running", "paused"]
 
+#: Strategy evaluation methods (P2-1). ``multi_agent`` is the legacy LLM
+#: baseline; ``detector_only`` is the parity baseline (no LLMs); the other two
+#: are wired by a later task. Kept as a ``Literal`` so mypy validates call
+#: sites and pydantic rejects unknown values at the boundary.
+StrategyMethod = Literal["multi_agent", "forecaster_only", "detector_only", "fixed_fusion"]
+
 
 class ConfigDiff(ContractModel):
     """One parameter change. ``from_`` is aliased to ``from`` (Python keyword)."""
@@ -132,6 +138,11 @@ class RiskConfig(ContractModel):
     riskReward: float = Field(default=2.0, gt=0)
     atrTrailMultiplier: float = Field(default=2.0, gt=0)
     breakEvenBufferPoints: float = Field(default=10, ge=0)
+    #: Strategy evaluation method (P2-1). Additive-with-default so configs
+    #: stored before the method selector existed validate unchanged and take
+    #: the legacy ``multi_agent`` baseline. Resolves per setup in live (like
+    #: the rest of risk config) and per run in backtest.
+    strategyMethod: StrategyMethod = "multi_agent"
 
     @field_validator("weekendFlatTimeGMT", "fridayEntryCutoffGMT", "sundayReopenGMT")
     @classmethod
@@ -160,6 +171,7 @@ DEFAULT_RISK_CONFIG = RiskConfig(
     # 10% allows the 0.01-lot minimum on XAUUSD (contract 100) up to
     # $10k gold at 100k equity; 3% vetoed every trade once gold passed $3k.
     maxPositionPct=10,
+    strategyMethod="multi_agent",
 )
 
 
@@ -262,6 +274,13 @@ class TradeDoc(ContractModel):
     mae: float
     riskInputs: dict[str, Any] | None = None
     agentRunId: str | None = None
+    #: Entry-time stop price, frozen at ``record_open`` and never touched by a
+    #: trailing/break-even ``modify``. ``sl`` is the live working stop; this is
+    #: the original risk basis so ``rMultiple`` = ``pnl / (lots·|entry −
+    #: initialSl|·contract_size)`` stays honest after the stop has moved
+    #: (live↔backtest parity with ``runner.py``'s ``sl_dist``). Additive-with-
+    #: default so pre-existing rows validate unchanged.
+    initialSl: float | None = None
     # --- Phase 5 live extensions (plan §11): all optional, so documents
     # stored by earlier phases validate unchanged (``extra="ignore"`` drops
     # nothing here; missing keys take the defaults below). Open legs are
@@ -276,6 +295,9 @@ class TradeDoc(ContractModel):
     lifecycle: list[TradeLifecycleEvent] = Field(default_factory=list)
     closeReason: str | None = None
     externallyOpened: bool = False
+    #: The strategy method that produced this trade (P2-1). Optional so
+    #: adopted/externally-opened legs and pre-method rows validate unchanged.
+    method: str | None = None
 
 
 class EquityPointDoc(ContractModel):
@@ -364,8 +386,9 @@ class LoopStateDoc(ContractModel):
     Written every scheduler cycle (heartbeat stamp + cycle counter, the
     watchdog's stall signal in plan §9) plus the active-ticket list, the
     in-flight setup/pipeline-run ids for crash recovery (plan §9.1), and the
-    skip/parity counters surfaced on ``GET /api/loop/status`` (plan §10).
-    Addressed by its fixed ``_id`` and upserted, so it can never multiply.
+    skip/parity counters surfaced on ``GET /api/loop/status`` (plan §10), and
+    the last-traded-setup marker (dedup across restarts). Addressed by its
+    fixed ``_id`` and upserted, so it can never multiply.
     """
 
     heartbeatMs: int = 0
@@ -375,6 +398,11 @@ class LoopStateDoc(ContractModel):
     inFlightRunId: str | None = None
     skipCount: int = 0
     parityMismatchCount: int = 0
+    #: Newest successfully traded setup (id + wall-clock ms). Persisted so the
+    #: restart-rescan of the newest closed bar (``BarTracker`` cold start) can
+    #: be deduped instead of firing the same setup's pipeline/order again.
+    lastTradedSetupId: str | None = None
+    lastTradedAtMs: int = 0
 
 
 __all__ = [
@@ -395,6 +423,7 @@ __all__ = [
     "PredictionDoc",
     "RiskConfig",
     "RuntimeStateDoc",
+    "StrategyMethod",
     "SystemState",
     "Tick",
     "TickDoc",

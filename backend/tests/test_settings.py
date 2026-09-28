@@ -122,8 +122,8 @@ def test_phase4_defaults_match_the_plan() -> None:
     assert settings.timesfm_horizon_bars == 12
     assert settings.timesfm_quantiles == "0.1,0.5,0.9"
     assert settings.pipeline_max_concurrent == 1
-    assert settings.llm_price_per_1k_prompt == 0.003
-    assert settings.llm_price_per_1k_completion == 0.015
+    assert settings.llm_price_per_1k_prompt == 0.00015
+    assert settings.llm_price_per_1k_completion == 0.0005
 
 
 def test_phase4_env_overrides_bind(monkeypatch: pytest.MonkeyPatch) -> None:

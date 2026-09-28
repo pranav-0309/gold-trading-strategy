@@ -33,6 +33,23 @@ export const TRADING_SESSIONS: readonly TradingSession[] = [
   'rollover',
 ] as const;
 
+/**
+ * Strategy evaluation method. Resolved per setup in live (edits apply to the
+ * next trade) and passed to backtests as an optional override.
+ */
+export type StrategyMethod =
+  | 'multi_agent'
+  | 'forecaster_only'
+  | 'detector_only'
+  | 'fixed_fusion';
+
+export const STRATEGY_METHODS: readonly StrategyMethod[] = [
+  'multi_agent',
+  'forecaster_only',
+  'detector_only',
+  'fixed_fusion',
+] as const;
+
 export interface Tick {
   /** Broker symbol — "XAUUSD-VIP" on the live feed, not a fixed literal. */
   symbol: string;
@@ -274,6 +291,11 @@ export interface Trade {
    * payloads — render "—".
    */
   closeReason?: string;
+  /**
+   * Strategy method that produced the trade (served by the backend). Absent on
+   * older payloads and on adopted/externally-opened legs — render "—".
+   */
+  method?: StrategyMethod;
 }
 
 export interface TradeFilter {
@@ -304,6 +326,7 @@ export interface RiskConfig {
   trailingStopEnabled: boolean;
   atrPeriod: number;
   maxPositionPct: number;
+  strategyMethod: StrategyMethod;
 }
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
@@ -317,6 +340,7 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   atrPeriod: 14,
   // Must match backend: 10% allows 0.01-lot XAUUSD minimum above $3k gold.
   maxPositionPct: 10,
+  strategyMethod: 'multi_agent',
 };
 
 // ---------------------------------------------------------------------------
@@ -336,6 +360,8 @@ export interface BacktestParams {
   atrPeriod: number;
   /** Auto-fetch missing bars from the broker before running (default on). */
   autoBackfill: boolean;
+  /** Strategy evaluation method (defaults to "multi_agent" when absent). */
+  method?: StrategyMethod;
 }
 
 export interface BacktestStats {

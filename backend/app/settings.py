@@ -243,12 +243,14 @@ class Settings(BaseSettings):
         default=1, description="Single-flight cap: 1 active pipeline run; overlaps return 409."
     )
 
-    # Cost accounting estimates until measured against invoices (plan §9).
+    # Cost accounting estimates. Calibrated 2026-09-26 against gateway-actual
+    # cost_usd for the current models (zai/glm-5.3-flash default) — mirrors
+    # PRICE_PER_1K_* in app/llm/config.py so Settings and AgentLLMConfig agree.
     llm_price_per_1k_prompt: float = Field(
-        default=0.003, description="Estimated USD per 1K prompt tokens."
+        default=0.00015, description="Estimated USD per 1K prompt tokens."
     )
     llm_price_per_1k_completion: float = Field(
-        default=0.015, description="Estimated USD per 1K completion tokens."
+        default=0.0005, description="Estimated USD per 1K completion tokens."
     )
 
     # --- Phase 5: live loop equity engine (plan §8, §11) ---

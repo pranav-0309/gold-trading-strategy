@@ -94,6 +94,10 @@ class ForecastResult:
         default_factory=dict
     )
     error_code: str | None = None
+    #: Additive (P1-2): terminal band widths of the model's own recent
+    #: forecasts, used to turn ``uncertainty`` into a computed percentile.
+    #: Empty means "no history available" → the node keeps the LLM value.
+    band_width_history: tuple[float, ...] = ()
 
 
 class Forecaster(Protocol):

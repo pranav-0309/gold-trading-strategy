@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -71,6 +71,10 @@ MARKER_STALE_AFTER_MS = 900_000
 #: Whole-graph wall-clock budget; LLM runs take 30–90s (plan §2).
 GRAPH_TIMEOUT_S = 300.0
 
+#: P1-2: how many recent successful forecasts form the band-width percentile
+#: baseline ("...of your last 200 forecasts").
+BAND_WIDTH_HISTORY_LIMIT = 200
+
 
 class PipelineBusyError(Exception):
     """A run is already active; the new trigger was skipped (maps to HTTP 409)."""
@@ -103,6 +107,11 @@ class PipelineSummary:
     # (incl. _backstop) keep working unchanged.
     exa_tools_used: bool = False
     exa_tool_calls: int = 0
+    #: Strategy method that produced the run (P2-1). The graph result carries
+    #: no method field, so the entrypoint stamps it onto the summary + stored
+    #: provenance after the run returns (and threads it into ``GraphDeps`` so
+    #: ``fixed_fusion`` applies its deterministic fusion node).
+    method: str = "multi_agent"
 
 
 _Flight: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
@@ -241,6 +250,32 @@ def _setup_id(setup: SetupBundle) -> str:
     return f"{setup.timeframe}@{setup.trigger_time_ms}"
 
 
+async def _with_band_width_history(db: Any, result: ForecastResult) -> ForecastResult:
+    """Attach the model's recent terminal band widths to ``result`` (P1-2).
+
+    Reads the last ``BAND_WIDTH_HISTORY_LIMIT`` successful ``predictions`` docs
+    via :class:`ForecastRepository` and stamps their terminal band widths onto
+    ``result.band_width_history`` so :func:`run_forecast` can compute the
+    uncertainty percentile. Every failure (no db, read error, malformed doc)
+    degrades to an empty history — ``run_forecast`` then keeps the LLM value.
+    This must never fail a run.
+    """
+    if db is None:
+        return result
+    try:
+        repo = ForecastRepository(db)
+        history = await repo.recent_band_width_history(BAND_WIDTH_HISTORY_LIMIT)
+    except Exception as exc:  # noqa: BLE001 - history is advisory, never fatal
+        logger.warning(
+            "pipeline: band-width history read failed",
+            extra=log_extra(error=str(exc)),
+        )
+        return result
+    if not history:
+        return result
+    return replace(result, band_width_history=history)
+
+
 def _forecast_failure(config: ForecastConfig, error_code: str) -> ForecastResult:
     """Named forecast failure when no window could be built (plan §5.3)."""
     return ForecastResult(
@@ -314,11 +349,20 @@ async def _load_calendar_snapshot(
 
 
 async def _load_news(db: Any, now: datetime) -> NewsResult:
-    """Headline fetch stub; Currents removed, returns degraded until Exa replaces it."""
+    """Empty, non-degraded headline result for the no-caller-news path.
+
+    News now arrives through the macro agent's Exa tool loop, which fetches and
+    caches headlines inside the graph, so the pipeline no longer prefetches
+    them. An empty headline set here is a legitimate state (the macro node
+    renders it as "proceed without them"), not a permanent failure — the old
+    ``currents-removed`` degraded flag was hardcoded-on every run and cried
+    wolf. Only a genuine source outage should set ``degraded``; that signal
+    lives on the macro step (``output.exa_degraded``), not on this stub.
+    """
     return NewsResult(
         headlines=(),
-        degraded=True,
-        degraded_reason="news-unavailable: currents-removed",
+        degraded=False,
+        degraded_reason=None,
         from_cache=False,
         as_of=None,
     )
@@ -508,6 +552,7 @@ def _summarize(
         steps=tuple(result.steps),
         exa_tools_used=exa_tools_used,
         exa_tool_calls=exa_tool_calls,
+        method=provenance.method,
     )
 
 
@@ -539,6 +584,7 @@ async def run_pipeline_for_setup(
     run_id: str | None = None,
     slot_reserved: bool = False,
     graph_timeout_s: float = GRAPH_TIMEOUT_S,
+    method: str = "multi_agent",
 ) -> PipelineSummary:
     """Run the full Phase 4 pipeline for one frozen detector setup.
 
@@ -546,6 +592,10 @@ async def run_pipeline_for_setup(
     from ``settings`` (preferred) or env/test fallbacks, so routes and scripts
     share one entry point. Tests inject ``llm`` (``FakeLLM``), ``forecast``,
     ``calendar_snapshot``, ``news``, and ``risk_inputs`` for zero-network runs.
+
+    ``method`` (P2-1/P2-2) is the resolved strategy method for this run; it is
+    threaded into ``GraphDeps`` (so ``fixed_fusion`` applies its deterministic
+    fusion node) and stamped onto the summary and stored provenance.
 
     Raises :class:`PipelineBusyError` when a run is already active (the
     trigger is skipped and logged, never queued). Raises :class:`ValueError`
@@ -678,6 +728,7 @@ async def run_pipeline_for_setup(
                 config_service=config_service,
                 runtime=runtime,
                 graph_timeout_s=graph_timeout_s,
+                method=method,
             )
         finally:
             _release_flight()
@@ -713,6 +764,7 @@ async def _run_guarded(
     exa_config: ExaToolConfig | None = None,
     macro_config: MacroConfig | None = None,
     forecast_node_config: ForecastNodeConfig | None = None,
+    method: str = "multi_agent",
 ) -> PipelineSummary:
     """Guarded body: every unexpected failure still persists a ``pass``."""
     wall_started = time.perf_counter()
@@ -745,17 +797,23 @@ async def _run_guarded(
             runtime=runtime,
             graph_timeout_s=graph_timeout_s,
             wall_started=wall_started,
+            method=method,
         )
     except TimeoutError as exc:
         logger.warning("pipeline graph timed out", extra=log_extra(run_id=run_id, error=str(exc)))
         return await _backstop(
-            db, setup, run_id, triggered_at_ms, "graph-timeout", wall_started
+            db, setup, run_id, triggered_at_ms, "graph-timeout", wall_started, method
         )
     except Exception as exc:  # noqa: BLE001 - backstop: persist pass, never un-gated trade
         logger.exception("pipeline failed", extra=log_extra(run_id=run_id, error=str(exc)))
         return await _backstop(
-            db, setup, run_id, triggered_at_ms, f"pipeline-error:{type(exc).__name__}",
+            db,
+            setup,
+            run_id,
+            triggered_at_ms,
+            f"pipeline-error:{type(exc).__name__}",
             wall_started,
+            method,
         )
 
 
@@ -766,6 +824,7 @@ async def _backstop(
     triggered_at_ms: int,
     fail_reason: str,
     wall_started: float,
+    method: str = "multi_agent",
 ) -> PipelineSummary:
     """Last-resort ``pass`` when even the guarded run raised (plan §8.4)."""
     if db is not None:
@@ -786,6 +845,7 @@ async def _backstop(
                         calendar_reason=fail_reason,
                         news_degraded=True,
                         news_reason=fail_reason,
+                        method=method,
                     ),
                     outcome="pass",
                     reason=fail_reason,
@@ -814,6 +874,7 @@ async def _backstop(
         forecast_degraded=True,
         calendar_stale=True,
         news_degraded=True,
+        method=method,
     )
 
 
@@ -846,6 +907,7 @@ async def _run_once(
     exa_config: ExaToolConfig | None = None,
     macro_config: MacroConfig | None = None,
     forecast_node_config: ForecastNodeConfig | None = None,
+    method: str = "multi_agent",
 ) -> PipelineSummary:
     """Freeze inputs → graph → persist → summarize (plan §9, steps 2–6)."""
     now = now_utc()
@@ -868,6 +930,12 @@ async def _run_once(
             else:
                 engine = forecaster if forecaster is not None else get_forecaster(forecast_config)
                 forecast_result = await engine.forecast(window)
+    # P1-2: stamp the model's own recent terminal band widths onto the result
+    # so the Forecast node computes `uncertainty` as a percentile, not an LLM
+    # self-report. Read BEFORE the save below so the baseline is the *prior*
+    # forecasts ("your last 200 forecasts"), never self-included. On any read
+    # failure the history stays empty and the node keeps the LLM value.
+    forecast_result = await _with_band_width_history(db, forecast_result)
     if db is not None:
         forecast_ref = await ForecastRepository(db).save_result(
             forecast_result, run_id=run_id
@@ -915,6 +983,7 @@ async def _run_once(
             calendar_reason=snapshot.degraded_reason,
             news_degraded=news_result.degraded,
             news_reason=news_result.degraded_reason,
+            method=method,
         )
         if db is not None:
             await _persist_run(db, result=empty, setup=setup, provenance=provenance)
@@ -993,6 +1062,7 @@ async def _run_once(
         trader_config=resolved_trader_config,
         exa_tools=exa_executor,
         forecast_tools=CalcToolExecutor(),
+        method=method,
     )
     result = await asyncio.wait_for(run_graph(deps), timeout=graph_timeout_s)
 
@@ -1004,6 +1074,7 @@ async def _run_once(
         calendar_reason=snapshot.degraded_reason,
         news_degraded=news_result.degraded,
         news_reason=news_result.degraded_reason,
+        method=method,
     )
     if db is not None:
         await _persist_run(db, result=result, setup=setup, provenance=provenance)

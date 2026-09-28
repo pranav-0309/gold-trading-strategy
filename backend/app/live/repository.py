@@ -26,7 +26,7 @@ validate as ``TradeDoc`` exactly like older rows.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from pymongo import ASCENDING, DESCENDING
@@ -116,6 +116,7 @@ def to_contract_trade(document: dict[str, Any]) -> dict[str, Any]:
         "mae": _stored_float(document.get("mae"), field="mae"),
         "closeReason": document.get("closeReason"),
         "agentRunId": document.get("agentRunId"),
+        "method": document.get("method"),
         "lifecycle": lifecycle,
         "riskInputs": document.get("riskInputs"),
     }
@@ -146,6 +147,7 @@ class TradeLifecycleRepository:
         actor: LifecycleActor = "loop",
         reason: str | None = None,
         excursion: float | None = None,
+        method: str | None = None,
     ) -> str:
         """Insert the open leg for ``ticket`` and return the inserted id.
 
@@ -155,7 +157,9 @@ class TradeLifecycleRepository:
 
         ``excursion`` is the trailing high-water mark (§2.8): stored on the
         document when provided so a restarted process can reseed trailing
-        state instead of restarting from the entry price.
+        state instead of restarting from the entry price. ``method`` is the
+        strategy method that produced the trade (P2-1); adopted legs leave it
+        ``None``.
         """
         kind: LifecycleKind = "adopt" if externally_opened else "open"
         document = {
@@ -173,6 +177,7 @@ class TradeLifecycleRepository:
             "riskInputs": risk_inputs,
             "status": _OPEN,
             "externallyOpened": externally_opened,
+            "method": method,
             "lifecycle": [
                 {
                     "timestamp": opened_at_ms,
@@ -449,6 +454,21 @@ class LoopStateRepository:
             upsert=True,
         )
 
+    async def last_traded_setup_id(self) -> str | None:
+        """Return only ``lastTradedSetupId`` (projection read, review F7).
+
+        The per-scan restart-dedup check needs one string, not a full
+        ``LoopStateDoc`` validate; project the field so the hot path stays
+        cheap. Missing/unreadable/absent → ``None`` (never raises).
+        """
+        document = await self._collection.find_one(
+            {"_id": LOOP_STATE_ID}, {"lastTradedSetupId": 1}
+        )
+        if not isinstance(document, Mapping):
+            return None
+        value = document.get("lastTradedSetupId")
+        return value if isinstance(value, str) else None
+
     async def heartbeat(
         self,
         *,
@@ -483,6 +503,20 @@ class LoopStateRepository:
         """Increment the setup-skip counter and return the marker."""
         await self._collection.update_one(
             {"_id": LOOP_STATE_ID}, {"$inc": {"skipCount": count}}, upsert=True
+        )
+        return await self.get()
+
+    async def record_traded_setup(self, setup_id: str, at_ms: int) -> LoopStateDoc:
+        """Persist the newest traded setup id + wall-clock ms (restart dedup).
+
+        A single ``$set`` on the singleton; every other field (heartbeat,
+        counters, active tickets) is preserved. ``heartbeat`` writes a fixed
+        key set that does not include these fields, so it never clobbers them.
+        """
+        await self._collection.update_one(
+            {"_id": LOOP_STATE_ID},
+            {"$set": {"lastTradedSetupId": setup_id, "lastTradedAtMs": at_ms}},
+            upsert=True,
         )
         return await self.get()
 

@@ -13,7 +13,9 @@ to an ``unavailable`` slot like every other analyst.
 
 from __future__ import annotations
 
+import math
 import os
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -89,6 +91,48 @@ def compute_expected_move_pct(last_close: float, point_last: float) -> float:
     return _tools_expected_move_pct(last_close, point_last)
 
 
+def terminal_band_width(result: ForecastResult) -> float | None:
+    """Terminal (last horizon-bar) q_lo↔q_hi spread in price points (pure).
+
+    Measures the outermost quantile pair at the final bar only — never a sum
+    over the horizon. Returns ``None`` when fewer than two quantile levels are
+    present or the path is empty (no band to measure). Exported for reuse by
+    the computed-uncertainty path (P1-2).
+    """
+    ordered = sorted(result.quantiles)
+    if len(ordered) < 2:
+        return None
+    lo_path = result.quantiles[ordered[0]][0]
+    hi_path = result.quantiles[ordered[-1]][0]
+    if not lo_path or not hi_path:
+        return None
+    return abs(hi_path[-1] - lo_path[-1])
+
+
+def band_width_percentile(current_width: float | None, history: Sequence[float]) -> float | None:
+    """Percentile (0..1) of ``current_width`` within ``history`` (pure).
+
+    Definition: the fraction of history values **less than or equal to**
+    ``current_width`` — ``count(h <= current) / len(history)``. Ties therefore
+    count toward the current width (deterministic: equal widths never score 0,
+    and the smallest possible width scores ``1/len``, not 0). Higher percentile
+    = a wider band relative to this model's own recent forecasts = *more*
+    uncertainty, matching P1-2's ``"terminal 80 % band is at the 62nd
+    percentile of your last 200 forecasts"`` semantics.
+
+    Returns ``None`` when either input is unusable (``current_width`` is
+    ``None``, or ``history`` is empty/contains a non-finite value), so callers
+    fall back to the LLM's self-reported value rather than inventing a number.
+    """
+    if current_width is None:
+        return None
+    usable = [value for value in history if math.isfinite(value)]
+    if not usable:
+        return None
+    at_or_below = sum(1 for value in usable if value <= current_width)
+    return at_or_below / len(usable)
+
+
 def build_forecast_summary(result: ForecastResult, max_steps: int = 12) -> str:
     """Render the forecast payload the LLM interprets (pure).
 
@@ -115,14 +159,27 @@ def build_forecast_summary(result: ForecastResult, max_steps: int = 12) -> str:
     ordered = sorted(result.quantiles)
     if ordered:
         lo_lvl, hi_lvl = ordered[0], ordered[-1]
-        lo_path = result.quantiles[lo_lvl][0][:steps]
-        hi_path = result.quantiles[hi_lvl][0][:steps]
-        width = sum(abs(hi - lo) for hi, lo in zip(hi_path, lo_path, strict=True))
+        lo_full = result.quantiles[lo_lvl][0]
+        hi_full = result.quantiles[hi_lvl][0]
+        lo_path = lo_full[:steps]
+        hi_path = hi_full[:steps]
         lo_str = ", ".join(f"{v:.2f}" for v in lo_path)
         hi_str = ", ".join(f"{v:.2f}" for v in hi_path)
         lines.append(f"XAU quantile-{lo_lvl:g} path: {lo_str}.")
         lines.append(f"XAU quantile-{hi_lvl:g} path: {hi_str}.")
-        lines.append(f"XAU band width-sum={width:.2f}; wide bands = low conviction.")
+        terminal = terminal_band_width(result)
+        spreads = [abs(hi - lo) for hi, lo in zip(hi_full, lo_full, strict=True)]
+        band_bits: list[str] = []
+        if terminal is not None:
+            band_bits.append(f"terminal 80% band = {terminal:.2f} pts at bar {result.horizon_bars}")
+        if spreads:
+            mean_spread = sum(spreads) / len(spreads)
+            band_bits.append(f"mean per-bar spread = {mean_spread:.2f} pts")
+        if band_bits:
+            lines.append(
+                f"XAU band (computed, not summed): {'; '.join(band_bits)}. "
+                "Judge conviction from these spreads; wider = lower conviction."
+            )
     return "\n".join(lines)
 
 
@@ -155,8 +212,14 @@ async def run_forecast(
     config: ForecastNodeConfig | None = None,
     *,
     tools: ToolExecutor | None = None,
+    bias: str | None = None,
 ) -> AnalystResult:
     """Run the Forecast node over an injected ``ForecastResult``.
+
+    ``bias`` is the detector's H4 bias (setup vocabulary: ``bullish``/``bearish``/
+    ``neutral``; the agent also accepts ``long``/``short`` aliases). When given,
+    it is threaded into the prompt so the "never override a contrary H4 bias"
+    instruction is actionable instead of dead reference.
 
     Wave 5 (plan §5 C2): the model must call ``calculate_expected_move_pct``
     via :meth:`chat_with_tools`; ``tools`` defaults to a local
@@ -164,10 +227,19 @@ async def run_forecast(
     clients without ``chat_with_tools`` fall back to single-shot ``chat_json``.
     After parsing, ``expected_move_pct`` is validated against the deterministic
     recompute and overridden (flagged ``move_pct_corrected``) on drift.
+
+    P1-2: ``uncertainty`` is likewise made *computed, not LLM-invented*. When
+    ``result.band_width_history`` carries the model's own recent terminal band
+    widths, the LLM value is replaced by the percentile of the current terminal
+    band within that history (see :func:`band_width_percentile`) and the step
+    output records ``uncertainty_source="computed-band-percentile"`` plus the
+    raw ``llm_uncertainty`` and ``band_width_percentile``. With no usable
+    history (empty tuple, or no measurable band) the LLM value stands with
+    ``uncertainty_source="llm"`` — a missing DB read must never crash a run.
     """
     resolved = config if config is not None else ForecastNodeConfig()
     summary = build_forecast_summary(result, resolved.summary_steps)
-    system, user = build_forecast_prompt(summary)
+    system, user = build_forecast_prompt(summary, bias=bias)
     if not result.success:
         error_code = result.error_code or "forecast-error"
         degraded = ForecastOutput(
@@ -229,6 +301,10 @@ async def run_forecast(
     corrected = abs(llm_pct - truth) > 1e-6
     if corrected:
         output = replace(output, expected_move_pct=truth)
+    llm_uncertainty = output.uncertainty
+    band_pct = band_width_percentile(terminal_band_width(result), result.band_width_history)
+    if band_pct is not None:
+        output = replace(output, uncertainty=band_pct)
     records = list(getattr(chat, "tool_calls", ()) or ())
     tool_calls = [
         {
@@ -245,6 +321,9 @@ async def run_forecast(
             "move_pct_source": "deterministic-fallback" if corrected else "tool",
             "llm_move_pct": llm_pct,
             "move_pct_corrected": corrected,
+            "uncertainty_source": "computed-band-percentile" if band_pct is not None else "llm",
+            "llm_uncertainty": llm_uncertainty,
+            "band_width_percentile": band_pct,
             "tool_calls": tool_calls,
         }
     )
@@ -272,7 +351,9 @@ async def run_forecast(
 
 __all__ = [
     "ForecastNodeConfig",
+    "band_width_percentile",
     "build_forecast_summary",
     "compute_expected_move_pct",
     "run_forecast",
+    "terminal_band_width",
 ]

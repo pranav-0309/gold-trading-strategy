@@ -1,7 +1,12 @@
 import { useState, type ReactNode, useRef } from 'react'
 import { Loader2, Play, Sparkles } from 'lucide-react'
-import type { BacktestParams, Timeframe, TradingSession } from '@/api/contract'
-import { DEFAULT_RISK_CONFIG, TIMEFRAMES, TRADING_SESSIONS } from '@/api/contract'
+import type { BacktestParams, StrategyMethod, Timeframe, TradingSession } from '@/api/contract'
+import {
+  DEFAULT_RISK_CONFIG,
+  STRATEGY_METHODS,
+  TIMEFRAMES,
+  TRADING_SESSIONS,
+} from '@/api/contract'
 import { cn } from '@/lib/utils'
 import { gsap, prefersReducedMotion } from '@/lib/gsap'
 import { Button } from '@/components/ui/button'
@@ -78,6 +83,13 @@ const PRESETS: Preset[] = [
 
 function toTimeframe(v: string): Timeframe {
   return TIMEFRAMES.find((t) => t === v) ?? 'H4'
+}
+
+const METHOD_LABELS: Record<StrategyMethod, string> = {
+  multi_agent: 'Multi-agent',
+  forecaster_only: 'Forecaster only',
+  detector_only: 'Detector only',
+  fixed_fusion: 'Fixed fusion',
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +319,24 @@ export function ParamsForm({ params, onChange, onRun, running, dateError }: Para
               aria-label="Trailing stop"
               onCheckedChange={(v) => patch({ trailingStop: v })}
             />
+          </Row>
+
+          <Row label="Method">
+            <Select
+              value={params.method ?? 'multi_agent'}
+              onValueChange={(v) => patch({ method: v as StrategyMethod })}
+            >
+              <SelectTrigger size="sm" aria-label="Strategy method" className="w-40">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {STRATEGY_METHODS.map((m) => (
+                  <SelectItem key={m} value={m}>
+                    {METHOD_LABELS[m]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </Row>
 
           <Row label="Auto-backfill missing history">

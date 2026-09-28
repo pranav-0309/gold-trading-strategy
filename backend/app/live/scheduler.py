@@ -74,6 +74,11 @@ from datetime import datetime
 from typing import Any, Literal, Protocol, TypeGuard
 from uuid import uuid4
 
+from app.agents.fusion import (
+    DEFAULT_FORECASTER_ONLY_THRESHOLD_PCT,
+    forecaster_direction,
+    forecaster_move_pct,
+)
 from app.agents.state import BarBundle, SetupBundle
 from app.broker.base import (
     Bar,
@@ -83,6 +88,7 @@ from app.broker.base import (
     MarketClosed,
     TransientIpcError,
 )
+from app.forecast.interface import ForecastResult
 from app.live.bars import BarTracker
 from app.live.events import EventPublisher, emit_pipeline_result
 from app.live.lifecycle import CycleResult
@@ -95,9 +101,10 @@ from app.live.orders import (
 )
 from app.live.parity import ParityResult, ParityTracker, compare_bars
 from app.logging_setup import log_extra
+from app.risk.engine import sl_distance_from_atr, tp_distance
 from app.risk.session import BlockedWindow, entry_allowed
 from app.risk.types import BarSeries
-from app.strategy.detector import DetectorResult, evaluate
+from app.strategy.detector import DetectorResult, Setup, evaluate
 from app.strategy.params import StrategyParams
 from app.timeframes import CANDLE_TIMEFRAMES, Timeframe
 from app.timeutil import now_utc, utc_to_epoch_ms
@@ -137,10 +144,17 @@ SKIP_REASONS: frozenset[str] = frozenset(
         "gates-tripped",
         "pass",
         "veto",
+        "forecaster-pass",
+        "forecaster-contradiction",
+        "forecaster-unavailable",
+        "forecaster-failed",
         "entry-stale",
         "gate-veto",
         "trade-no-proposal",
         "trade-no-price",
+        "position-cap",
+        "setup-duplicate",
+        "tickets-unavailable",
     }
 )
 
@@ -175,10 +189,13 @@ class PipelineRunner(Protocol):
 
     Must raise an error named ``PipelineBusyError`` carrying ``setup_id``
     when a run is already active (duck-typed by :func:`_is_busy_error`).
+    ``method`` (P2-1) is the resolved strategy method; runners that do not
+    understand it may ignore the extra keyword (production forwards it to
+    ``run_pipeline_for_setup``).
     """
 
     async def __call__(
-        self, setup: SetupBundle, bars: BarBundle, *, run_id: str
+        self, setup: SetupBundle, bars: BarBundle, *, run_id: str, method: str = ...
     ) -> PipelineResult:
         """Run the pipeline for ``setup`` and return its outcome."""
         ...
@@ -186,6 +203,27 @@ class PipelineRunner(Protocol):
 
 #: One order placement over a revalidated proposal (production: orders.py).
 TradeFn = Callable[[OrderProposal, float], Awaitable[OrderOutcome]]
+
+#: Resolves the active strategy method for the next setup (P2-1). Production
+#: reads the per-setup risk config; the default is the legacy ``multi_agent``.
+MethodFn = Callable[[], str]
+
+#: Default strategy method when no ``method_fn`` is wired (legacy baseline).
+DEFAULT_STRATEGY_METHOD = "multi_agent"
+
+#: Lots ceiling carried by a ``detector_only`` proposal. The detector supplies
+#: the direction/entry/stop; the order path re-sizes from the live snapshot and
+#: can only shrink this (``orders.place_order``), so the executed size is always
+#: engine truth — the field is a bound, never the traded volume.
+DETECTOR_ONLY_LOTS_CEILING = 100.0
+
+#: Method B (``forecaster_only``) runs **only** TimesFM: the injected
+#: ``forecast_fn`` receives the setup window (H4/H1/M15) plus the frozen symbol
+#: config and returns a :class:`ForecastResult`; the threshold rule in
+#: :mod:`app.agents.fusion` then picks the direction. No LLM is ever called.
+#: The scheduler never imports TimesFM — production injects the window
+#: builder + the singleton forecaster via ``main.py``.
+ForecasterFn = Callable[..., Awaitable[ForecastResult]]
 
 
 class LoopMarker(Protocol):
@@ -205,6 +243,26 @@ class LoopMarker(Protocol):
 
     async def record_skip(self, count: int = ...) -> object:
         """Increment the setup-skip counter and return the marker."""
+        ...
+
+    async def get(self) -> object:
+        """Return the stored marker (the restart-dedup read seam).
+
+        ``lastTradedSetupId`` is read defensively via ``getattr`` so a marker
+        that does not carry the field degrades to "no marker", never a crash.
+        """
+        ...
+
+    async def last_traded_setup_id(self) -> str | None:
+        """Return just the newest traded setup id (projection read, review F7).
+
+        Cheap alternative to :meth:`get` for the per-scan dedup check; a marker
+        without the field or a read failure returns ``None``.
+        """
+        ...
+
+    async def record_traded_setup(self, setup_id: str, at_ms: int) -> object:
+        """Persist the newest traded setup id + wall-clock ms (restart dedup)."""
         ...
 
 
@@ -248,6 +306,10 @@ class SchedulerConfig:
     stagger_s: float = 0.25
     max_unavailable_cycles: int = 3
     parity_halt_after: int = 3
+    #: Maximum concurrent open tickets allowed before entries are gated. The
+    #: live loop is single-symbol, so ``active_tickets`` is effectively a global
+    #: cap (see :meth:`LiveScheduler._precheck`).
+    max_open_positions: int = 1
     symbol: str = "XAUUSD-VIP"
     session: str = "live"
     friday_cutoff: str = "21:30"
@@ -275,6 +337,8 @@ class SchedulerConfig:
             raise ValueError(
                 f"parity_halt_after must be >= 1, got {self.parity_halt_after}"
             )
+        if self.max_open_positions < 1:
+            raise ValueError(f"max_open_positions must be >= 1, got {self.max_open_positions}")
         if not self.symbol:
             raise ValueError("symbol must not be empty")
 
@@ -339,6 +403,10 @@ class InMemoryLoopMarker:
     def __init__(self) -> None:
         self.heartbeats: list[Heartbeat] = []
         self.skip_count = 0
+        # camelCase mirrors ``LoopStateDoc`` so the double satisfies the same
+        # read seam the real repository exposes.
+        self.lastTradedSetupId: str | None = None  # noqa: N815
+        self.lastTradedAtMs = 0  # noqa: N815
 
     async def heartbeat(
         self,
@@ -364,6 +432,19 @@ class InMemoryLoopMarker:
         """Increment the in-memory skip counter."""
         self.skip_count += count
 
+    async def get(self) -> InMemoryLoopMarker:
+        """Return this marker (the restart-dedup read seam)."""
+        return self
+
+    async def last_traded_setup_id(self) -> str | None:
+        """Return just the newest traded setup id (projection seam, review F7)."""
+        return self.lastTradedSetupId
+
+    async def record_traded_setup(self, setup_id: str, at_ms: int) -> None:
+        """Record the newest traded setup id + wall-clock ms."""
+        self.lastTradedSetupId = setup_id  # noqa: N815
+        self.lastTradedAtMs = at_ms  # noqa: N815
+
 
 def _is_busy_error(exc: BaseException) -> bool:
     """True for single-flight rejections without importing the pipeline runner.
@@ -387,11 +468,18 @@ def build_order_proposal(
     run_id: str,
     proposal: Mapping[str, Any] | None,
     session: str = "live",
+    method: str | None = None,
+    atr: float | None = None,
 ) -> OrderProposal | None:
     """Map a pipeline ``trade`` proposal dict to :class:`OrderProposal`.
 
     Returns None when the proposal is absent or malformed (never builds a
     half-known order — the caller records ``trade-no-proposal`` instead).
+    ``method`` is the resolved strategy method (P2-1), threaded onto the
+    proposal so it lands on the ``trades.method`` tag. ``atr`` is the detector
+    ATR at trigger (review F3): the proposal's SL distance is ``|entry − sl|``,
+    and both ride onto the open leg's ``riskInputs`` so live trailing/BE is
+    live rather than silently skipped.
     """
     if not isinstance(proposal, Mapping):
         return None
@@ -423,6 +511,73 @@ def build_order_proposal(
         setup_id=setup_id,
         run_id=run_id,
         session=session,
+        method=method,
+        atr=float(atr) if _is_number(atr) and atr > 0 else None,
+        sl_distance=abs(float(entry) - float(sl)),
+    )
+
+
+def build_detector_proposal(
+    *,
+    symbol: str,
+    setup_id: str,
+    run_id: str,
+    setup: Setup,
+    params: StrategyParams,
+    session: str = "live",
+    method: str = "detector_only",
+    risk_config: Any = None,
+) -> OrderProposal | None:
+    """Build the ``detector_only`` proposal straight from the detector setup.
+
+    The detector supplies direction/entry/stop anchor; SL distance is
+    ``ATR × atrSlMultiplier`` and TP ``SL × riskReward``, resolved from the
+    **live ``RiskConfig``** via ``app.risk.engine`` — the same helpers the
+    backtest uses (review F4), so all four methods share one SL/TP spine and an
+    operator edit to ``atrSlMultiplier``/``riskReward`` applies here too.
+    ``params`` remains the fallback when no risk config is wired (parity:
+    ``StrategyParams()`` defaults 1.5/2.0, per AGENTS.md). Lots is a ceiling
+    only: ``orders.place_order`` re-validates and sizes from the live snapshot,
+    shrinking but never growing the order, so the executed volume is always
+    engine truth. Returns None when the setup carries no usable entry/ATR
+    (never a half-known order).
+    """
+    direction = setup.direction
+    entry = setup.trigger_price
+    atr = setup.atr_at_trigger
+    if direction not in ("long", "short") or not _is_number(entry) or entry <= 0:
+        return None
+    if not _is_number(atr) or atr <= 0:
+        return None
+    if risk_config is not None:
+        sl_dist = sl_distance_from_atr(float(atr), risk_config)
+        tp_dist = tp_distance(sl_dist, risk_config)
+    else:
+        sl_dist = float(atr) * params.atr_sl_multiplier
+        tp_dist = sl_dist * params.risk_reward
+    if sl_dist <= 0:
+        return None
+    if direction == "long":
+        sl = entry - sl_dist
+        tp = entry + tp_dist
+    else:
+        sl = entry + sl_dist
+        tp = entry - tp_dist
+    if sl <= 0 or tp <= 0:
+        return None
+    return OrderProposal(
+        symbol=symbol,
+        direction=direction,
+        entry=float(entry),
+        sl=float(sl),
+        tp=float(tp),
+        lots=DETECTOR_ONLY_LOTS_CEILING,
+        setup_id=setup_id,
+        run_id=run_id,
+        session=session,
+        method=method,
+        atr=float(atr),
+        sl_distance=sl_dist,
     )
 
 
@@ -494,6 +649,10 @@ class LiveScheduler:
         parity_tracker: ParityTracker | None = None,
         stored_bars_fn: Callable[[Timeframe], Sequence[Bar]] | None = None,
         on_parity_mismatch: Callable[[ParityResult], Awaitable[None]] | None = None,
+        method_fn: Callable[[], str] | None = None,
+        risk_config_fn: Callable[[], Any] | None = None,
+        forecast_fn: ForecasterFn | None = None,
+        forecast_threshold_pct: float = DEFAULT_FORECASTER_ONLY_THRESHOLD_PCT,
     ) -> None:
         self._broker = broker
         self._marker = marker
@@ -523,6 +682,11 @@ class LiveScheduler:
             self._parity = ParityTracker(halt_after=self._config.parity_halt_after)
         self._stored_bars_fn = stored_bars_fn
         self._on_parity_mismatch = on_parity_mismatch
+        self._method_fn = method_fn if method_fn is not None else (lambda: DEFAULT_STRATEGY_METHOD)
+        self._risk_config_fn = risk_config_fn
+        self._risk_config_fn = risk_config_fn
+        self._forecast_fn = forecast_fn
+        self._forecast_threshold_pct = forecast_threshold_pct
         self._parity_mismatches = 0
         self._bars = BarTracker()
         self._windows: dict[Timeframe, list[Bar]] = {tf: [] for tf in POLL_ORDER}
@@ -585,6 +749,21 @@ class LiveScheduler:
         self._unavailable_streak = 0
         logger.info("Loop entries resumed")
 
+    def _resolve_risk_config(self) -> Any:
+        """Return the live ``RiskConfig`` for the SL/TP spine, or None.
+
+        Used by ``detector_only``/``forecaster_only`` so their SL/TP geometry
+        matches the ``multi_agent`` path and the backtest (review F4). Never
+        raises: a resolver fault falls back to ``StrategyParams`` defaults.
+        """
+        if self._risk_config_fn is None:
+            return None
+        try:
+            return self._risk_config_fn()
+        except Exception:
+            logger.warning("Risk-config resolve failed; using strategy defaults", exc_info=True)
+            return None
+
     def status(self) -> LoopStatus:
         """Return the status-payload snapshot (skip counts included)."""
         if self._stopped:
@@ -621,13 +800,19 @@ class LiveScheduler:
             await self._sleep(self._config.poll_interval_s)
 
     async def run_cycle(
-        self, *, active_tickets: Sequence[str] = ()
+        self, *, active_tickets: Sequence[str] = (), tickets_unavailable: bool = False
     ) -> CycleReport:
         """Run one fixed-order cycle: heartbeat → poll → lifecycle → scan → fold.
 
         ``active_tickets`` is the lifecycle pass's managed ticket list, stamped
         on every heartbeat so ``loop_state.activeTickets`` stays truthful (the
         lifespan wiring passes it; tests pass explicit tickets).
+
+        ``tickets_unavailable`` is set by the caller when the managed-ticket
+        read itself failed. The cap then fails **closed** (entries are skipped
+        with ``tickets-unavailable``) rather than treating the unknown set as
+        empty — an unreadable position list must never look like "no positions
+        open" (P0-4 fail-closed).
         """
         self._cycle += 1
         cycle = self._cycle
@@ -770,6 +955,7 @@ class LiveScheduler:
                 trigger_bar=latest,
                 paused=paused,
                 active_tickets=tickets,
+                tickets_unavailable=tickets_unavailable,
                 blocked_windows=blocked_windows,
             )
             if record is not None:
@@ -855,6 +1041,7 @@ class LiveScheduler:
         trigger_bar: Bar,
         paused: bool,
         active_tickets: Sequence[str] = (),
+        tickets_unavailable: bool = False,
         blocked_windows: Sequence[BlockedWindow] = (),
     ) -> DecisionRecord | None:
         """Detector → pre-checks → pipeline → trade for one M15 close.
@@ -900,7 +1087,13 @@ class LiveScheduler:
         # wins). Still precedes any pipeline/LLM spend; skips now carry the
         # setup id since the detector already identified the setup.
         setup = result.setup
-        precheck = self._precheck(now=now, paused=paused, windows=blocked_windows)
+        precheck = self._precheck(
+            now=now,
+            paused=paused,
+            windows=blocked_windows,
+            active_tickets=active_tickets,
+            tickets_unavailable=tickets_unavailable,
+        )
         if precheck is not None:
             reason, gate, detail = precheck
             return await self._record(
@@ -911,6 +1104,52 @@ class LiveScheduler:
                 gate=gate,
                 detail=detail,
             )
+
+        # Per-setup dedup against the persisted marker. This is the restart
+        # guard: a cold ``BarTracker`` re-promotes the newest closed bar, so
+        # without this the same setup would fire its pipeline/order again after
+        # every process restart. Checked after the cheap pre-checks (both are
+        # no-spend) but before any pipeline/LLM spend.
+        if await self._is_duplicate_setup(setup_id):
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="setup-duplicate",
+                gate="setup-dedup",
+                detail=setup_id,
+            )
+
+        # P2-1/P2-2 method routing. ``detector_only`` is the parity baseline: the
+        # detector setup IS the trade, so it skips the LLM pipeline entirely
+        # (cost 0) and builds the proposal straight from the setup.
+        # ``forecaster_only`` also skips the LLM pipeline but derives direction
+        # from TimesFM's terminal point path vs the fixed threshold, requiring
+        # agreement with the detector setup. ``multi_agent``/``fixed_fusion``
+        # keep the graph path (``fixed_fusion`` applies its deterministic fusion
+        # node inside the graph).
+        method = self._method_fn()
+        if method == "detector_only":
+            return await self._scan_detector_only(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                setup=setup,
+                m15_window=m15_window,
+                method=method,
+            )
+        if method == "forecaster_only":
+            return await self._scan_forecaster_only(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                setup=setup,
+                h4_window=h4_window,
+                h1_window=h1_window,
+                m15_window=m15_window,
+                method=method,
+            )
+
         bias: Literal["bullish", "bearish"] = (
             "bullish" if setup.bias == "long" else "bearish"
         )
@@ -939,7 +1178,7 @@ class LiveScheduler:
         )
         try:
             pipeline_result = await self._pipeline(
-                setup_bundle, bars_bundle, run_id=run_id
+                setup_bundle, bars_bundle, run_id=run_id, method=method
             )
         except TimeoutError as exc:
             # ``asyncio.TimeoutError`` is an alias of ``TimeoutError`` (3.11+),
@@ -1029,6 +1268,8 @@ class LiveScheduler:
             run_id=pipeline_result.run_id,
             proposal=pipeline_result.proposal,
             session=self._config.session,
+            method=method,
+            atr=setup.atr_at_trigger,
         )
         if proposal is None:
             logger.warning(
@@ -1064,18 +1305,227 @@ class LiveScheduler:
             cost_usd=_result_cost(pipeline_result),
         )
 
+    async def _is_duplicate_setup(self, setup_id: str) -> bool:
+        """True when the persisted marker says ``setup_id`` was already traded.
+
+        Read defensively: a marker without the field (older stub) or a failing
+        marker read degrades to "not a duplicate" — the read is a dedup
+        optimization, never a reason to stall the loop. Uses the projection
+        seam when the marker offers one (review F7) and falls back to ``get``.
+        """
+        reader = getattr(self._marker, "last_traded_setup_id", None)
+        if callable(reader):
+            try:
+                current: str | None = await reader()
+                return current == setup_id
+            except Exception:
+                logger.warning("Setup-dedup marker read failed", exc_info=True)
+                return False
+        try:
+            state = await self._marker.get()
+        except Exception:
+            logger.warning("Setup-dedup marker read failed", exc_info=True)
+            return False
+        return getattr(state, "lastTradedSetupId", None) == setup_id
+
+    async def _scan_detector_only(
+        self,
+        *,
+        cycle: int,
+        stamp_ms: int,
+        setup_id: str,
+        setup: Setup,
+        m15_window: Sequence[Bar],
+        method: str,
+    ) -> DecisionRecord:
+        """``detector_only`` path: the detector setup IS the trade, no LLMs.
+
+        Builds the proposal straight from the setup (cost 0, the pipeline is
+        never called) and flows it through the same revalidated order path as
+        the pipeline trade branch. A setup that yields no usable proposal or
+        no entry price is recorded as a skip, never sent.
+        """
+        run_id = uuid4().hex
+        proposal = build_detector_proposal(
+            symbol=self._config.symbol,
+            setup_id=setup_id,
+            run_id=run_id,
+            setup=setup,
+            params=self._params,
+            session=self._config.session,
+            method=method,
+            risk_config=self._resolve_risk_config(),
+        )
+        if proposal is None:
+            logger.warning(
+                "Detector-only setup without a well-formed proposal; skipping",
+                extra=log_extra(cycle=cycle, setup_id=setup_id),
+            )
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="trade-no-proposal",
+                detail="detector setup yielded no usable entry/ATR",
+            )
+        price = self._last_price
+        if price is None and m15_window:
+            price = m15_window[-1].close
+        if price is None:
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="trade-no-price",
+                detail="no tick and no M15 close to price the entry",
+            )
+        order_outcome = await self._trade_fn(proposal, price)
+        return await self._record_trade(
+            cycle=cycle,
+            stamp_ms=stamp_ms,
+            setup_id=setup_id,
+            order_outcome=order_outcome,
+            cost_usd=0.0,
+        )
+
+    async def _scan_forecaster_only(
+        self,
+        *,
+        cycle: int,
+        stamp_ms: int,
+        setup_id: str,
+        setup: Setup,
+        h4_window: Sequence[Bar],
+        h1_window: Sequence[Bar],
+        m15_window: Sequence[Bar],
+        method: str,
+    ) -> DecisionRecord:
+        """``forecaster_only`` path: TimesFM terminal path vs a fixed threshold.
+
+        No LLM is called (cost 0). The injected ``forecast_fn`` builds the
+        forecast window and runs TimesFM; the terminal point-path move percent
+        is compared against ``forecast_threshold_pct``. A threshold-clearing
+        direction that also matches the detector setup builds the proposal
+        (same ATR SL/TP construction as ``detector_only``); any other outcome —
+        no forecast function wired, a failed forecast, a sub-threshold move, or
+        a direction that contradicts the detector — is a recorded skip, never a
+        trade. Every forecast failure is fail-closed.
+        """
+        if self._forecast_fn is None:
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="forecaster-unavailable",
+                detail="no forecast_fn wired for forecaster_only",
+            )
+        try:
+            forecast = await self._forecast_fn(h4_window, h1_window, m15_window, self._params)
+        except Exception as exc:  # fail-closed: a forecast fault never trades
+            logger.warning(
+                "Forecaster-only forecast failed",
+                extra=log_extra(cycle=cycle, setup_id=setup_id, error=str(exc)),
+            )
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="forecaster-failed",
+                detail=f"forecast raised: {exc}",
+            )
+        if not forecast.success:
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="forecaster-failed",
+                detail=f"forecast failed: {forecast.error_code or 'forecast-error'}",
+            )
+        move_pct = forecaster_move_pct(forecast)
+        direction = forecaster_direction(move_pct, threshold_pct=self._forecast_threshold_pct)
+        if direction == "none":
+            detail = (
+                f"terminal move {move_pct:.4f}% below threshold {self._forecast_threshold_pct}%"
+                if move_pct is not None
+                else "no usable point path"
+            )
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="forecaster-pass",
+                detail=detail,
+            )
+        if direction != setup.direction:
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="forecaster-contradiction",
+                detail=f"forecast {direction} vs setup {setup.direction}",
+            )
+        run_id = uuid4().hex
+        proposal = build_detector_proposal(
+            symbol=self._config.symbol,
+            setup_id=setup_id,
+            run_id=run_id,
+            setup=setup,
+            params=self._params,
+            session=self._config.session,
+            method=method,
+            risk_config=self._resolve_risk_config(),
+        )
+        if proposal is None:
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="trade-no-proposal",
+                detail="forecast-matched setup yielded no usable entry/ATR",
+            )
+        price = self._last_price
+        if price is None and m15_window:
+            price = m15_window[-1].close
+        if price is None:
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="trade-no-price",
+                detail="no tick and no M15 close to price the entry",
+            )
+        order_outcome = await self._trade_fn(proposal, price)
+        return await self._record_trade(
+            cycle=cycle,
+            stamp_ms=stamp_ms,
+            setup_id=setup_id,
+            order_outcome=order_outcome,
+            cost_usd=0.0,
+        )
+
     def _precheck(
         self,
         *,
         now: datetime,
         paused: bool,
         windows: Sequence[BlockedWindow],
+        active_tickets: Sequence[str] = (),
+        tickets_unavailable: bool = False,
     ) -> tuple[str, str | None, str | None] | None:
         """Return ``(reason, gate, detail)`` when entries must not proceed.
 
         A raising gate probe degrades to a fail-closed ``probe-error`` skip
         (fail-closed: without a probe answer the loop must not spend) — never
         a task crash.
+
+        ``active_tickets`` is the lifecycle pass's full managed-ticket list.
+        The live loop is single-symbol, so ``len(active_tickets)`` is treated
+        as the total open-position count and gated against
+        ``SchedulerConfig.max_open_positions`` (a global cap by design).
+
+        ``tickets_unavailable`` fails the cap **closed**: when the managed-ticket
+        read failed, the open set is unknown, so entries are skipped rather than
+        letting an unreadable list masquerade as "nothing open" (P0-4).
         """
         if paused:
             return ("paused", "paused", "kill-switch engaged")
@@ -1083,6 +1533,15 @@ class LiveScheduler:
             return ("loop-stopped", None, self._stop_reason)
         if self._entry_halt:
             return ("entry-halted", None, self._halt_reason)
+        if tickets_unavailable:
+            return (
+                "tickets-unavailable",
+                "position-cap",
+                "managed-ticket list unreadable; failing cap closed",
+            )
+        cap = self._config.max_open_positions
+        if len(active_tickets) >= cap:
+            return ("position-cap", "position-cap", f"{len(active_tickets)} open >= cap {cap}")
         allowed, session_reason = entry_allowed(
             now,
             (),
@@ -1158,6 +1617,9 @@ class LiveScheduler:
         """Map an :class:`OrderOutcome` to its decision row (stale is a skip)."""
         status = order_outcome.status
         if status == "filled":
+            # Persist the dedup marker only on a real fill: a rejected/failed
+            # order leaves the setup viable for a later retry.
+            await self._marker.record_traded_setup(setup_id, stamp_ms)
             detail = f"ticket={order_outcome.ticket}"
             if order_outcome.fill_estimated:
                 detail += " fill-estimated"
@@ -1211,6 +1673,9 @@ class LiveScheduler:
 
 __all__ = [
     "DEFAULT_POLL_INTERVAL_S",
+    "DEFAULT_STRATEGY_METHOD",
+    "DETECTOR_ONLY_LOTS_CEILING",
+    "ForecasterFn",
     "MAX_RECORDS",
     "POLL_ORDER",
     "SKIP_REASONS",
@@ -1224,10 +1689,12 @@ __all__ = [
     "LiveScheduler",
     "LoopMarker",
     "LoopStatus",
+    "MethodFn",
     "PipelineResult",
     "PipelineRunner",
     "SchedulerConfig",
     "TradeFn",
+    "build_detector_proposal",
     "build_order_proposal",
     "make_orders_trade_fn",
 ]

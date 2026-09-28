@@ -30,6 +30,7 @@ from app.backtest.runner import (
 from app.broker.base import Bar
 from app.db.client import MongoDatabase
 from app.db.repositories import OhlcRepository
+from app.forecast.interface import ForecastResult
 
 GOLD = "XAUUSD-VIP"
 WED_START = int(datetime(2026, 9, 16, 12, 0, tzinfo=UTC).timestamp())
@@ -212,8 +213,209 @@ async def test_happy_path_complete_with_trades_and_provenance(test_db: MongoData
     assert provenance["historyFrom"] == min(m15[0].time, h1[0].time, h4[0].time)
     assert provenance["historyTo"] == m15[-1].time
     assert stored.strategyParams["atrPeriod"] == 14
+
+
+# ---------------------------------------------------------------------------
+# P2-1 method plumbing: default, provenance stamp, rejection, detector parity
+# ---------------------------------------------------------------------------
+
+
+def test_backtest_params_method_defaults_to_multi_agent() -> None:
+    assert _params().method == "multi_agent"
+    assert _params(method="detector_only").method == "detector_only"
+
+
+async def test_run_doc_and_provenance_carry_default_method(test_db: MongoDatabase) -> None:
+    m15 = _m15_with_trade(WED_START)
+    await _seed_trio(test_db, m15)
+    runner = BacktestRunner(test_db)
+    run_id = await runner.start(_params(), risk_overrides={"maxPositionPct": 1000.0})
+    run = await runner.wait_for(run_id, timeout_s=120.0)
+    assert run["status"] == "complete"
+    assert run["params"]["method"] == "multi_agent"
+    stored = await BacktestRunRepository(test_db).get(run_id)
+    assert stored is not None
+    assert stored.provenance["method"] == "multi_agent"
+
+
+async def test_forecaster_only_without_stream_is_rejected_clearly(
+    test_db: MongoDatabase,
+) -> None:
+    """Method B has no engine branch without a forecast stream (honest error)."""
+    m15 = _m15_with_trade(WED_START)
+    await _seed_trio(test_db, m15)
+    runner = BacktestRunner(test_db)
+    with pytest.raises(BacktestValidationError, match="forecast stream"):
+        await runner.start(_params(method="forecaster_only"))
+    # No run was persisted for the rejected attempt.
+    assert await BacktestRunRepository(test_db).list_recent() == []
+
+
+def test_unknown_method_value_is_rejected() -> None:
+    """Unknown values are refused loudly (BacktestParams is still a Literal)."""
+    with pytest.raises(ValidationError):
+        _params(method="no-such-method")
+
+
+async def test_detector_only_matches_default_trade_count_on_same_fixture(
+    test_db: MongoDatabase,
+) -> None:
+    """Parity assertion: detector_only is exactly the current engine."""
+    m15 = _m15_with_trade(WED_START)
+    await _seed_trio(test_db, m15)
+    runner = BacktestRunner(test_db)
+
+    default_id = await runner.start(_params(), risk_overrides={"maxPositionPct": 1000.0})
+    default_run = await runner.wait_for(default_id, timeout_s=120.0)
+    detector_id = await runner.start(
+        _params(method="detector_only"), risk_overrides={"maxPositionPct": 1000.0}
+    )
+    detector_run = await runner.wait_for(detector_id, timeout_s=120.0)
+
+    assert default_run["status"] == "complete"
+    assert detector_run["status"] == "complete"
+    assert default_run["stats"]["totalTrades"] == detector_run["stats"]["totalTrades"]
+    assert default_run["stats"]["totalTrades"] >= 1
+    stored = await BacktestRunRepository(test_db).get(detector_id)
+    assert stored is not None
+    assert stored.provenance["method"] == "detector_only"
+    assert stored.params["method"] == "detector_only"
     assert stored.costs["spreadUsd"] == 0.35
     assert stored.blockedWindows == []
+
+
+# ---------------------------------------------------------------------------
+# P2-2 backtest branches: fixed_fusion proxies + forecaster_only stream
+# ---------------------------------------------------------------------------
+
+
+def _forecast_result(anchor: int, point_last: float, last_close: float) -> ForecastResult:
+    """Successful ForecastResult anchored at ``anchor`` (epoch seconds)."""
+    point = (last_close, point_last)
+    return ForecastResult(
+        success=True,
+        model_id="timesfm-stub",
+        timeframe="M15",
+        symbol_gold=GOLD,
+        symbol_dxy="USDX.",
+        context_bars=32,
+        horizon_bars=2,
+        quantile_levels=(0.1, 0.5, 0.9),
+        max_bar_time=anchor,
+        last_closes=(last_close, 100.0),
+        point=(point, (100.0, 100.0)),
+    )
+
+
+async def test_fixed_fusion_runs_with_proxies_and_is_deterministic(
+    test_db: MongoDatabase,
+) -> None:
+    """No forecast stream → forecast proxy neutral; the run is byte-identical twice."""
+    m15 = _m15_with_trade(WED_START)
+    await _seed_trio(test_db, m15)
+    runner = BacktestRunner(test_db)
+
+    first_id = await runner.start(
+        _params(method="fixed_fusion"), risk_overrides={"maxPositionPct": 1000.0}
+    )
+    first = await runner.wait_for(first_id, timeout_s=120.0)
+    second_id = await runner.start(
+        _params(method="fixed_fusion"), risk_overrides={"maxPositionPct": 1000.0}
+    )
+    second = await runner.wait_for(second_id, timeout_s=120.0)
+
+    assert first["status"] == "complete" and second["status"] == "complete"
+    assert first["stats"]["totalTrades"] == second["stats"]["totalTrades"]
+    assert first["stats"]["netPnl"] == pytest.approx(second["stats"]["netPnl"])
+    # Same book twice: compare every trade field except the random uuid ``id``.
+    def _strip(trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{k: v for k, v in trade.items() if k != "id"} for trade in trades]
+
+    assert _strip(first["trades"]) == _strip(second["trades"])
+    # Neutral forecast never contradicts, so the proxy run equals the detector
+    # baseline (consensus holds by construction with the bias proxy).
+    assert first["stats"]["totalTrades"] >= 1
+    stored = await BacktestRunRepository(test_db).get(first_id)
+    assert stored is not None
+    assert stored.provenance["method"] == "fixed_fusion"
+    assert stored.provenance["decision_core"] == "fixed_fusion"
+    assert stored.provenance["fusion_proxies"]["forecast"] == "none"
+
+
+async def test_fixed_fusion_forecast_contradiction_vetoes_trades(
+    test_db: MongoDatabase,
+) -> None:
+    """A short forecast stream vetoes the long setup for the whole run."""
+    m15 = _m15_with_trade(WED_START)
+    await _seed_trio(test_db, m15)
+    runner = BacktestRunner(test_db)
+
+    # Anchor at the first evaluated bar with a bearish terminal path: every
+    # later bar's proxy is "short", contradicting the long detector setup.
+    stream = [_forecast_result(m15[0].time, point_last=m15[0].close - 5.0, last_close=m15[0].close)]
+    run_id = await runner.start(
+        _params(method="fixed_fusion"),
+        risk_overrides={"maxPositionPct": 1000.0},
+        forecast_stream=stream,
+    )
+    run = await runner.wait_for(run_id, timeout_s=120.0)
+    assert run["status"] == "complete"
+    assert run["stats"]["totalTrades"] == 0
+    stored = await BacktestRunRepository(test_db).get(run_id)
+    assert stored is not None
+    assert stored.provenance["fusion_proxies"]["forecast"] == "stream"
+
+
+async def test_forecaster_only_with_stream_produces_results(
+    test_db: MongoDatabase,
+) -> None:
+    """A long, threshold-clearing stream lets the forecaster_only run trade."""
+    m15 = _m15_with_trade(WED_START)
+    await _seed_trio(test_db, m15)
+    runner = BacktestRunner(test_db)
+
+    # A ~0.25% up move from the first bar clears the 0.075% threshold and
+    # matches the long setup, so the run should trade like the detector path.
+    stream = [
+        _forecast_result(
+            m15[0].time, point_last=m15[0].close * 1.0025, last_close=m15[0].close
+        )
+    ]
+    run_id = await runner.start(
+        _params(method="forecaster_only"),
+        risk_overrides={"maxPositionPct": 1000.0},
+        forecast_stream=stream,
+    )
+    run = await runner.wait_for(run_id, timeout_s=120.0)
+    assert run["status"] == "complete"
+    assert run["stats"]["totalTrades"] >= 1
+    stored = await BacktestRunRepository(test_db).get(run_id)
+    assert stored is not None
+    assert stored.provenance["method"] == "forecaster_only"
+
+
+async def test_forecaster_only_stream_below_threshold_trades_nothing(
+    test_db: MongoDatabase,
+) -> None:
+    """A sub-threshold stream (0.01%) yields no trades under method B."""
+    m15 = _m15_with_trade(WED_START)
+    await _seed_trio(test_db, m15)
+    runner = BacktestRunner(test_db)
+
+    stream = [
+        _forecast_result(
+            m15[0].time, point_last=m15[0].close * 1.0001, last_close=m15[0].close
+        )
+    ]
+    run_id = await runner.start(
+        _params(method="forecaster_only"),
+        risk_overrides={"maxPositionPct": 1000.0},
+        forecast_stream=stream,
+    )
+    run = await runner.wait_for(run_id, timeout_s=120.0)
+    assert run["status"] == "complete"
+    assert run["stats"]["totalTrades"] == 0
+
 
 
 async def test_long_curves_downsampled_to_2000_with_endpoints(test_db: MongoDatabase) -> None:

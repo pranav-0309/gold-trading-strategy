@@ -289,6 +289,72 @@ def test_session_allowlist_vetoes_off_session_entries(
     assert allowed[0].sim_event == "opened"
 
 
+def _run_strategy_sparams(
+    m15: list[Bar],
+    cfg: dict[str, Any],
+    sparams: StrategyParams,
+) -> list[DecisionRecord]:
+    """Run the strategy record-only with an explicit ``StrategyParams``."""
+    stub = _bar(m15[0].time - 3600, 2000.0, 2000.5, 1999.5, 2000.0)
+    cerebro = bt.Cerebro()
+    cerebro.adddata(make_feed(m15), name="M15")
+    cerebro.adddata(make_feed([stub]), name="H1")
+    cerebro.adddata(make_feed([stub]), name="H4")
+    cerebro.addstrategy(
+        GoldStrategy,
+        m15_bars=m15,
+        h1_bars=[stub],
+        h4_bars=[stub],
+        strategy_params=sparams,
+        risk_config=dict(cfg),
+        spec=_spec(),
+        equity=EQUITY,
+        blocked_windows=(),
+        flat_time="21:45",
+        trailing_enabled=False,
+        trade_enabled=False,
+    )
+    (strat,) = cerebro.run()
+    return list(strat.decisions)
+
+
+def test_blocked_hours_utc_vetoes_entries_in_blocked_hours(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An hour-blocked bar vetoes with ``hour``; an allowed hour opens."""
+    _stub_always_long(monkeypatch, atr=2.0)
+    wed_02h = int(datetime(2026, 9, 16, 2, 0, tzinfo=UTC).timestamp())
+    # 02:00–05:00 are hour-blocked; 12:00 is allowed. All are inside the session
+    # allowlist, so the hour gate is the only difference between the two.
+    m15 = [
+        _bar(wed_02h, 2000.0, 2000.5, 1999.5, 2000.0),  # 02:00 blocked
+        _bar(wed_02h + 3600, 2000.0, 2000.5, 1999.5, 2000.0),  # 03:00 blocked
+        _bar(wed_02h + 7200, 2000.0, 2000.5, 1999.5, 2000.0),  # 04:00 blocked
+        _bar(wed_02h + 36000, 2000.0, 2000.5, 1999.5, 2000.0),  # 12:00 allowed
+    ]
+    cfg = _cfg(sessionWindows=["asian", "london", "newyork"])
+    sparams = StrategyParams(blocked_hours_utc=(2, 3, 4))
+    decisions = _run_strategy_sparams(m15, cfg, sparams)
+    blocked = decisions[:3]
+    assert all(d.veto_gate == "hour" for d in blocked)
+    assert all(d.sim_event is None for d in blocked)
+    assert decisions[3].veto_gate is None
+    assert decisions[3].sim_event == "opened"
+
+
+def test_blocked_hours_default_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default ``()`` hour block changes nothing (parity invariant)."""
+    _stub_always_long(monkeypatch, atr=2.0)
+    wed_02h = int(datetime(2026, 9, 16, 2, 0, tzinfo=UTC).timestamp())
+    m15 = [_bar(wed_02h + i * 900, 2000.0, 2000.5, 1999.5, 2000.0) for i in range(4)]
+    default = _run_strategy_sparams(m15, _cfg(sessionWindows=["asian"]), StrategyParams())
+    explicit = _run_strategy_sparams(
+        m15, _cfg(sessionWindows=["asian"]), StrategyParams(blocked_hours_utc=())
+    )
+    assert default == explicit
+    assert default[0].sim_event == "opened"
+
+
 async def test_runner_rejects_unsupported_timeframes(test_db: MongoDatabase) -> None:
     runner = BacktestRunner(test_db)
     with pytest.raises(BacktestValidationError):

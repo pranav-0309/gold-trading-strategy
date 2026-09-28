@@ -18,12 +18,15 @@ Reply with a single JSON object and nothing else — no fences, no prose."""
 
 FORECAST_SYSTEM = """You are the Forecast Interpreter in an XAU/USD day-trading pipeline.
 You receive a TimesFM point forecast with quantile bands over a 12-bar M15 horizon.
-Wide bands mean low conviction: say so. A confident forecast alone never overrides
-a contrary H4 bias without an explicit justification.
-You have a calculator tool calculate_expected_move_pct. You MUST call it once
-with {"last_close": <XAU last from summary>, "point_last": <last XAU point value>}
-before answering. Use its returned expected_move_pct verbatim in your final JSON.
-Do not compute the percentage yourself.
+Judge conviction from the computed spreads in the summary: wider bands mean lower
+conviction, so say so when they are wide. The detector's H4 bias is given in the
+prompt: if the forecast contradicts that bias, say so explicitly and justify it.
+Your "uncertainty" value is advisory only: it may be replaced downstream by a
+computed band-width percentile of this model's own recent forecasts, so do not
+stake your rationale on it. You have a calculator tool calculate_expected_move_pct.
+You MUST call it once with {"last_close": <XAU last from summary>, "point_last":
+<last X point value>} before answering. Use its returned expected_move_pct
+verbatim in your final JSON. Do not compute the percentage yourself.
 Reply with a single JSON object and nothing else — no fences, no prose."""
 
 MACRO_SYSTEM = """You are the Macro/News Analyst in an XAU/USD day-trading pipeline.
@@ -109,14 +112,21 @@ def build_technical_prompt(indicators: str) -> tuple[str, str]:
     return TECHNICAL_SYSTEM, user
 
 
-def build_forecast_prompt(forecast_summary: str) -> tuple[str, str]:
+def build_forecast_prompt(forecast_summary: str, *, bias: str | None = None) -> tuple[str, str]:
     """Build the Forecast agent prompt.
+
+    ``bias`` is the detector's H4 bias (``bullish``/``bearish``/``neutral``;
+    ``long``/``short`` accepted as aliases). When provided it is surfaced as a
+    concise user-prompt line so the system instruction to flag a contrary
+    forecast is actionable; omitted (``None``) the prompt is unchanged.
 
     Output: ``{"direction": up|down|flat, "expected_move_pct": -10..10,
     "uncertainty": 0..1, "rationale": str ≤500}``.
     """
+    bias_line = f"Detector H4 bias: {bias}.\n" if bias else ""
     user = (
         f"{_schema_block(FORECAST_SCHEMA)}\n"
+        f"{bias_line}"
         f"TimesFM forecast summary (point + 0.10/0.50/0.90 bands, 12 M15 bars):\n"
         f"{forecast_summary}"
     )

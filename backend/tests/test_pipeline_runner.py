@@ -108,6 +108,24 @@ def _matches(doc: dict[str, Any], query: dict[str, Any]) -> bool:
     return all(doc.get(key) == value for key, value in query.items())
 
 
+def _prediction_doc(timestamp: int, width: float) -> dict[str, Any]:
+    """A success doc with a terminal q0.1/q0.9 spread of ``width`` (P1-2 seed)."""
+    point = [2650.0 + i * 0.4 for i in range(12)]
+    half = width / 2.0
+    return {
+        "success": True,
+        "timestamp": timestamp,
+        "quantiles": {
+            "0.1": [[v - half for v in point], point],
+            "0.9": [[v + half for v in point], point],
+        },
+    }
+
+
+def _forecast_step(summary: PipelineSummary) -> Any:
+    return next(step for step in summary.steps if step.agent == "forecast")
+
+
 def _harness(**overrides: Any) -> dict[str, Any]:
     """Default injected-input bundle: everything frozen, no IO of any kind."""
     kwargs: dict[str, Any] = {
@@ -150,14 +168,34 @@ async def test_happy_path_trades_with_sized_lots_and_persists() -> None:
     assert db["predictions"].documents[0]["runId"] == summary.run_id
 
 
+async def test_pipeline_stamps_method_onto_summary_and_provenance() -> None:
+    """P2-1: the run's method lands on the summary and the stored transcript."""
+    harness = _harness()
+    summary = await run_pipeline_for_setup(
+        make_setup(), make_bar_bundle(), method="fixed_fusion", **harness
+    )
+    assert summary.method == "fixed_fusion"
+    stored = harness["db"]["agent_logs"].documents[0]
+    assert stored["provenance"]["method"] == "fixed_fusion"
+
+
+async def test_pipeline_method_defaults_to_multi_agent() -> None:
+    harness = _harness()
+    summary = await run_pipeline_for_setup(make_setup(), make_bar_bundle(), **harness)
+    assert summary.method == "multi_agent"
+    stored = harness["db"]["agent_logs"].documents[0]
+    assert stored["provenance"]["method"] == "multi_agent"
+
+
 async def test_cost_rollup_matches_pricing_table() -> None:
     summary = await run_pipeline_for_setup(make_setup(), make_bar_bundle(), **_harness())
-    # Four LLM steps × (10 prompt + 20 completion) tokens at 0.003/0.015 USD/1K.
+    # Four LLM steps × (10 prompt + 20 completion) tokens at the calibrated
+    # 0.00015/0.0005 USD/1K rates (see app/llm/config.py).
     # FakeLLM reports one usage round per node; the real client sums usage
     # across tool-loop rounds (covered in test_tool_loop.py).
     assert summary.prompt_tokens == 40
     assert summary.completion_tokens == 80
-    assert summary.cost_usd == pytest.approx(40 / 1000 * 0.003 + 80 / 1000 * 0.015)
+    assert summary.cost_usd == pytest.approx(40 / 1000 * 0.00015 + 80 / 1000 * 0.0005)
     assert summary.latency_ms >= 0.0
 
 
@@ -190,6 +228,40 @@ async def test_forecast_error_flags_degraded_but_still_trades() -> None:
     assert summary.outcome == "trade"
     stored = harness["db"]["agent_logs"].documents[0]
     assert stored["provenance"]["forecast_error"] == "dxy-gap-abort"
+
+
+async def test_pipeline_passes_band_width_history_to_forecast_node() -> None:
+    """P1-2: recent prediction docs become a non-empty computed uncertainty."""
+    harness = _harness()
+    predictions = harness["db"]["predictions"]
+    # Seed PRIOR successful forecasts (read before this run's save); fixture
+    # terminal spread is 6.0, so a history of wider bands -> percentile 0.0.
+    for i, width in enumerate((10.0, 12.0, 14.0)):
+        predictions.documents.append(_prediction_doc(timestamp=1_700_000_000 + i, width=width))
+    summary = await run_pipeline_for_setup(make_setup(), make_bar_bundle(), **harness)
+    forecast_step = _forecast_step(summary)
+    assert forecast_step.output["uncertainty_source"] == "computed-band-percentile"
+    assert forecast_step.output["band_width_percentile"] == 0.0
+    assert forecast_step.output["llm_uncertainty"] == 0.3
+
+
+async def test_pipeline_falls_back_to_llm_when_repo_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DB read failure must degrade to the LLM uncertainty, never crash."""
+    from app.forecast.repository import ForecastRepository
+
+    async def boom(self: ForecastRepository, limit: int = 200) -> tuple[float, ...]:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ForecastRepository, "recent_band_width_history", boom)
+    harness = _harness()
+    summary = await run_pipeline_for_setup(make_setup(), make_bar_bundle(), **harness)
+    assert summary.outcome == "trade"
+    forecast_step = _forecast_step(summary)
+    assert forecast_step.output["uncertainty_source"] == "llm"
+    assert forecast_step.output["band_width_percentile"] is None
+    assert forecast_step.output["llm_uncertainty"] == 0.3
 
 
 async def test_no_key_short_circuits_to_pass_with_zero_cost(

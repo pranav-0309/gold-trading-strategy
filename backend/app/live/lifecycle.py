@@ -44,15 +44,15 @@ while tests use :class:`InMemoryTradeStore` with a scripted ``FakeBroker``.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
-from app.broker.base import BrokerClient, BrokerError, PositionData
+from app.broker.base import Bar, BrokerClient, BrokerError, PositionData
 from app.live.events import EventPublisher, emit_position_update, leg_to_contract_position
 from app.logging_setup import log_extra
-from app.risk.session import should_flatten
+from app.risk.session import session_for_timestamp, should_flatten
 from app.risk.trailing import compute_trailing_stop
 
 logger = logging.getLogger(__name__)
@@ -62,7 +62,8 @@ LifecycleActor = Literal["loop", "broker", "operator", "weekend", "kill-switch"]
 LifecycleKind = Literal["open", "modify", "close", "adopt", "reconcile", "note"]
 TradeOutcome = Literal["win", "loss", "breakeven"]
 
-_UNKNOWN_SESSION = "unknown"
+#: Optional M15 bar reader: ``(symbol, from_ms, to_ms) -> bars`` for MAE/MFE.
+BarsReader = Callable[[str, int, int], Awaitable[Sequence[Bar]]]
 
 
 class TradeStore(Protocol):
@@ -91,6 +92,7 @@ class TradeStore(Protocol):
         actor: LifecycleActor = "loop",
         reason: str | None = None,
         excursion: float | None = None,
+        method: str | None = None,
     ) -> str:
         """Insert the open leg for ``ticket`` and return the inserted id."""
         ...
@@ -183,6 +185,7 @@ class InMemoryTradeStore:
         actor: LifecycleActor = "loop",
         reason: str | None = None,
         excursion: float | None = None,
+        method: str | None = None,
     ) -> str:
         kind: LifecycleKind = "adopt" if externally_opened else "open"
         self._legs[ticket] = {
@@ -193,10 +196,14 @@ class InMemoryTradeStore:
             "entry": entry,
             "sl": sl,
             "tp": tp,
+            # Entry-time stop (#4): the risk basis for rMultiple. ``sl`` is the
+            # working stop BE/trailing may move; this key is frozen at open.
+            "initialSl": sl,
             "openedAt": opened_at_ms,
             "session": session,
             "setupId": setup_id,
             "agentRunId": agent_run_id,
+            "method": method,
             "riskInputs": risk_inputs,
             "status": "open",
             "externallyOpened": externally_opened,
@@ -407,6 +414,45 @@ def _sl_distance(leg: Mapping[str, Any]) -> float | None:
     return None
 
 
+def _entry_sl(leg: Mapping[str, Any]) -> float | None:
+    """Return the entry-time stop price, or None when genuinely unknown.
+
+    Reads the frozen ``initialSl`` first (recorded at open since #4), then the
+    opening lifecycle event's ``sl`` (legs opened before ``initialSl`` existed),
+    then the top-level ``sl`` as a last resort. Never the moved working stop
+    once ``initialSl``/an open event is present.
+    """
+    direct = leg.get("initialSl", leg.get("initial_sl"))
+    if isinstance(direct, (int, float)) and not isinstance(direct, bool):
+        return float(direct)
+    events = leg.get("lifecycle")
+    if isinstance(events, list):
+        for event in events:
+            if not isinstance(event, Mapping):
+                continue
+            if event.get("kind") in ("open", "adopt"):
+                sl = event.get("sl")
+                if isinstance(sl, (int, float)) and not isinstance(sl, bool):
+                    return float(sl)
+                break
+    fallback = leg.get("sl")
+    if isinstance(fallback, (int, float)) and not isinstance(fallback, bool):
+        return float(fallback)
+    return None
+
+
+def _number(value: Any) -> float:
+    """Return ``value`` as float when it is a stored number, else ``0.0``."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return 0.0
+
+
+def _direction(leg: Mapping[str, Any]) -> TradeDirection:
+    """Return the leg's direction, defaulting to ``long`` when unreadable."""
+    return "short" if leg.get("direction") == "short" else "long"
+
+
 class LifecycleManager:
     """Per-cycle reconcile + trailing/BE + time/kill closes (plan §7.2)."""
 
@@ -417,11 +463,15 @@ class LifecycleManager:
         *,
         config: LifecycleConfig | None = None,
         broadcaster: EventPublisher | None = None,
+        bars_fn: BarsReader | None = None,
+        contract_size: float | None = None,
     ) -> None:
         self._store = store
         self._broker = broker
         self._config = config if config is not None else LifecycleConfig()
         self._broadcaster = broadcaster
+        self._bars_fn = bars_fn
+        self._contract_size = contract_size
         self._excursion: dict[str, float] = {}
 
     @property
@@ -477,7 +527,12 @@ class LifecycleManager:
 
         if paused:
             kill_closed = await self._flatten(
-                managed, prices, now_ms=now_ms, actor="kill-switch", close_reason="kill-switch"
+                managed,
+                prices,
+                now_ms=now_ms,
+                actor="kill-switch",
+                close_reason="kill-switch",
+                legs=legs_by_ticket,
             )
             result = CycleResult(
                 adopted=tuple(adopted),
@@ -627,8 +682,8 @@ class LifecycleManager:
                 entry=position.price_open,
                 sl=position.sl,
                 tp=position.tp,
-                opened_at_ms=now_ms,
-                session=_UNKNOWN_SESSION,
+                opened_at_ms=position.time_ms,
+                session=session_for_timestamp(position.time_ms),
                 externally_opened=True,
                 actor="loop",
                 reason=reason,
@@ -680,13 +735,29 @@ class LifecycleManager:
             deal = max(matches, key=lambda candidate: candidate.time_ms)
             pnl = float(deal.profit)
             reason = f"broker-close: matched deal {deal.ticket} @ {deal.price}"
+            entry = _number(leg.get("entry"))
+            closed_at_ms = int(deal.time_ms)
+            mfe, mae = await self._excursions(
+                symbol=str(leg.get("symbol", "")),
+                ticket=ticket,
+                entry=entry,
+                lots=_number(leg.get("lots")),
+                direction=_direction(leg),
+                from_ms=opened_at_ms,
+                to_ms=closed_at_ms,
+            )
             await self._store.record_close(
                 ticket,
                 exit_price=float(deal.price),
-                closed_at_ms=int(deal.time_ms),
+                closed_at_ms=closed_at_ms,
                 pnl=pnl,
                 outcome=_outcome(pnl),
                 close_reason="broker-close",
+                r_multiple=self._r_multiple(
+                    entry=entry, sl=_entry_sl(leg), lots=_number(leg.get("lots")), pnl=pnl
+                ),
+                mfe=mfe,
+                mae=mae,
                 actor="broker",
                 reason=reason,
                 price=float(deal.price),
@@ -707,6 +778,17 @@ class LifecycleManager:
             price=entry,
             reason=f"reconcile: {reason}",
         )
+        # The exit is unknown, so pnl is genuinely 0.0 (rMultiple 0.0); the
+        # excursions still describe the observed entry→now window.
+        mfe, mae = await self._excursions(
+            symbol=str(leg.get("symbol", "")),
+            ticket=ticket,
+            entry=entry,
+            lots=_number(leg.get("lots")),
+            direction=_direction(leg),
+            from_ms=opened_at_ms,
+            to_ms=now_ms,
+        )
         await self._store.record_close(
             ticket,
             exit_price=entry,
@@ -714,6 +796,9 @@ class LifecycleManager:
             pnl=0.0,
             outcome="breakeven",
             close_reason="unknown-exit",
+            r_multiple=0.0,
+            mfe=mfe,
+            mae=mae,
             actor="broker",
             reason=reason,
             price=entry,
@@ -730,10 +815,12 @@ class LifecycleManager:
         now_ms: int,
         actor: LifecycleActor,
         close_reason: str,
+        legs: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> list[str]:
         closed: list[str] = []
         for position in managed:
             ticket = str(position.ticket)
+            leg = (legs or {}).get(ticket)
             current = self._current_price(position, prices)
             exit_price = current if current is not None else position.price_open
             pnl = float(position.profit) + float(position.swap)
@@ -760,6 +847,15 @@ class LifecycleManager:
                     extra=log_extra(ticket=ticket),
                 )
                 continue
+            mfe, mae = await self._excursions(
+                symbol=position.symbol,
+                ticket=ticket,
+                entry=position.price_open,
+                lots=position.volume,
+                direction=position.side,
+                from_ms=position.time_ms,
+                to_ms=now_ms,
+            )
             await self._store.record_close(
                 ticket,
                 exit_price=exit_price,
@@ -767,6 +863,14 @@ class LifecycleManager:
                 pnl=pnl,
                 outcome=_outcome(pnl),
                 close_reason=close_reason,
+                r_multiple=self._r_multiple(
+                    entry=position.price_open,
+                    sl=(_entry_sl(leg) if leg is not None else position.sl),
+                    lots=position.volume,
+                    pnl=pnl,
+                ),
+                mfe=mfe,
+                mae=mae,
                 actor=actor,
                 reason=reason,
                 price=exit_price,
@@ -898,6 +1002,66 @@ class LifecycleManager:
         bid, ask = quote
         return bid if position.side == "long" else ask
 
+    async def _excursions(
+        self,
+        *,
+        symbol: str,
+        ticket: str,
+        entry: float,
+        lots: float,
+        direction: TradeDirection,
+        from_ms: int,
+        to_ms: int,
+    ) -> tuple[float, float]:
+        """Return ``(mfe, mae)`` in USD over the entry→exit M15 bar window.
+
+        Mirrors the backtest (``backtest/runner.py``): for a long
+        ``mfe = max(highs) − entry`` and ``mae = entry − min(lows)``, short
+        mirrored, times ``notional = lots * contract_size``. Without a bar
+        reader, a failed read, or an unresolvable contract size the pair is
+        ``(0.0, 0.0)`` — the close path never raises.
+        """
+        if self._bars_fn is None or self._contract_size is None:
+            return 0.0, 0.0
+        try:
+            bars = await self._bars_fn(symbol, from_ms, to_ms)
+        except Exception:
+            logger.warning(
+                "MAE/MFE bar read failed; recording 0.0",
+                extra=log_extra(ticket=ticket),
+            )
+            return 0.0, 0.0
+        if not bars:
+            return 0.0, 0.0
+        notional = lots * self._contract_size
+        if notional <= 0:
+            return 0.0, 0.0
+        highs = max(bar.high for bar in bars)
+        lows = min(bar.low for bar in bars)
+        if direction == "long":
+            mfe, mae = max(0.0, highs - entry), max(0.0, entry - lows)
+        else:
+            mfe, mae = max(0.0, entry - lows), max(0.0, highs - entry)
+        return mfe * notional, mae * notional
+
+    def _r_multiple(
+        self, *, entry: float, sl: float | None, lots: float, pnl: float
+    ) -> float:
+        """Return ``pnl / risk_usd``; ``0.0`` when risk is unknowable.
+
+        ``sl`` is the entry-time stop (see :func:`_entry_sl`) — never the
+        BE/trailed working stop — so ``risk_usd = lots * |entry − sl| *
+        contract_size`` matches the backtest's ``open_pos.sl_dist`` basis.
+        A missing/``None`` SL, a zero SL, or a non-positive risk keeps the
+        stored default of ``0.0``; it never raises.
+        """
+        if self._contract_size is None or sl is None:
+            return 0.0
+        risk_usd = lots * abs(entry - sl) * self._contract_size
+        if risk_usd <= 0:
+            return 0.0
+        return pnl / risk_usd
+
     async def _persist_excursion(self, ticket: str, excursion: float) -> None:
         """Write the high-water mark through without disturbing the cycle.
 
@@ -915,6 +1079,7 @@ class LifecycleManager:
 
 
 __all__ = [
+    "BarsReader",
     "CycleResult",
     "InMemoryTradeStore",
     "LifecycleActor",

@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -54,6 +55,10 @@ SNIPPET_CHARS = 300
 FETCH_CHARS = 3000
 MAX_REQUESTS_PER_MINUTE = 5
 MAX_MCP_BODY_CHARS = 256 * 1024
+MCP_ERROR_CHARS = 200
+
+_MCP_ERROR_CODE_RE = re.compile(r"-?\d{3,}")
+_MCP_ERROR_PREFIX_RE = re.compile(r"^\s*MCP error\s+-?\d+:\s*")
 
 
 def _env_int(name: str, default: int) -> int:
@@ -265,6 +270,37 @@ def _fetch_text(result: dict[str, Any]) -> str:
     return "\n".join(bodies)
 
 
+def _mcp_error_code(error: Any) -> str:
+    """Best-effort JSON-RPC error code (``-32602``) from an ``error`` member."""
+    if isinstance(error, dict):
+        code = error.get("code")
+        if isinstance(code, (int, str)) and not isinstance(code, bool):
+            return str(code)
+    match = _MCP_ERROR_CODE_RE.search(str(error))
+    return match.group(0) if match else "unknown"
+
+
+def _mcp_error_marker(error: Any) -> str:
+    """Structured, machine-readable marker that preserves the MCP error code."""
+    detail = _collapse(str(error), MCP_ERROR_CHARS)
+    return f"error: exa-mcp-{_mcp_error_code(error)}: {detail}"
+
+
+def _result_error_marker(result: dict[str, Any]) -> str | None:
+    """Per-call error marker from an MCP tool result (``isError`` or ``MCP error`` text).
+
+    Exa returns per-URL problems inside a successful ``result`` (either
+    ``isError: true`` or plain ``MCP error -32602: ...`` text), so the code is
+    preserved here instead of being flattened into an opaque bad-payload string.
+    """
+    text = _fetch_text(result).strip()
+    if result.get("isError") is not True and "MCP error" not in text:
+        return None
+    stripped = _MCP_ERROR_PREFIX_RE.sub("", text) or "tool reported an error"
+    detail = _collapse(stripped, MCP_ERROR_CHARS)
+    return f"error: exa-mcp-{_mcp_error_code(text)}: {detail}"
+
+
 class ExaMCPToolExecutor(ToolExecutor):
     """MCP-backed executor for the 3 Exa tools (plan §5 A3).
 
@@ -406,13 +442,23 @@ class ExaMCPToolExecutor(ToolExecutor):
         ):
             return "error: invalid-args"
         sections: list[str] = []
+        ok = 0
+        errors = 0
         for url in urls:
             cleaned = url.strip()
-            result = await self._mcp_call(WEB_FETCH_TOOL, {"url": cleaned})
-            if isinstance(result, str):  # per-URL error string; keep going
+            result = await self._mcp_call(WEB_FETCH_TOOL, {"urls": [cleaned]})
+            if isinstance(result, str):  # per-URL transport error; keep going
                 sections.append(f"## {cleaned}\n{result}")
+                errors += 1
+                continue
+            result_error = _result_error_marker(result)
+            if result_error is not None:  # per-URL MCP error inside a 200 result
+                sections.append(f"## {cleaned}\n{result_error}")
+                errors += 1
                 continue
             sections.append(f"## {cleaned}\n{_collapse(_fetch_text(result), FETCH_CHARS)}")
+            ok += 1
+        sections.append(f"fetch-summary: {ok} ok, {errors} error")
         return "\n\n".join(sections)
 
     async def _mcp_call(self, mcp_name: str, mcp_args: dict[str, Any]) -> dict[str, Any] | str:
@@ -457,7 +503,7 @@ class ExaMCPToolExecutor(ToolExecutor):
             logger.warning(
                 "exa: MCP error", extra={"error": str(parsed.get("error"))[:200]}
             )
-            return "error: exa-bad-payload"
+            return _mcp_error_marker(parsed.get("error"))
         result = parsed.get("result")
         if not isinstance(result, dict):
             logger.warning("exa: bad payload", extra={"body": raw_text[:200]})

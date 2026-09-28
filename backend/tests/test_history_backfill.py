@@ -294,3 +294,33 @@ async def test_on_progress_called_per_interval(window: tuple[int, int]) -> None:
     )
 
     assert progress == [("H1", 1, 1)]
+
+
+async def test_async_on_progress_is_awaited_before_returning(window: tuple[int, int]) -> None:
+    """An async callback must be drained before ``ensure_coverage`` returns.
+
+    Regression: the callback used to be fire-and-forget (``create_task``), so a
+    late progress write could land *after* the caller's final write and clobber
+    it — the runner's backfill provenance is written from this callback.
+    """
+    start_s, end_s = window
+    repo, fake = FakeOhlcRepository(), FakeMt5()
+    fetch_start = required_fetch_start(start_s)["H1"]
+    _seed_fake(fake, "H1", _grid(fetch_start, end_s, "H1"))
+    broker = FakeRangeBroker(fake)
+    progress: list[tuple[str, int, int]] = []
+
+    async def on_progress(tf: str, done: int, total: int) -> None:
+        await asyncio.sleep(0)  # force a suspension point
+        progress.append((tf, done, total))
+
+    await _make_service(repo, broker).ensure_coverage(
+        SYMBOL,
+        start_s,
+        end_s,
+        timeframes=("H1",),
+        on_progress=on_progress,
+    )
+
+    # Drained in order: no pending task can append after this returns.
+    assert progress == [("H1", 1, 1)]

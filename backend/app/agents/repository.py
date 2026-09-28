@@ -36,6 +36,10 @@ class RunProvenance:
     calendar_reason: str | None = None
     news_degraded: bool = False
     news_reason: str | None = None
+    #: Strategy method that produced the run (P2-1). Additive-with-default so
+    #: pre-method transcripts reshape unchanged; ``asdict`` carries it into the
+    #: stored ``provenance`` object, and the detail read passes it through.
+    method: str = "multi_agent"
 
 
 @dataclass(frozen=True, slots=True)

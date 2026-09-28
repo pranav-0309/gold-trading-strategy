@@ -155,7 +155,7 @@ class HistoryBackfillService:
                     report.truncated = True
                     report.errors.append(f"{tf} [{m_from},{m_to}]: {exc}")
                     logger.warning("Backfill fetch failed", extra={"tf": tf, "error": str(exc)})
-                    self._report_progress(on_progress, tf, index + 1, total)
+                    await self._report_progress(on_progress, tf, index + 1, total)
                     continue
                 if len(bars) > remaining:
                     bars = bars[:remaining]
@@ -165,24 +165,30 @@ class HistoryBackfillService:
                     )
                 await self._ohlc.upsert_bars(symbol, tf, bars)
                 fetched += len(bars)
-                self._report_progress(on_progress, tf, index + 1, total)
+                await self._report_progress(on_progress, tf, index + 1, total)
             entry["fetched"] = fetched
         return report
 
     @staticmethod
-    def _report_progress(
+    async def _report_progress(
         on_progress: Callable[[str, int, int], Any] | None,
         tf: str,
         done: int,
         total: int,
     ) -> None:
-        """Invoke ``on_progress`` sync-or-async without breaking the loop."""
+        """Invoke ``on_progress`` sync-or-async, awaiting it when async.
+
+        Awaiting (rather than fire-and-forget ``create_task``) orders progress
+        writes before the caller's final write: a late progress callback must
+        never overwrite the run's finished provenance (a real race — the
+        backfill writes a partial ``{"phase": "backfill"}`` provenance per
+        interval and the runner replaces it once after the load).
+        """
         if on_progress is None:
             return
         result = on_progress(tf, done, total)
         if isinstance(result, Awaitable):
-            # The surrounding loop is already async; schedule rather than block.
-            asyncio.get_running_loop().create_task(_await_progress(result))
+            await _await_progress(result)
 
 
 async def _await_progress(awaitable: Awaitable[Any]) -> None:

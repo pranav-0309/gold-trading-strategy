@@ -15,9 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from app.agents.forecast_node import (
+    band_width_percentile,
     build_forecast_summary,
     compute_expected_move_pct,
     run_forecast,
+    terminal_band_width,
 )
 from app.agents.macro import build_calendar_status, build_headlines_text, run_macro
 from app.agents.risk_node import RiskInputs, run_risk
@@ -29,6 +31,7 @@ from app.forecast.interface import ForecastResult
 from app.llm.config import PROMPT_VERSION, AgentLLMConfig
 from app.llm.fake import FakeLLM
 from app.llm.parsing import ForecastOutput, TechnicalOutput
+from app.llm.prompts import build_forecast_prompt
 from app.llm.tools import CALC_TOOL_NAME
 from app.news.cache import Headline, NewsResult
 from app.news.windows import CalendarSnapshot
@@ -297,6 +300,139 @@ def test_forecast_summary_names_bands() -> None:
     assert "quantile-0.1" in summary
 
 
+# --- P1-3: terminal band statistic + bias wiring ----------------------------
+
+
+def replace_forecast(result: ForecastResult, **overrides: Any) -> ForecastResult:
+    """Local ``dataclasses.replace`` wrapper for forecast-result fixtures."""
+    from dataclasses import replace
+
+    return replace(result, **overrides)
+
+
+def test_terminal_band_width_returns_last_bar_spread() -> None:
+    result = make_forecast_ok()
+    # Fixture bands: hi = point + 3.0, lo = point - 3.0 → terminal spread = 6.0.
+    assert terminal_band_width(result) == 6.0
+
+
+def test_terminal_band_width_none_without_quantiles() -> None:
+    result = make_forecast_failed()
+    assert terminal_band_width(result) is None
+
+
+def test_terminal_band_width_none_with_single_level() -> None:
+    point = tuple(2650.0 + i for i in range(12))
+    single = replace_forecast(
+        make_forecast_ok(),
+        quantile_levels=(0.5,),
+        quantiles={0.5: (point, tuple(100.0 for _ in point))},
+    )
+    assert terminal_band_width(single) is None
+
+
+def test_forecast_summary_reports_terminal_spread_not_sum() -> None:
+    """RC-2: the fed statistic is the terminal spread, never the 12-bar sum."""
+    result = make_forecast_ok()
+    summary = build_forecast_summary(result)
+    # Per-bar spread is a constant 6.0 across the fixture's 12 bars.
+    assert "terminal 80% band = 6.00 pts at bar 12" in summary
+    assert "mean per-bar spread = 6.00 pts" in summary
+    # The old misleading aggregate (sum ≈ 72) must be gone.
+    assert "width-sum" not in summary
+    assert "72.00" not in summary
+
+
+def test_forecast_summary_terminal_matches_last_bar_spread() -> None:
+    """A widening band set: terminal number tracks the LAST bar, not the sum."""
+    point = tuple(2650.0 + i * 0.4 for i in range(12))
+    lo = tuple(v - (3.0 + i) for i, v in enumerate(point))
+    hi = tuple(v + (3.0 + i) for i, v in enumerate(point))
+    result = replace_forecast(
+        make_forecast_ok(),
+        quantiles={0.1: (lo, ()), 0.5: (point, ()), 0.9: (hi, ())},
+    )
+    summary = build_forecast_summary(result)
+    # Last bar (i=11): hi-lo = 2*(3+11) = 28.0; sum over bars = 204.0.
+    assert "terminal 80% band = 28.00 pts at bar 12" in summary
+    assert "204" not in summary
+
+
+# --- P1-2: computed uncertainty (band-width percentile) ---------------------
+
+
+def test_band_width_percentile_below_history() -> None:
+    """A width below every historical value counts zero at-or-below."""
+    assert band_width_percentile(1.0, (5.0, 6.0, 7.0, 8.0)) == 0.0
+
+
+def test_band_width_percentile_above_history() -> None:
+    assert band_width_percentile(9.0, (5.0, 6.0, 7.0, 8.0)) == 1.0
+
+
+def test_band_width_percentile_midpoint_is_fraction_at_or_below() -> None:
+    # Two of four history values are <= 6.5.
+    assert band_width_percentile(6.5, (5.0, 6.0, 7.0, 8.0)) == 0.5
+
+
+def test_band_width_percentile_ties_count_at_or_below() -> None:
+    """Equal widths count toward the current width (deterministic, never 0)."""
+    assert band_width_percentile(6.0, (5.0, 6.0, 6.0, 8.0)) == 0.75
+    assert band_width_percentile(6.0, (6.0, 6.0, 6.0)) == 1.0
+
+
+def test_band_width_percentile_none_inputs() -> None:
+    assert band_width_percentile(None, (5.0, 6.0)) is None
+    assert band_width_percentile(5.0, ()) is None
+    assert band_width_percentile(5.0, (float("nan"), float("inf"))) is None
+
+
+async def test_run_forecast_with_history_overrides_uncertainty() -> None:
+    llm = FakeLLM()
+    script_forecast_ok(llm)
+    # Fixture terminal spread is 6.0; history all wider -> percentile 0.0.
+    result = await run_forecast(
+        replace_forecast(make_forecast_ok(), band_width_history=(10.0, 12.0, 14.0, 16.0)),
+        llm,
+        AgentLLMConfig(),
+    )
+    assert result.output is not None
+    assert result.output.uncertainty == 0.0
+    assert result.step.output["uncertainty_source"] == "computed-band-percentile"
+    assert result.step.output["llm_uncertainty"] == 0.3
+    assert result.step.output["band_width_percentile"] == 0.0
+
+
+async def test_run_forecast_without_history_keeps_llm_uncertainty() -> None:
+    llm = FakeLLM()
+    script_forecast_ok(llm)
+    result = await run_forecast(make_forecast_ok(), llm, AgentLLMConfig())
+    assert result.output is not None
+    assert result.output.uncertainty == 0.3  # the scripted LLM value
+    assert result.step.output["uncertainty_source"] == "llm"
+    assert result.step.output["llm_uncertainty"] == 0.3
+    assert result.step.output["band_width_percentile"] is None
+
+
+def test_build_forecast_prompt_includes_bias_when_given() -> None:
+    _system, user = build_forecast_prompt("summary-text", bias="short")
+    assert "Detector H4 bias: short." in user
+
+
+def test_build_forecast_prompt_omits_bias_when_absent() -> None:
+    _system, user = build_forecast_prompt("summary-text")
+    assert "Detector H4 bias" not in user
+
+
+async def test_run_forecast_threads_bias_into_prompt() -> None:
+    llm = FakeLLM()
+    script_forecast_ok(llm)
+    await run_forecast(make_forecast_ok(), llm, AgentLLMConfig(), bias="bearish")
+    forecast_calls = [call for call in llm.calls if call[0] == "forecast"]
+    assert forecast_calls
+    assert "Detector H4 bias: bearish." in forecast_calls[0][2]
+
+
 async def test_forecast_failure_pins_max_uncertainty_without_llm() -> None:
     llm = FakeLLM()
     result = await run_forecast(make_forecast_failed(), llm, AgentLLMConfig())
@@ -306,6 +442,8 @@ async def test_forecast_failure_pins_max_uncertainty_without_llm() -> None:
     assert result.output.direction == "flat"
     assert result.step.error_code == "dxy-gap-abort"
     assert result.step.output.get("forecastDegraded") is True
+    # Degraded path is unchanged: no computed percentile is stamped.
+    assert "uncertainty_source" not in result.step.output
 
 
 # --- macro -----------------------------------------------------------------

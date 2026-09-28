@@ -16,11 +16,38 @@ Phase 4 model extension will formalise (see deferred-wiring notes):
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from typing import Any
 
 from app.db.client import MongoDatabase
 from app.db.collections import PREDICTIONS
 from app.forecast.interface import ForecastResult
+
+
+def band_width_from_document(doc: Mapping[str, Any]) -> float | None:
+    """Terminal q_lo↔q_hi spread from a stored ``predictions`` doc (pure).
+
+    Mirrors :func:`app.agents.forecast_node.terminal_band_width` but reads the
+    persisted shape (``quantiles`` as ``{str(level): [xau_path, dxy_path]}``),
+    so the P1-2 history can be derived from repository reads without rebuilding
+    a full :class:`ForecastResult`. Returns ``None`` when the doc has fewer than
+    two quantile levels, unusable paths, or a non-finite spread.
+    """
+    quantiles = doc.get("quantiles")
+    if not isinstance(quantiles, Mapping) or len(quantiles) < 2:
+        return None
+    try:
+        levels = sorted(float(level) for level in quantiles)
+    except (TypeError, ValueError):
+        return None
+    try:
+        lo_path = quantiles[str(levels[0])]
+        hi_path = quantiles[str(levels[-1])]
+        width = abs(float(hi_path[0][-1]) - float(lo_path[0][-1]))
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+    return width if math.isfinite(width) else None
 
 
 class ForecastRepository:
@@ -88,5 +115,29 @@ class ForecastRepository:
         cursor = self._collection.find({}).sort("timestamp", -1).limit(limit)
         return list(await cursor.to_list(length=limit))
 
+    async def list_recent_success(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Return up to ``limit`` successful prediction docs, newest first.
 
-__all__ = ["ForecastRepository"]
+        Read-only helper for the P1-2 computed-uncertainty path: the caller
+        derives each doc's terminal band width via :func:`band_width_from_document`.
+        ``limit <= 0`` returns ``[]`` (never a full-collection scan).
+        """
+        if limit <= 0:
+            return []
+        cursor = self._collection.find({"success": True}).sort("timestamp", -1).limit(limit)
+        return list(await cursor.to_list(length=limit))
+
+    async def recent_band_width_history(self, limit: int = 200) -> tuple[float, ...]:
+        """Terminal band widths of the last ``limit`` successful forecasts (oldest→newest).
+
+        Docs with no measurable band are skipped. The result is newest-last so
+        the percentile reads naturally ("of your last N forecasts"); callers
+        that need a specific order can sort. Never raises on a malformed doc.
+        """
+        docs = await self.list_recent_success(limit)
+        widths = [w for doc in docs if (w := band_width_from_document(doc)) is not None]
+        widths.reverse()
+        return tuple(widths)
+
+
+__all__ = ["ForecastRepository", "band_width_from_document"]

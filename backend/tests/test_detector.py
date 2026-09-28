@@ -9,6 +9,8 @@ The M15 trigger bar must be closed — forming bars are always rejected.
 from __future__ import annotations
 
 import pathlib
+from dataclasses import astuple
+from datetime import UTC, datetime
 
 import pytest
 
@@ -71,6 +73,28 @@ def _trigger_short(prev_close: float = 2000.0) -> Bar:
     return _bar(15, prev_close + 0.2, prev_close + 2.0, prev_close - 1.0, prev_close - 0.2)
 
 
+def _m15_with_lows(lows: list[float], high: float = 2002.0) -> list[Bar]:
+    """Alternating-close M15 series with per-bar lows; RSI stays in [30, 55]."""
+    bars: list[Bar] = []
+    prev = 2000.0
+    for i, lo in enumerate(lows):
+        c = 2001.0 if i % 2 == 0 else 2000.0
+        bars.append(_bar(i, prev, high, lo, c))
+        prev = c
+    return bars
+
+
+def _m15_with_highs(highs: list[float], low: float = 1998.0) -> list[Bar]:
+    """Alternating-close M15 series with per-bar highs; RSI stays in [45, 70]."""
+    bars: list[Bar] = []
+    prev = 2000.0
+    for i, hi in enumerate(highs):
+        c = 1999.0 if i % 2 == 0 else 2000.0
+        bars.append(_bar(i, prev, hi, low, c))
+        prev = c
+    return bars
+
+
 # ---------------------------------------------------------------------------
 # StrategyParams
 # ---------------------------------------------------------------------------
@@ -94,6 +118,13 @@ class TestStrategyParams:
         assert p.atr_period == 14
         assert p.atr_sl_multiplier == pytest.approx(1.5)
         assert p.risk_reward == pytest.approx(2.0)
+        # Exhaustion/level knobs all default off (post-mortem RC-1 / F6 / F8).
+        assert p.require_new_low_bars is None
+        assert p.require_new_high_bars is None
+        assert p.max_consecutive_higher_lows is None
+        assert p.max_consecutive_lower_highs is None
+        assert p.min_distance_from_extreme_atr is None
+        assert p.reject_near_level_entries is False
 
     def test_invalid_params_raise(self) -> None:
         from app.strategy.params import StrategyParams
@@ -128,6 +159,86 @@ class TestStrategyParams:
             StrategyParams(atr_sl_multiplier=0.0)
         with pytest.raises(ValueError):
             StrategyParams(risk_reward=-1.0)
+
+    def test_invalid_filter_knobs_raise(self) -> None:
+        from app.strategy.params import StrategyParams
+
+        with pytest.raises(ValueError):
+            StrategyParams(require_new_low_bars=0)
+        with pytest.raises(ValueError):
+            StrategyParams(require_new_high_bars=-3)
+        with pytest.raises(ValueError):
+            StrategyParams(max_consecutive_higher_lows=0)
+        with pytest.raises(ValueError):
+            StrategyParams(max_consecutive_lower_highs=-1)
+        with pytest.raises(ValueError):
+            StrategyParams(min_distance_from_extreme_atr=-0.1)
+
+    def test_valid_filter_knobs_accepted(self) -> None:
+        from app.strategy.params import StrategyParams
+
+        p = StrategyParams(
+            require_new_low_bars=6,
+            require_new_high_bars=6,
+            max_consecutive_higher_lows=3,
+            max_consecutive_lower_highs=3,
+            min_distance_from_extreme_atr=0.5,
+            reject_near_level_entries=True,
+        )
+        assert p.require_new_low_bars == 6
+        assert p.min_distance_from_extreme_atr == pytest.approx(0.5)
+        assert p.reject_near_level_entries is True
+        # Boundary values that are legal.
+        StrategyParams(min_distance_from_extreme_atr=0.0)
+        StrategyParams(require_new_low_bars=1)
+
+    def test_long_book_knobs_default_off(self) -> None:
+        from app.strategy.params import StrategyParams
+
+        p = StrategyParams()
+        assert p.allow_longs is True
+        assert p.blocked_hours_utc == ()
+        assert p.session_rsi_bands == ()
+
+    def test_blocked_hours_validation(self) -> None:
+        from app.strategy.params import StrategyParams
+
+        assert StrategyParams(blocked_hours_utc=(0, 23)).blocked_hours_utc == (0, 23)
+        with pytest.raises(ValueError, match="blocked_hours_utc"):
+            StrategyParams(blocked_hours_utc=(24,))
+        with pytest.raises(ValueError, match="blocked_hours_utc"):
+            StrategyParams(blocked_hours_utc=(-1,))
+        with pytest.raises(ValueError, match="blocked_hours_utc"):
+            StrategyParams(blocked_hours_utc=(7, 7))
+
+    def test_session_rsi_band_validation(self) -> None:
+        from app.strategy.params import SessionRsiBand, StrategyParams
+
+        band = SessionRsiBand("asian", "short", 30.0, 50.0)
+        assert band.session == "asian" and band.side == "short"
+        with pytest.raises(ValueError, match="session"):
+            SessionRsiBand("tokyo", "short", 30.0, 50.0)
+        with pytest.raises(ValueError, match="side"):
+            SessionRsiBand("asian", "both", 30.0, 50.0)
+        with pytest.raises(ValueError, match="min"):
+            SessionRsiBand("asian", "short", -1.0, 50.0)
+        with pytest.raises(ValueError, match="max"):
+            SessionRsiBand("asian", "short", 30.0, 101.0)
+        with pytest.raises(ValueError, match="min must be < max"):
+            SessionRsiBand("asian", "short", 50.0, 30.0)
+        # ``StrategyParams`` rejects a duplicate (session, side) override and a
+        # non-band entry, so a silent last-wins cannot slip through.
+        ok = StrategyParams(session_rsi_bands=(SessionRsiBand("asian", "long", 40.0, 60.0),))
+        assert ok.session_rsi_bands[0].min == pytest.approx(40.0)
+        with pytest.raises(ValueError, match="duplicate"):
+            StrategyParams(
+                session_rsi_bands=(
+                    SessionRsiBand("asian", "long", 40.0, 60.0),
+                    SessionRsiBand("asian", "long", 45.0, 65.0),
+                )
+            )
+        with pytest.raises(ValueError, match="SessionRsiBand"):
+            StrategyParams(session_rsi_bands=(("asian", 30.0, 50.0),))  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -185,9 +296,7 @@ class TestBias:
         m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
         res = evaluate(_h4_long(), _h1_span(), m15)
         assert res.setup is not None
-        vetoed = evaluate(
-            _h4_long(), _h1_span(), m15, StrategyParams(ema_min_separation_atr=100.0)
-        )
+        vetoed = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(ema_min_separation_atr=100.0))
         assert vetoed.setup is None
         assert vetoed.reasons == ("neutral-bias", "ema-separation")
 
@@ -280,8 +389,7 @@ class TestLevels:
         h1 = [_bar(0, 1999.0, 2002.0, 1998.0, 2000.0)]
         base = _m15_alt(2000.0, n_bars=15, step=0.5, rng=3.5)
         shifted = [
-            _bar(b.time, b.open + 0.02, b.high + 0.02, b.low + 0.02, b.close + 0.02)
-            for b in base
+            _bar(b.time, b.open + 0.02, b.high + 0.02, b.low + 0.02, b.close + 0.02) for b in base
         ]
         trigger = _bar(15, 2000.02, 2002.02, 1998.02, 2001.02)
         res = evaluate(_h4_long(), h1, [*shifted, trigger])
@@ -319,13 +427,23 @@ class TestConfirmation:
             _bar(3, 10.5, 11.2, 9.0, 11.0),
         ]
         ok = StrategyParams(
-            ema_fast=3, ema_slow=5, atr_period=2, rsi_period=2,
-            rsi_long_min=50.0, rsi_long_max=75.0, level_touch_atr=5.0,
+            ema_fast=3,
+            ema_slow=5,
+            atr_period=2,
+            rsi_period=2,
+            rsi_long_min=50.0,
+            rsi_long_max=75.0,
+            level_touch_atr=5.0,
         )
         assert evaluate(h4, h1, m15, ok).setup is not None
         narrow = StrategyParams(
-            ema_fast=3, ema_slow=5, atr_period=2, rsi_period=2,
-            rsi_long_min=50.0, rsi_long_max=74.99, level_touch_atr=5.0,
+            ema_fast=3,
+            ema_slow=5,
+            atr_period=2,
+            rsi_period=2,
+            rsi_long_min=50.0,
+            rsi_long_max=74.99,
+            level_touch_atr=5.0,
         )
         res = evaluate(h4, h1, m15, narrow)
         assert res.setup is None
@@ -345,8 +463,13 @@ class TestConfirmation:
             _bar(3, 9.5, 10.0, 8.0, 9.0),
         ]
         params = StrategyParams(
-            ema_fast=3, ema_slow=5, atr_period=2, rsi_period=2,
-            rsi_long_min=25.0, rsi_long_max=70.0, level_touch_atr=5.0,
+            ema_fast=3,
+            ema_slow=5,
+            atr_period=2,
+            rsi_period=2,
+            rsi_long_min=25.0,
+            rsi_long_max=70.0,
+            level_touch_atr=5.0,
         )
         assert evaluate(h4, h1, m15, params).setup is not None
 
@@ -365,8 +488,7 @@ class TestConfirmation:
         highs = [100.0, 102.0, 101.0, 109.0, 103.0, 102.0, 101.0]
         lows = [99.0, 98.0, 97.0, 96.0, 95.0, 94.0, 93.0]
         h1 = [
-            _bar(i, 100.0, h, lo, 102.0)
-            for i, (h, lo) in enumerate(zip(highs, lows, strict=True))
+            _bar(i, 100.0, h, lo, 102.0) for i, (h, lo) in enumerate(zip(highs, lows, strict=True))
         ]
         base = _m15_alt(105.0)
         # Lower wick exactly 4.0 on a 10.0 range (40%) -> rejection holds.
@@ -377,6 +499,451 @@ class TestConfirmation:
         res = evaluate(_h4_long(), h1, [*base, bad_trigger])
         assert res.setup is None
         assert res.reasons == ("no-rejection",)
+
+
+# ---------------------------------------------------------------------------
+# Exhaustion / reversal filters (post-mortem RC-1, remediation F6)
+# ---------------------------------------------------------------------------
+
+
+class TestFailedLowRule:
+    def test_short_blocked_when_no_recent_new_low(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # The base already printed its low (bar 5) 10 bars before the trigger,
+        # and no bar afterwards undercut its own prior-10 lows -> exhausted.
+        base = _m15_alt(2000.0)
+        base[5] = _bar(5, base[5].open, base[5].high, 1996.0, base[5].close)
+        m15 = [*base, _trigger_short(2000.0)]
+        # Default (knob off) still fires: the filter, not the fixture, blocks.
+        assert evaluate(_h4_short(), _h1_span(), m15).setup is not None
+        res = evaluate(_h4_short(), _h1_span(), m15, StrategyParams(require_new_low_bars=10))
+        assert res.setup is None
+        assert res.reasons == ("no-new-extreme",)
+
+    def test_short_allowed_on_recent_new_low(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # Bars 5..9 each undercut their own prior-10 lows -> the move is still
+        # making lows, so the trigger is allowed through.
+        base = _m15_alt(2000.0)
+        for i in range(5, 11):
+            base[i] = _bar(i, base[i].open, base[i].high, 1995.0 - i, base[i].close)
+        m15 = [*base, _trigger_short(2000.0)]
+        res = evaluate(_h4_short(), _h1_span(), m15, StrategyParams(require_new_low_bars=10))
+        assert res.setup is not None
+        assert res.reasons == ("setup-ok",)
+
+    def test_long_blocked_when_no_recent_new_high(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        res = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(require_new_high_bars=10))
+        assert res.setup is None
+        assert res.reasons == ("no-new-extreme",)
+
+    def test_long_allowed_on_recent_new_high(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        base = _m15_alt(2000.0)
+        for i in range(5, 11):
+            base[i] = _bar(i, base[i].open, 2005.0 + i, base[i].low, base[i].close)
+        m15 = [*base, _trigger_long(2000.0)]
+        res = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(require_new_high_bars=10))
+        assert res.setup is not None
+
+    def test_mirrored_knob_does_not_affect_other_side(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # Only the short knob set: a long setup must be untouched.
+        m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        res = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(require_new_low_bars=10))
+        assert res.setup is not None
+
+
+class TestStructureCheck:
+    def test_short_blocked_by_consecutive_higher_lows(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        lows = [1999.0] * 15
+        for i in range(9, 15):
+            lows[i] = 1995.0 + (i - 9) * 0.5
+        m15 = [*_m15_with_lows(lows), _trigger_short(2000.0)]
+        assert evaluate(_h4_short(), _h1_span(), m15).setup is not None
+        res = evaluate(_h4_short(), _h1_span(), m15, StrategyParams(max_consecutive_higher_lows=5))
+        assert res.setup is None
+        assert res.reasons == ("structure-reversal",)
+
+    def test_short_allowed_when_k_exceeds_streak(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        m15 = [*_m15_alt(2000.0), _trigger_short(2000.0)]
+        res = evaluate(_h4_short(), _h1_span(), m15, StrategyParams(max_consecutive_higher_lows=3))
+        assert res.setup is not None
+        assert res.reasons == ("setup-ok",)
+
+    def test_long_blocked_by_consecutive_lower_highs(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        highs = [2001.0] * 15
+        for i in range(9, 15):
+            highs[i] = 2005.0 - (i - 9) * 0.5
+        m15 = [*_m15_with_highs(highs), _trigger_long(2000.0)]
+        assert evaluate(_h4_long(), _h1_span(), m15).setup is not None
+        res = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(max_consecutive_lower_highs=5))
+        assert res.setup is None
+        assert res.reasons == ("structure-reversal",)
+
+    def test_long_allowed_when_k_exceeds_streak(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        res = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(max_consecutive_lower_highs=3))
+        assert res.setup is not None
+
+
+class TestDistanceFromExtreme:
+    def test_short_blocked_when_close_to_window_low(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # Base lows 1999.5, trigger close 1999.8 -> distance 0.3 << 1.0 × ATR.
+        base = [_bar(b.time, b.open, b.high, 1999.5, b.close) for b in _m15_alt(2000.0)]
+        m15 = [*base, _trigger_short(2000.0)]
+        assert evaluate(_h4_short(), _h1_span(), m15).setup is not None
+        res = evaluate(
+            _h4_short(),
+            _h1_span(),
+            m15,
+            StrategyParams(min_distance_from_extreme_atr=1.0),
+        )
+        assert res.setup is None
+        assert res.reasons == ("too-close-to-extreme",)
+
+    def test_short_allowed_with_distance(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        base = [_bar(b.time, b.open, b.high, 1999.5, b.close) for b in _m15_alt(2000.0)]
+        m15 = [*base, _trigger_short(2000.0)]
+        res = evaluate(
+            _h4_short(),
+            _h1_span(),
+            m15,
+            StrategyParams(min_distance_from_extreme_atr=0.05),
+        )
+        assert res.setup is not None
+        assert res.reasons == ("setup-ok",)
+
+    def test_long_blocked_when_close_to_window_high(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # Base highs 2000.5, trigger close 1999.8 -> 0.7 from high, < 1.0 × ATR.
+        base = [_bar(b.time, b.open, 2000.5, b.low, b.close) for b in _m15_alt(2000.0)]
+        m15 = [*base, _trigger_long(2000.0)]
+        res = evaluate(
+            _h4_long(),
+            _h1_span(),
+            m15,
+            StrategyParams(min_distance_from_extreme_atr=1.0),
+        )
+        assert res.setup is None
+        assert res.reasons == ("too-close-to-extreme",)
+
+    def test_long_allowed_with_distance(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        base = [_bar(b.time, b.open, 2000.5, b.low, b.close) for b in _m15_alt(2000.0)]
+        m15 = [*base, _trigger_long(2000.0)]
+        res = evaluate(
+            _h4_long(),
+            _h1_span(),
+            m15,
+            StrategyParams(min_distance_from_extreme_atr=0.05),
+        )
+        assert res.setup is not None
+
+
+class TestLongBookGate:
+    def test_allow_longs_false_blocks_long_setup(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        assert evaluate(_h4_long(), _h1_span(), m15).setup is not None
+        res = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(allow_longs=False))
+        assert res.bias == "long"
+        assert res.setup is None
+        assert res.reasons == ("long-disabled",)
+
+    def test_allow_longs_false_leaves_short_untouched(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        m15 = [*_m15_alt(2000.0), _trigger_short(2000.0)]
+        res = evaluate(_h4_short(), _h1_span(), m15, StrategyParams(allow_longs=False))
+        assert res.setup is not None
+        assert res.setup.direction == "short"
+        assert res.reasons == ("setup-ok",)
+
+    def test_long_disabled_waits_for_level_touch(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # No level touch is the more specific reason and must win over the gate.
+        m15 = [*_m15_alt(2005.0), _trigger_long(2005.0)]
+        m15[-1] = _bar(15, 2004.8, 2006.0, 2003.0, 2005.2)
+        res = evaluate(
+            _h4_long(),
+            _h1_span(65, 1990.0, 2000.0),
+            m15,
+            StrategyParams(allow_longs=False),
+        )
+        assert res.setup is None
+        assert res.reasons == ("no-level-touch",)
+
+
+class TestSessionRsiBand:
+    """RSI=75 boundary (mirrors ``test_rsi_upper_edge_inclusive``) with bands."""
+
+    @staticmethod
+    def _m15_at(hour_utc: int) -> list[Bar]:
+        # closes [10,11,10,11], period 2 -> RSI exactly 75 on the trigger bar.
+        day = int(datetime(2026, 9, 16, hour_utc, 0, tzinfo=UTC).timestamp())
+        return [
+            _bar(day - 3 * 900, 10.0, 10.5, 9.5, 10.0),
+            _bar(day - 2 * 900, 10.0, 11.5, 9.8, 11.0),
+            _bar(day - 900, 11.0, 11.5, 9.8, 10.0),
+            _bar(day, 10.5, 11.2, 9.0, 11.0),
+        ]
+
+    def test_band_tightens_long_zone_in_named_session(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import SessionRsiBand, StrategyParams
+
+        h4 = _trend(8, 8.0, 0.5, 1.0)
+        h1 = _trend(6, 8.0, 0.4, 1.0)
+        m15 = self._m15_at(22)  # asian hour
+        base = StrategyParams(
+            ema_fast=3,
+            ema_slow=5,
+            atr_period=2,
+            rsi_period=2,
+            rsi_long_min=50.0,
+            rsi_long_max=75.0,
+            level_touch_atr=5.0,
+        )
+        assert evaluate(h4, h1, m15, base).setup is not None
+        band = SessionRsiBand("asian", "long", 50.0, 74.99)
+        res = evaluate(
+            h4,
+            h1,
+            m15,
+            StrategyParams(
+                ema_fast=3,
+                ema_slow=5,
+                atr_period=2,
+                rsi_period=2,
+                rsi_long_min=50.0,
+                rsi_long_max=75.0,
+                level_touch_atr=5.0,
+                session_rsi_bands=(band,),
+            ),
+        )
+        assert res.bias == "long"
+        assert res.setup is None
+        assert res.reasons == ("rsi-zone-fail",)
+
+    def test_band_for_other_session_is_inert(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import SessionRsiBand, StrategyParams
+
+        h4 = _trend(8, 8.0, 0.5, 1.0)
+        h1 = _trend(6, 8.0, 0.4, 1.0)
+        m15 = self._m15_at(12)  # london hour
+        band = SessionRsiBand("asian", "long", 50.0, 74.99)  # wrong session
+        params = StrategyParams(
+            ema_fast=3,
+            ema_slow=5,
+            atr_period=2,
+            rsi_period=2,
+            rsi_long_min=50.0,
+            rsi_long_max=75.0,
+            level_touch_atr=5.0,
+            session_rsi_bands=(band,),
+        )
+        assert evaluate(h4, h1, m15, params).setup is not None
+
+
+class TestGateOrdering:
+    def test_wrong_bias_wins_over_exhaustion_gate(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # Long bias, counter-bias short bar, every exhaustion knob on: the
+        # counter-trend veto must still report ``wrong-bias``.
+        base = _m15_alt(2000.0)
+        base[5] = _bar(5, base[5].open, base[5].high, 1996.0, base[5].close)
+        m15 = [*base, _trigger_short(2000.0)]
+        res = evaluate(
+            _h4_long(),
+            _h1_span(),
+            m15,
+            StrategyParams(
+                require_new_low_bars=10,
+                max_consecutive_higher_lows=5,
+                min_distance_from_extreme_atr=1.0,
+            ),
+        )
+        assert res.setup is None
+        assert res.reasons == ("wrong-bias",)
+
+    def test_distance_gate_wins_over_structure(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        lows = [1999.0] * 15
+        for i in range(9, 15):
+            lows[i] = 1999.0 + (i - 9) * 0.1
+        m15 = [*_m15_with_lows(lows), _trigger_short(2000.0)]
+        res = evaluate(
+            _h4_short(),
+            _h1_span(),
+            m15,
+            StrategyParams(min_distance_from_extreme_atr=0.3, max_consecutive_higher_lows=5),
+        )
+        assert res.setup is None
+        assert res.reasons == ("too-close-to-extreme",)
+
+
+class TestDefaultInvariance:
+    def test_all_knobs_defaulted_matches_baseline_short(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        m15 = [*_m15_alt(2000.0), _trigger_short(2000.0)]
+        explicit = evaluate(
+            _h4_short(),
+            _h1_span(),
+            m15,
+            StrategyParams(
+                require_new_low_bars=None,
+                require_new_high_bars=None,
+                max_consecutive_higher_lows=None,
+                max_consecutive_lower_highs=None,
+                min_distance_from_extreme_atr=None,
+                reject_near_level_entries=False,
+            ),
+        )
+        implicit = evaluate(_h4_short(), _h1_span(), m15)
+        assert astuple(explicit) == astuple(implicit)
+        assert implicit.reasons == ("setup-ok",)
+
+    def test_all_knobs_defaulted_matches_baseline_block(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # No-level-touch path must be identical with the knobs defaulted too.
+        m15 = [*_m15_alt(2005.0), _trigger_long(2005.0)]
+        m15[-1] = _bar(15, 2004.8, 2006.0, 2003.0, 2005.2)
+        h1 = _h1_span(65, 1990.0, 2000.0)
+        explicit = evaluate(_h4_long(), h1, m15, StrategyParams())
+        implicit = evaluate(_h4_long(), h1, m15)
+        assert astuple(explicit) == astuple(implicit)
+
+    def test_long_book_knobs_defaulted_are_byte_identical(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import SessionRsiBand, StrategyParams
+
+        # Every new P3-3 knob spelled out at its default must reproduce the
+        # implicit-default result byte-for-byte (long, short, and block paths).
+        explicit = StrategyParams(
+            allow_longs=True,
+            blocked_hours_utc=(),
+            session_rsi_bands=(),
+        )
+        long_m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        short_m15 = [*_m15_alt(2000.0), _trigger_short(2000.0)]
+        block_m15 = [*_m15_alt(2005.0), _trigger_long(2005.0)]
+        block_m15[-1] = _bar(15, 2004.8, 2006.0, 2003.0, 2005.2)
+        cases = [
+            (_h4_long(), _h1_span(), long_m15),
+            (_h4_short(), _h1_span(), short_m15),
+            (_h4_long(), _h1_span(65, 1990.0, 2000.0), block_m15),
+        ]
+        for h4, h1, m15 in cases:
+            assert astuple(evaluate(h4, h1, m15, explicit)) == astuple(evaluate(h4, h1, m15))
+        # A band that is never matched (rollover at midnight is never a trigger
+        # hour in these fixtures) is also inert.
+        bands = (SessionRsiBand("rollover", "long", 0.1, 0.2),)
+        res_default = evaluate(_h4_long(), _h1_span(), long_m15, StrategyParams())
+        res_band = evaluate(
+            _h4_long(), _h1_span(), long_m15, StrategyParams(session_rsi_bands=bands)
+        )
+        assert astuple(res_default) == astuple(res_band)
+
+
+class TestLevelGateTightening:
+    def test_lone_round_number_rejected_when_tested_only(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # A single H1 bar spanning 1995..2012 synthesizes only round numbers;
+        # with ``require_tested`` the swing set is empty -> no level touch.
+        h1 = [_bar(0, 1996.0, 2012.0, 1995.0, 2005.0)]
+        m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        assert evaluate(_h4_long(), h1, m15).setup is not None
+        res = evaluate(_h4_long(), h1, m15, StrategyParams(reject_near_level_entries=True))
+        assert res.setup is None
+        assert res.reasons == ("no-level-touch",)
+
+    def test_swing_must_be_tested_in_levels_module(self) -> None:
+        from app.strategy.levels import find_levels
+
+        # Lone spike at 108 (one bar) -> untested; double top at 105 -> tested.
+        lone = [
+            _bar(i, 100.0, float(h), float(lo), 101.0)
+            for i, (h, lo) in enumerate(
+                zip(
+                    [100, 101, 102, 108, 103, 102, 101, 100, 99, 98, 97],
+                    [99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89],
+                    strict=True,
+                )
+            )
+        ]
+        assert find_levels(lone, require_tested=True) == []
+        double_top = [
+            _bar(i, 100.0, float(h), float(lo), 101.0)
+            for i, (h, lo) in enumerate(
+                zip(
+                    [100, 101, 102, 105, 103, 102, 103, 105, 102, 101, 100],
+                    [99, 98, 97, 96, 95, 94, 95, 96, 93, 92, 91],
+                    strict=True,
+                )
+            )
+        ]
+        levels = find_levels(double_top, require_tested=True)
+        assert levels == pytest.approx([94.0, 105.0])
+
+    def test_tested_lookback_unchanged_when_off(self) -> None:
+        from app.strategy.levels import find_levels
+
+        bars = [_bar(0, 1996.0, 2012.0, 1995.0, 2005.0)]
+        # Default call (round numbers on) is untouched by the new keyword.
+        levels = find_levels(bars, lookback=60, round_step=10.0)
+        assert 2000.0 in levels
+        assert 2010.0 in levels
 
 
 # ---------------------------------------------------------------------------

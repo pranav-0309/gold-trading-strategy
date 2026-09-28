@@ -150,6 +150,8 @@ def run_cerebro(
     atr_trail_multiplier: float = 2.0,
     break_even_buffer_points: float = 10.0,
     trade_enabled: bool = False,
+    method: str = "multi_agent",
+    forecast_directions: Sequence[str | None] = (),
     hook: Callable[[], None] | None = None,
 ) -> list[DecisionRecord]:
     """Run Cerebro over stored bars and return the strategy's sizing decisions.
@@ -160,7 +162,12 @@ def run_cerebro(
     shared detector + risk engine and records sizing decisions without broker
     orders; the caller derives the books from the returned records. ``hook``
     is called once per consumed M15 bar for progress/cancel bridging and may
-    raise to abort the run.
+    raise to abort the run. ``method`` + ``forecast_directions`` carry the
+    P2-2 decision core into the strategy (index-aligned to ``m15_bars``).
+
+    Exit-shape knobs (``break_even_at_r``, ``partial_tp_*``) ride on
+    ``strategy_params`` (``StrategyParams``); they default to ``None`` there,
+    which reproduces the historical exit behaviour exactly.
     """
     cerebro = bt.Cerebro()
     cerebro.adddata(make_feed(m15_bars), name="M15")
@@ -181,6 +188,8 @@ def run_cerebro(
         atr_trail_multiplier=atr_trail_multiplier,
         break_even_buffer_points=break_even_buffer_points,
         trade_enabled=trade_enabled,
+        method=method,
+        forecast_directions=tuple(forecast_directions),
     )
     cerebro.addanalyzer(_RunRecorder, _name="recorder", hook=hook)
     strategies: list[Any] = cerebro.run()

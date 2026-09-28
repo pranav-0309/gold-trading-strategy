@@ -245,6 +245,56 @@ async def test_open_without_excursion_omits_key(test_db: MongoDatabase) -> None:
     assert "excursion" not in stored
 
 
+async def test_record_open_persists_method_and_contract_surfaces_it(
+    test_db: MongoDatabase,
+) -> None:
+    """P2-1: the method tag round-trips and ``to_contract_trade`` exposes it."""
+    from app.live.repository import TradeLifecycleRepository, to_contract_trade
+
+    repo = TradeLifecycleRepository(test_db)
+    await repo.record_open(
+        ticket=TICKET,
+        symbol="XAUUSD-VIP",
+        direction="long",
+        lots=1.0,
+        entry=2000.0,
+        sl=1990.0,
+        tp=2020.0,
+        opened_at_ms=OPENED_AT,
+        session="london",
+        setup_id="setup-1",
+        method="detector_only",
+    )
+    await repo.record_close(
+        TICKET,
+        exit_price=2010.0,
+        closed_at_ms=CLOSED_AT,
+        pnl=1000.0,
+        outcome="win",
+        close_reason="tp",
+    )
+
+    stored = await repo.get_by_ticket(TICKET)
+    assert stored is not None
+    assert stored["method"] == "detector_only"
+
+    closed = await repo.list_closed()
+    assert closed[0]["method"] == "detector_only"
+    # A leg without a method reshapes to None (adopted/pre-method rows).
+    assert to_contract_trade({"ticket": "x"})["method"] is None
+
+
+async def test_record_open_without_method_stores_none(test_db: MongoDatabase) -> None:
+    from app.live.repository import TradeLifecycleRepository
+
+    repo = TradeLifecycleRepository(test_db)
+    await _open_ticket(repo)
+
+    stored = await repo.get_by_ticket(TICKET)
+    assert stored is not None
+    assert stored["method"] is None
+
+
 async def test_save_excursion_persists_without_event(test_db: MongoDatabase) -> None:
     from app.live.repository import TradeLifecycleRepository
 
@@ -361,6 +411,8 @@ async def test_loop_state_get_returns_defaults_when_absent(
     assert state.inFlightSetupId is None
     assert state.skipCount == 0
     assert state.parityMismatchCount == 0
+    assert state.lastTradedSetupId is None
+    assert state.lastTradedAtMs == 0
 
 
 async def test_loop_state_heartbeat_and_counters_round_trip(
@@ -391,6 +443,40 @@ async def test_loop_state_heartbeat_and_counters_round_trip(
     assert await test_db[LOOP_STATE].count_documents({}) == 1
 
 
+async def test_record_traded_setup_survives_heartbeat(test_db: MongoDatabase) -> None:
+    """The traded-setup marker persists and heartbeat never clobbers it."""
+    from app.live.repository import LoopStateRepository
+
+    repo = LoopStateRepository(test_db)
+    await repo.record_traded_setup("M15@1790262900000", 1790263000000)
+    state = await repo.get()
+    assert state.lastTradedSetupId == "M15@1790262900000"
+    assert state.lastTradedAtMs == 1790263000000
+
+    # A later heartbeat writes its fixed key set and must preserve the marker.
+    await repo.heartbeat(heartbeat_ms=1790263100000, cycle=7, active_tickets=[])
+    state = await repo.get()
+    assert state.heartbeatMs == 1790263100000
+    assert state.cycle == 7
+    assert state.lastTradedSetupId == "M15@1790262900000"
+    assert state.lastTradedAtMs == 1790263000000
+    assert await test_db[LOOP_STATE].count_documents({}) == 1
+
+
+def test_legacy_loop_state_doc_validates_against_extended_model() -> None:
+    """Old loop_state docs (no traded-setup fields) validate to the defaults."""
+    from app.db.models import LoopStateDoc
+
+    legacy: dict[str, Any] = {
+        "heartbeatMs": 1,
+        "cycle": 2,
+        "activeTickets": ["T-1"],
+    }
+    doc = LoopStateDoc.model_validate(legacy)
+    assert doc.lastTradedSetupId is None
+    assert doc.lastTradedAtMs == 0
+
+
 # ---------------------------------------------------------------------------
 # additive schema: legacy documents validate unchanged
 # ---------------------------------------------------------------------------
@@ -417,6 +503,31 @@ def test_legacy_trade_doc_validates_against_extended_model() -> None:
     assert doc.ticket is None
     assert doc.lifecycle == []
     assert doc.externallyOpened is False
+    assert doc.method is None
+
+
+def test_trade_doc_accepts_method_tag() -> None:
+    """P2-1: the additive ``method`` field validates on a closed leg."""
+    doc = TradeDoc.model_validate(
+        {
+            "entry": 2000.0,
+            "exit": 2010.0,
+            "sl": 1990.0,
+            "tp": 2020.0,
+            "lots": 1.0,
+            "direction": "long",
+            "openedAt": OPENED_AT,
+            "closedAt": CLOSED_AT,
+            "pnl": 1000.0,
+            "rMultiple": 1.0,
+            "outcome": "win",
+            "session": "london",
+            "mfe": 1200.0,
+            "mae": -100.0,
+            "method": "forecaster_only",
+        }
+    )
+    assert doc.method == "forecaster_only"
 
 
 def test_legacy_equity_doc_validates_against_extended_model() -> None:

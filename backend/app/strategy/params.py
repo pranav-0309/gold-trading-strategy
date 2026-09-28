@@ -7,11 +7,59 @@ run persists the exact instance used so results are reproducible; the
 ``version`` field marks the schema for future live use.
 
 Pure module: stdlib only. No MT5/Mongo/FastAPI/Backtrader imports.
+
+P3-3 policy note: the long-book / session-honesty knobs (``allow_longs``,
+``blocked_hours_utc``, ``session_rsi_bands``) all default to their
+behaviour-preserving values. The P3-3 sweep (`scripts/sweep_sessions.py`)
+recommends **accepting and documenting the structural short bias rather than
+changing defaults** — see the field-level docstring on ``allow_longs`` for the
+numbers and the honest trade-off. Gate longs / block hours explicitly if a
+future regime warrants it; the default path stays the parity baseline.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+#: Known session names for :class:`SessionRsiBand` (mirrors
+#: :data:`app.risk.session.TradingSession`; duplicated here to keep this module
+#: stdlib-only).
+SESSION_NAMES: frozenset[str] = frozenset({"asian", "london", "newyork", "rollover"})
+#: RSI-zone sides a session override may target.
+RSI_SIDES: frozenset[str] = frozenset({"long", "short"})
+
+
+@dataclass(frozen=True, slots=True)
+class SessionRsiBand:
+    """One asymmetric session RSI override: replace ``(session, side)``'s zone.
+
+    Applied in :func:`app.strategy.detector.evaluate` only while the trigger
+    bar's UTC hour falls inside ``session`` (the same classifier the
+    backtest/live session gate uses). A matching band **fully replaces** that
+    side's global ``rsi_{side}_min``/``rsi_{side}_max`` bounds for the named
+    session; the other side keeps its global zone. This is the typed shape the
+    P3-3 sweep uses to test session-specific RSI asymmetry (e.g. only take
+    asian shorts with RSI in ``[30, 50]`` instead of the global ``[30, 55]``).
+    """
+
+    session: str
+    side: str
+    min: float
+    max: float
+
+    def __post_init__(self) -> None:
+        if self.session not in SESSION_NAMES:
+            raise ValueError(
+                f"session must be one of {sorted(SESSION_NAMES)}, got {self.session!r}"
+            )
+        if self.side not in RSI_SIDES:
+            raise ValueError(f"side must be one of {sorted(RSI_SIDES)}, got {self.side!r}")
+        if not 0.0 <= self.min <= 100.0:
+            raise ValueError(f"min must be within [0, 100], got {self.min}")
+        if not 0.0 <= self.max <= 100.0:
+            raise ValueError(f"max must be within [0, 100], got {self.max}")
+        if self.min >= self.max:
+            raise ValueError(f"min must be < max, got {self.min} >= {self.max}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +82,63 @@ class StrategyParams:
     atr_period: int = 14
     atr_sl_multiplier: float = 1.5
     risk_reward: float = 2.0
+    #: Exit-shape levers (post-mortem §4.2 / remediation P3-1). All default to
+    #: ``None`` = the current behaviour, so the parity invariant holds unless a
+    #: sweep explicitly opts in. ``break_even_at_r`` moves the stop to
+    #: break-even once the excursion reaches this many R; ``partial_tp_*``
+    #: banks a fraction of the position at an R level and lets the remainder
+    #: run to the original TP/SL.
+    break_even_at_r: float | None = None
+    partial_tp_fraction: float | None = None
+    partial_tp_at_r: float | None = None
+    #: Exhaustion / reversal filters (post-mortem RC-1, remediation F6 / F8).
+    #: Every knob defaults to its "off" value (``None`` / ``False``), so the
+    #: detector output is byte-identical to the pre-F6 behaviour unless a sweep
+    #: explicitly opts in — the live/backtest parity invariant is preserved.
+    #: See :mod:`app.strategy.detector` for the exact rule semantics.
+    #:
+    #: ``require_new_low_bars`` (M): a short needs a fresh M-bar low, or a
+    #: stale one (last new M-bar low older than M bars); mirrors
+    #: ``require_new_high_bars`` for longs. ``max_consecutive_higher_lows``
+    #: (K): blocks shorts after K consecutively higher M15 lows (the bounce
+    #: structure); mirrors ``max_consecutive_lower_highs``. ``min_distance_
+    #: from_extreme_atr`` (X): blocks a short whose close sits within X × ATR
+    #: of the pre-trigger window low (shorting into the low); mirrors longs
+    #: vs the window high. ``reject_near_level_entries``: the level gate must
+    #: be a tested swing (≥2 touches), not a bare round number.
+    require_new_low_bars: int | None = None
+    require_new_high_bars: int | None = None
+    max_consecutive_higher_lows: int | None = None
+    max_consecutive_lower_highs: int | None = None
+    min_distance_from_extreme_atr: float | None = None
+    reject_near_level_entries: bool = False
+    #: Long-book / session-honesty knobs (post-mortem §4.4, remediation P3-3).
+    #: Like the F6/F8 knobs above, every default preserves the current behaviour
+    #: exactly (longs allowed, no hour block, no session RSI override), so the
+    #: live/backtest parity invariant holds unless a sweep explicitly opts in.
+    #:
+    #: ``allow_longs``: when ``False`` the detector blocks long-bias setups with
+    #: reason ``long-disabled`` (shorts untouched). ``blocked_hours_utc``: UTC
+    #: hours (0–23) in which **new entries** are blocked; enforced in the
+    #: backtest entry gate only (see :mod:`app.backtest.bt_strategy`) — live
+    #: parity keeps ``StrategyParams()`` defaults, and this knob is not wired
+    #: into ``app/live``. ``session_rsi_bands``: per-``(session, side)`` RSI zone
+    #: replacements applied by the detector when the trigger bar's UTC hour is
+    #: inside the named session (see :class:`SessionRsiBand`).
+    #:
+    #: **Documented policy after the P3-3 sweep** (``scripts/sweep_sessions.py``,
+    #: 2026-04-30..09-24, 108 baseline trades): the *defaults above are what
+    #: ships*. The sweep found the strategy strongly short-biased (longs 16% of
+    #: trades, pooled net ≈ −$0.6k vs shorts ≈ +$32k) but the long sample is far
+    #: too thin (17 trades) to justify gating, and every hour/session restriction
+    #: either collapsed the sample (``{2,3,4}``/union → 32 trades) or moved net
+    #: P&L within window noise (``{7}`` +$1.3k, ``no_longs`` −$2.4k in the main
+    #: window but +$15k in the most recent 60 days). Recommendation: **accept and
+    #: document the short bias; do not change defaults.** These knobs exist so a
+    #: future regime can opt in explicitly, not as a shipped policy.
+    allow_longs: bool = True
+    blocked_hours_utc: tuple[int, ...] = ()
+    session_rsi_bands: tuple[SessionRsiBand, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.version:
@@ -78,6 +183,54 @@ class StrategyParams:
             raise ValueError(f"atr_sl_multiplier must be > 0, got {self.atr_sl_multiplier}")
         if self.risk_reward <= 0.0:
             raise ValueError(f"risk_reward must be > 0, got {self.risk_reward}")
+        if self.break_even_at_r is not None and self.break_even_at_r <= 0.0:
+            raise ValueError(f"break_even_at_r must be > 0 when set, got {self.break_even_at_r}")
+        if self.partial_tp_fraction is None:
+            if self.partial_tp_at_r is not None:
+                raise ValueError("partial_tp_at_r requires partial_tp_fraction")
+        else:
+            if not 0.0 < self.partial_tp_fraction < 1.0:
+                raise ValueError(
+                    f"partial_tp_fraction must be within (0, 1), got {self.partial_tp_fraction}"
+                )
+            if self.partial_tp_at_r is None:
+                raise ValueError("partial_tp_fraction requires partial_tp_at_r")
+            if self.partial_tp_at_r <= 0.0:
+                raise ValueError(
+                    f"partial_tp_at_r must be > 0 when set, got {self.partial_tp_at_r}"
+                )
+        for name in (
+            "require_new_low_bars",
+            "require_new_high_bars",
+            "max_consecutive_higher_lows",
+            "max_consecutive_lower_highs",
+        ):
+            value = getattr(self, name)
+            if value is not None and value < 1:
+                raise ValueError(f"{name} must be >= 1 when set, got {value}")
+        if (
+            self.min_distance_from_extreme_atr is not None
+            and self.min_distance_from_extreme_atr < 0.0
+        ):
+            raise ValueError(
+                "min_distance_from_extreme_atr must be >= 0 when set, got "
+                f"{self.min_distance_from_extreme_atr}"
+            )
+        for hour in self.blocked_hours_utc:
+            if not 0 <= hour <= 23:
+                raise ValueError(f"blocked_hours_utc entries must be within 0..23, got {hour}")
+        if len(set(self.blocked_hours_utc)) != len(self.blocked_hours_utc):
+            raise ValueError(f"blocked_hours_utc must be unique, got {self.blocked_hours_utc}")
+        # ``SessionRsiBand`` validates its own bounds; guard against a side being
+        # overridden twice for the same session (last-wins would be a silent bug).
+        seen_bands: set[tuple[str, str]] = set()
+        for band in self.session_rsi_bands:
+            if not isinstance(band, SessionRsiBand):
+                raise ValueError(f"session_rsi_bands entries must be SessionRsiBand, got {band!r}")
+            key = (band.session, band.side)
+            if key in seen_bands:
+                raise ValueError(f"duplicate session RSI band for {key[0]}/{key[1]}")
+            seen_bands.add(key)
 
 
-__all__ = ["StrategyParams"]
+__all__ = ["RSI_SIDES", "SESSION_NAMES", "SessionRsiBand", "StrategyParams"]

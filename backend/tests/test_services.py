@@ -276,6 +276,19 @@ async def test_compute_diffs_reports_each_changed_field() -> None:
     assert diffs[1].to == 20
 
 
+async def test_compute_diffs_renders_strategy_method_as_strings() -> None:
+    """P2-1: the ConfigDiff string path renders the method change verbatim."""
+    old = make_config()
+    new = make_config(strategyMethod="detector_only")
+
+    diffs = ConfigService.compute_diffs(old, new)
+
+    assert len(diffs) == 1
+    assert diffs[0].param == "strategyMethod"
+    assert diffs[0].from_ == "multi_agent"
+    assert diffs[0].to == "detector_only"
+
+
 async def test_save_rejects_out_of_range() -> None:
     with pytest.raises(ValidationError):
         make_config(riskPerTradePct=101)

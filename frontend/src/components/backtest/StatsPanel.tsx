@@ -125,6 +125,7 @@ export function StatsPanel({ stats, runDurationMs, params }: StatsPanelProps) {
                 value={params.trailingStop ? 'Enabled' : 'Disabled'}
               />
               <Param label="ATR period" value={String(params.atrPeriod)} />
+              <Param label="Method" value={params.method ?? 'multi_agent'} />
             </div>
           </>
         ) : null}

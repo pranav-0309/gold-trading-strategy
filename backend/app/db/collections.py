@@ -16,6 +16,7 @@ TRADES = "trades"
 EQUITY_CURVE = "equity_curve"
 AGENT_LOGS = "agent_logs"
 NEWS_CACHE = "news_cache"
+CALENDAR_HISTORY = "calendar_history"
 CONFIG_VERSIONS = "config_versions"
 RUNTIME_STATE = "runtime_state"
 CONFIG = "config"
@@ -83,6 +84,17 @@ async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
     await db[NEWS_CACHE].create_index([("key", ASCENDING)], unique=True, name="news_cache_key")
     await db[NEWS_CACHE].create_index([("fetched_at", DESCENDING)], name="news_cache_fetched_at")
 
+    # calendar_history: audit-only dated calendar snapshots (post-mortem §7.3).
+    # Same index names as NewsCache.ensure_indexes so both paths no-op against
+    # each other; the unique snapshot_date key makes a same-day refetch replace
+    # that day's row rather than append a second one.
+    await db[CALENDAR_HISTORY].create_index(
+        [("snapshot_date", ASCENDING)], unique=True, name="calendar_history_snapshot_date"
+    )
+    await db[CALENDAR_HISTORY].create_index(
+        [("fetched_at", DESCENDING)], name="calendar_history_fetched_at"
+    )
+
     await db[CONFIG_VERSIONS].create_index([("changedAt", ASCENDING)])
 
     # backtest_runs: run history is scanned newest-first (plan §9).
@@ -110,6 +122,7 @@ async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
 __all__ = [
     "AGENT_LOGS",
     "BACKTEST_RUNS",
+    "CALENDAR_HISTORY",
     "CONFIG",
     "CONFIG_ID",
     "CONFIG_VERSIONS",

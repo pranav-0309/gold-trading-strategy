@@ -6,12 +6,19 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Button } from '@/components/ui/button'
-import { DEFAULT_RISK_CONFIG, type RiskConfig } from '@/api/contract'
+import { DEFAULT_RISK_CONFIG, STRATEGY_METHODS, type RiskConfig, type StrategyMethod } from '@/api/contract'
 import { useAppStore } from '@/store/app'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { toast } from 'sonner'
 
-/** The numeric (non-boolean) keys of RiskConfig. */
-type NumericRiskKey = Exclude<keyof RiskConfig, 'trailingStopEnabled'>
+/** The numeric (non-boolean, non-enum) keys of RiskConfig. */
+type NumericRiskKey = Exclude<keyof RiskConfig, 'trailingStopEnabled' | 'strategyMethod'>
 
 interface FieldSpec<K extends NumericRiskKey> {
   key: K
@@ -68,6 +75,14 @@ const FIELDS: FieldSpec<NumericRiskKey>[] = [
     suffix: '%',
   },
 ]
+
+/** Human labels for the strategy-method enum. */
+const METHOD_LABELS: Record<StrategyMethod, string> = {
+  multi_agent: 'Multi-agent',
+  forecaster_only: 'Forecaster only',
+  detector_only: 'Detector only',
+  fixed_fusion: 'Fixed fusion',
+}
 
 /** Numeric field row: label + caption + mono number input + differs-dot. */
 function NumberField<K extends NumericRiskKey>({
@@ -162,12 +177,14 @@ export function RiskEditor({ config }: RiskEditorProps) {
 
   const dirty = useMemo(() => {
     return FIELDS.some((f) => draft[f.key] !== config[f.key]) ||
-      draft.trailingStopEnabled !== config.trailingStopEnabled
+      draft.trailingStopEnabled !== config.trailingStopEnabled ||
+      draft.strategyMethod !== config.strategyMethod
   }, [draft, config])
 
   const defaultsDirty = useMemo(() => {
     return FIELDS.some((f) => draft[f.key] !== DEFAULT_RISK_CONFIG[f.key]) ||
-      draft.trailingStopEnabled !== DEFAULT_RISK_CONFIG.trailingStopEnabled
+      draft.trailingStopEnabled !== DEFAULT_RISK_CONFIG.trailingStopEnabled ||
+      draft.strategyMethod !== DEFAULT_RISK_CONFIG.strategyMethod
   }, [draft])
 
   const setField = (key: NumericRiskKey, v: number) => setDraft({ ...draft, [key]: v })
@@ -227,6 +244,40 @@ export function RiskEditor({ config }: RiskEditorProps) {
             onCheckedChange={(v) => setDraft({ ...draft, trailingStopEnabled: v })}
             aria-label="Trailing stop"
           />
+        </div>
+
+        {/* Strategy method — enum select. Resolved per setup: edits apply to the
+            next trade, no restart required. */}
+        <div className="flex items-center justify-between gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4">
+          <div className="min-w-0">
+            <Label className="text-[13px]">
+              Strategy method
+              {draft.strategyMethod !== DEFAULT_RISK_CONFIG.strategyMethod ? (
+                <span
+                  aria-label="differs from default"
+                  className="ml-1 inline-block size-1.5 shrink-0 translate-y-[-1px] rounded-full bg-foreground/50"
+                />
+              ) : null}
+            </Label>
+            <p className="mt-1 truncate text-xs text-muted-foreground">
+              Applies to the next setup (no restart)
+            </p>
+          </div>
+          <Select
+            value={draft.strategyMethod}
+            onValueChange={(v) => setDraft({ ...draft, strategyMethod: v as StrategyMethod })}
+          >
+            <SelectTrigger size="sm" aria-label="Strategy method" className="w-40">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {STRATEGY_METHODS.map((m) => (
+                <SelectItem key={m} value={m}>
+                  {METHOD_LABELS[m]}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
       </div>
 

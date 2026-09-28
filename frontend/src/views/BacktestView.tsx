@@ -37,6 +37,7 @@ const DEFAULT_PARAMS: BacktestParams = {
   dateTo: isoDaysAgo(3),
   atrPeriod: DEFAULT_RISK_CONFIG.atrPeriod,
   autoBackfill: true,
+  method: 'multi_agent',
 }
 
 /** yyyy-mm-dd -> UTC epoch ms; null when unparseable. */
