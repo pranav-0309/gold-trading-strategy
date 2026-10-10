@@ -17,14 +17,24 @@ import {
 } from '@/components/ui/select'
 import { toast } from 'sonner'
 
-/** The numeric (non-boolean, non-enum) keys of RiskConfig. */
-type NumericRiskKey = Exclude<keyof RiskConfig, 'trailingStopEnabled' | 'strategyMethod'>
+/** The editable numeric fields rendered as number inputs (Phase 5 additive
+ *  knobs are optional/nullable and edited elsewhere, so they are excluded). */
+type NumericRiskKey =
+  | 'riskPerTradePct'
+  | 'dailyLossCapPct'
+  | 'drawdownGatePct'
+  | 'coolingOffHours'
+  | 'openRiskCapPct'
+  | 'kellyFraction'
+  | 'maxPositionPct'
 
 interface FieldSpec<K extends NumericRiskKey> {
   key: K
   label: string
   caption: string
   suffix?: string
+  /** Inclusive upper bound mirrored from the backend contract (else unbounded). */
+  max?: number
 }
 
 const FIELDS: FieldSpec<NumericRiskKey>[] = [
@@ -33,18 +43,21 @@ const FIELDS: FieldSpec<NumericRiskKey>[] = [
     label: 'Risk per trade',
     caption: '% of equity risked on each position',
     suffix: '%',
+    max: 100,
   },
   {
     key: 'dailyLossCapPct',
     label: 'Daily loss cap',
     caption: 'Trading halts for the day when breached',
     suffix: '%',
+    max: 100,
   },
   {
     key: 'drawdownGatePct',
     label: 'Drawdown gate',
     caption: 'Triggers a 24h cooling-off + manual review',
     suffix: '%',
+    max: 100,
   },
   {
     key: 'coolingOffHours',
@@ -57,22 +70,20 @@ const FIELDS: FieldSpec<NumericRiskKey>[] = [
     label: 'Total open risk cap',
     caption: 'Sum of open risk across concurrent positions',
     suffix: '%',
+    max: 100,
   },
   {
     key: 'kellyFraction',
     label: 'Kelly fraction',
     caption: 'Fractional Kelly adjustment, capped by risk per trade',
-  },
-  {
-    key: 'atrPeriod',
-    label: 'ATR period',
-    caption: 'Bars used for the ATR stop-distance calculation',
+    max: 1,
   },
   {
     key: 'maxPositionPct',
     label: 'Max position size',
     caption: 'Hard cap on single position size as % of equity',
     suffix: '%',
+    max: 200,
   },
 ]
 
@@ -109,7 +120,11 @@ function NumberField<K extends NumericRiskKey>({
 
   const commit = () => {
     const parsed = Number(draft)
-    if (Number.isFinite(parsed) && parsed >= 0) {
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= 0 &&
+      (spec.max === undefined || parsed <= spec.max)
+    ) {
       onChange(parsed)
     } else {
       setDraft(String(value))

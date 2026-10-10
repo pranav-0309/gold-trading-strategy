@@ -16,6 +16,9 @@ dependencies = [
     "langgraph>=1.2.11",
     "langchain-core>=1.6.3",
     "timesfm[torch]>=3.0",
+    "lightgbm>=4.7.0",
+    "scikit-learn>=1.9.1",
+    "pandas>=3.0.6",
 ]
 
 [dependency-groups]
@@ -43,6 +46,13 @@ max-line-length = 100
 python_version = "3.12"
 strict = true
 files = ["app"]
+
+# Third-party scientific libraries ship no type stubs / py.typed marker, so
+# strict mode would reject every import. Treat them as untyped (Any) rather
+# than loosening strict mode for our own modules (Phase 1/4 ML work).
+[[tool.mypy.overrides]]
+module = ["scipy.*", "sklearn.*", "lightgbm.*", "pandas.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

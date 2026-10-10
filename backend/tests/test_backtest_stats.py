@@ -30,16 +30,18 @@ from app.backtest.stats import (
 # ---------------------------------------------------------------------------
 
 
-def test_cost_defaults_are_documented_estimates() -> None:
-    assert DEFAULT_SPREAD_USD == 0.35
+def test_cost_defaults_are_documented_measured_values() -> None:
+    # P0.4: spread is MEASURED (0.275 median of live ticks); slippage stays a
+    # documented conservative ESTIMATE (0.10) until live-fill measurement.
+    assert DEFAULT_SPREAD_USD == 0.275
     assert DEFAULT_SLIPPAGE_USD == 0.10
-    assert CostConfig().spread_usd == 0.35
-    assert CostConfig().slippage_usd_per_side == 0.10
+    assert CostConfig().spread_usd == DEFAULT_SPREAD_USD
+    assert CostConfig().slippage_usd_per_side == DEFAULT_SLIPPAGE_USD
     assert CostConfig().commission_usd_per_side == 0.0
 
 
 def test_round_trip_price_cost_is_spread_plus_both_sides() -> None:
-    assert round_trip_price_cost(CostConfig()) == 0.35 + 2 * 0.10
+    assert round_trip_price_cost(CostConfig()) == DEFAULT_SPREAD_USD + 2 * DEFAULT_SLIPPAGE_USD
 
 
 def test_per_run_overrides_are_used() -> None:
@@ -52,7 +54,7 @@ def test_per_run_overrides_are_used() -> None:
 def test_long_entry_pays_ask_and_exit_gets_bid() -> None:
     cfg = CostConfig()
     mid = 2500.0
-    per_side = 0.35 / 2 + 0.10
+    per_side = DEFAULT_SPREAD_USD / 2 + DEFAULT_SLIPPAGE_USD
     assert entry_fill_price(mid, "long", cfg) == mid + per_side
     assert exit_fill_price(mid, "long", cfg) == mid - per_side
 
@@ -60,7 +62,7 @@ def test_long_entry_pays_ask_and_exit_gets_bid() -> None:
 def test_short_entry_gets_bid_and_exit_pays_ask() -> None:
     cfg = CostConfig()
     mid = 2500.0
-    per_side = 0.35 / 2 + 0.10
+    per_side = DEFAULT_SPREAD_USD / 2 + DEFAULT_SLIPPAGE_USD
     assert entry_fill_price(mid, "short", cfg) == mid - per_side
     assert exit_fill_price(mid, "short", cfg) == mid + per_side
 
@@ -76,7 +78,7 @@ def test_zero_cost_run_leaves_mid_untouched() -> None:
 def test_round_trip_usd_cost_scales_with_size() -> None:
     cfg = CostConfig()
     one_lot = round_trip_usd_cost(1.0, cfg)
-    assert one_lot == (0.35 + 2 * 0.10) * 100.0
+    assert one_lot == (DEFAULT_SPREAD_USD + 2 * DEFAULT_SLIPPAGE_USD) * 100.0
     assert round_trip_usd_cost(2.0, cfg) == 2 * one_lot
     with_commission = CostConfig(commission_usd_per_side=5.0)
     assert round_trip_usd_cost(1.0, with_commission) == one_lot + 2 * 5.0

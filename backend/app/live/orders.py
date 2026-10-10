@@ -351,6 +351,7 @@ async def place_order(
     trades: OpenLegWriter | None = None,
     audit: OrderAuditSink | None = None,
     opened_at_ms: int | None = None,
+    on_drawdown_trip: Callable[[], Awaitable[None]] | None = None,
 ) -> OrderOutcome:
     """Revalidate ``proposal`` and send it, returning the linked outcome.
 
@@ -402,6 +403,15 @@ async def place_order(
             "Pre-trade revalidation veto",
             extra=log_extra(symbol=proposal.symbol, gate=sizing.veto.gate),
         )
+        # A FRESH drawdown trip (numeric observed; an active cooldown reports a
+        # string) arms the persisted cooldown through the one runtime-state
+        # source, so the next scan sees a cooldown rather than re-tripping.
+        if (
+            on_drawdown_trip is not None
+            and sizing.veto.gate == "drawdown"
+            and isinstance(sizing.veto.observed, (int, float))
+        ):
+            await on_drawdown_trip()
         return _finish(
             OrderOutcome(
                 status="gate-veto",

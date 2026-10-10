@@ -8,8 +8,11 @@ job. The proposal therefore carries no lots field by construction.
 
 Failure mapping (§8.4): all analysts unavailable → ``pass`` with reason
 ``llm-unavailable`` without spending an LLM call; trader LLM/parse failure →
-``pass`` with reason ``trader-unavailable``. ``pass`` means abstain, never
-veto — that distinction is load-bearing for the audit view.
+``pass`` with reason ``trader-unavailable``. How a ``pass`` is honoured depends
+on the method: under ``fixed_fusion`` the code-owned rule in
+``app/agents/fusion.py`` treats it as a VETO (``fusion-trader-veto``); under the
+legacy ``multi_agent`` path it is a plain abstain. Either way the trader never
+originates a trade, sets direction, or produces entry/SL/TP/lots.
 """
 
 from __future__ import annotations

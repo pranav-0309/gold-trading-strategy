@@ -162,6 +162,7 @@ async def test_agent_event_per_stage_contract_shape() -> None:
         params: StrategyParams,
         *,
         m15_forming: bool = False,
+        event_windows: Sequence[tuple[int, int]] = (),
     ) -> DetectorResult:
         assert m15_forming is False
         return _setup_result()
@@ -190,6 +191,7 @@ async def test_agent_event_per_stage_contract_shape() -> None:
         tick_fn=lambda: (ENTRY, ENTRY),
         sleep=_no_sleep,
         broadcaster=broadcaster,
+        method_fn=lambda: "multi_agent",
     )
     await scheduler.run_cycle()
 
@@ -241,6 +243,7 @@ async def test_no_broadcaster_means_no_emission() -> None:
         params: StrategyParams,
         *,
         m15_forming: bool = False,
+        event_windows: Sequence[tuple[int, int]] = (),
     ) -> DetectorResult:
         return _setup_result()
 
@@ -267,6 +270,7 @@ async def test_no_broadcaster_means_no_emission() -> None:
         gate_probe_fn=lambda: (False, None),
         tick_fn=lambda: (ENTRY, ENTRY),
         sleep=_no_sleep,
+        method_fn=lambda: "multi_agent",
     )
     await scheduler.run_cycle()  # must not raise without a broadcaster
     assert scheduler.records[-1].reason == "pass"

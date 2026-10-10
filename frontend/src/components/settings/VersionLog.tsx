@@ -22,7 +22,6 @@ const PARAM_LABELS: Record<string, string> = {
   openRiskCapPct: 'Open risk cap',
   kellyFraction: 'Kelly fraction',
   trailingStopEnabled: 'Trailing stop',
-  atrPeriod: 'ATR period',
   maxPositionPct: 'Max position',
   strategyMethod: 'Strategy method',
 }

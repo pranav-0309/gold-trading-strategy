@@ -174,6 +174,7 @@ def _detector_stub(
         params: StrategyParams,
         *,
         m15_forming: bool = False,
+        event_windows: Sequence[tuple[int, int]] = (),
     ) -> DetectorResult:
         events.append("detector")
         assert m15_forming is False  # closed-bar discipline: forming never reaches here
@@ -223,6 +224,11 @@ async def _no_sleep(_: float) -> None:
     return None
 
 
+def _legacy_method() -> str:
+    """Test default: the legacy LLM graph path, not the shipped detector_only."""
+    return "multi_agent"
+
+
 def _make(
     broker: FakeBroker,
     events: list[str],
@@ -239,7 +245,7 @@ def _make(
     config: SchedulerConfig | None = None,
     stored_bars_fn: Callable[[Timeframe], Sequence[Bar]] | None = None,
     on_parity_mismatch: Callable[[ParityResult], Awaitable[None]] | None = None,
-    method_fn: Callable[[], str] | None = None,
+    method_fn: Callable[[], str] | None = _legacy_method,
     forecast_fn: Callable[..., Awaitable[ForecastResult]] | None = None,
 ) -> tuple[LiveScheduler, InMemoryLoopMarker, StubLifecycle]:
     marker = InMemoryLoopMarker()
@@ -584,6 +590,7 @@ async def test_trade_flows_to_orders_with_setup_comment() -> None:
         gate_probe_fn=lambda: (False, None),
         tick_fn=lambda: (ENTRY, ENTRY),
         sleep=_no_sleep,
+        method_fn=lambda: "multi_agent",
     )
     await scheduler.run_cycle()
     assert len(broker.orders_sent) == 1  # one scan per cycle: the latest close
@@ -779,6 +786,7 @@ async def test_detector_error_recorded_and_cycle_continues() -> None:
         params: StrategyParams,
         *,
         m15_forming: bool = False,
+        event_windows: Sequence[tuple[int, int]] = (),
     ) -> DetectorResult:
         raise RuntimeError("detector regression")
 
@@ -1008,6 +1016,7 @@ async def test_cold_start_seeds_full_window_from_first_poll() -> None:
         params: StrategyParams,
         *,
         m15_forming: bool = False,
+        event_windows: Sequence[tuple[int, int]] = (),
     ) -> DetectorResult:
         seen["h4"] = len(h4)
         seen["h1"] = len(h1)
@@ -1503,8 +1512,8 @@ async def test_multi_agent_still_calls_the_pipeline() -> None:
     assert "trade" in events
 
 
-async def test_default_method_is_multi_agent_when_unwired() -> None:
-    """No ``method_fn`` wired → the legacy baseline, pipeline still runs."""
+async def test_default_method_is_detector_only_when_unwired() -> None:
+    """No ``method_fn`` wired → the shipped detector_only default, no LLM spend."""
     events: list[str] = []
     broker = RecordingBroker()
     _seed_rates(broker)
@@ -1514,10 +1523,12 @@ async def test_default_method_is_multi_agent_when_unwired() -> None:
         detector_result=_setup_result(),
         pipeline_result=_trade_proposal_summary(),
         trade_outcome=_fill_outcome(),
+        method_fn=None,
     )
-    assert scheduler._method_fn() == "multi_agent"
+    assert scheduler._method_fn() == "detector_only"
     await scheduler.run_cycle()
-    assert "pipeline" in events
+    assert "pipeline" not in events
+    assert "trade" in events
 
 
 async def test_duplicate_marker_honored_after_restart() -> None:
@@ -1616,3 +1627,142 @@ async def test_dedup_read_failure_does_not_stall_the_loop() -> None:
     report = await scheduler.run_cycle()
     assert "pipeline" in events  # fail-open: the scan still spends
     assert [record.reason for record in report.decisions] == ["superseded", "pass"]
+
+
+async def test_same_direction_long_refused_while_long_open() -> None:
+    """Phase 0 0.1: a long candidate is skipped while a long position stays open."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, marker, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),  # long setup
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_fill_outcome(),
+        config=SchedulerConfig(stagger_s=0, max_open_positions=2),
+    )
+    report = await scheduler.run_cycle(active_tickets=[(1001, "long")])
+    assert "pipeline" not in events  # same-direction blocks before the LLM spend
+    assert "trade" not in events
+    assert [record.reason for record in report.decisions] == [
+        "superseded",
+        "same-direction",
+    ]
+    record = report.decisions[-1]
+    assert record.gate == "same-direction"
+    assert "same-direction long" in (record.detail or "")
+    assert scheduler.status().skip_counts["same-direction"] == 1
+    assert marker.skip_count == 2  # superseded + same-direction
+
+
+async def test_opposite_direction_short_allowed_while_long_open() -> None:
+    """Phase 0 0.1: a short candidate passes the refusal while a long is open."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    base = _setup_result()
+    assert base.setup is not None
+    short_setup = DetectorResult(
+        bias="short",
+        setup=Setup(
+            direction="short",
+            bias="short",
+            trigger_price=base.setup.trigger_price,
+            atr_at_trigger=base.setup.atr_at_trigger,
+            reasons=base.setup.reasons,
+            touched_level=base.setup.touched_level,
+        ),
+        reasons=base.reasons,
+        atr=base.atr,
+    )
+    scheduler, _, _ = _make(
+        broker,
+        events,
+        detector_result=short_setup,
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_fill_outcome(),
+        config=SchedulerConfig(stagger_s=0, max_open_positions=2),
+    )
+    report = await scheduler.run_cycle(active_tickets=[(1001, "long")])
+    assert "pipeline" in events  # opposite direction passes the refusal
+    assert "trade" in events
+    reasons = [record.reason for record in report.decisions]
+    assert "same-direction" not in reasons
+    assert reasons[-1] == "trade-filled"
+
+
+def test_precheck_same_direction_plain_tickets_skip_rule_only() -> None:
+    """Direction-unknown (plain ``str``) tickets never trip the refusal."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, _, _ = _make(
+        broker, events, config=SchedulerConfig(stagger_s=0, max_open_positions=2)
+    )
+    now = NOW
+    # Same-direction tuple (ticket, "long") refuses a long candidate.
+    tripped = scheduler._precheck(
+        now=now,
+        paused=False,
+        windows=(),
+        active_tickets=[(1001, "long")],
+        direction="long",
+    )
+    assert tripped == (
+        "same-direction",
+        "same-direction",
+        "1 open, same-direction long already open",
+    )
+    # Plain ticket strings carry no direction: the refusal must not fire.
+    assert (
+        scheduler._precheck(
+            now=now, paused=False, windows=(), active_tickets=["T-1"], direction="long"
+        )
+        is None
+    )
+    # Opposite direction under the cap proceeds too.
+    assert (
+        scheduler._precheck(
+            now=now,
+            paused=False,
+            windows=(),
+            active_tickets=[(1001, "long")],
+            direction="short",
+        )
+        is None
+    )
+    # With refuse_same_direction off, the identical tuple passes.
+    scheduler._config = SchedulerConfig(
+        stagger_s=0, max_open_positions=2, refuse_same_direction=False
+    )
+    assert (
+        scheduler._precheck(
+            now=now,
+            paused=False,
+            windows=(),
+            active_tickets=[(1001, "long")],
+            direction="long",
+        )
+        is None
+    )
+
+
+def test_precheck_direction_argument_preserves_cap_semantics() -> None:
+    """The same-direction refusal sits ON TOP of the global cap, not over it."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, _, _ = _make(
+        broker, events, config=SchedulerConfig(stagger_s=0, max_open_positions=1)
+    )
+    now = NOW
+    # Cap trips first for an opposite-direction candidate.
+    tripped = scheduler._precheck(
+        now=now,
+        paused=False,
+        windows=(),
+        active_tickets=[(1001, "long")],
+        direction="short",
+    )
+    assert tripped == ("position-cap", "position-cap", "1 open >= cap 1")

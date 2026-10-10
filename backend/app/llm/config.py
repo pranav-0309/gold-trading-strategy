@@ -19,7 +19,7 @@ DEFAULT_MODEL = "zai/glm-5.3-flash"
 AI_GATEWAY_BASE_URL = "https://ai-gateway.vercel.sh/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_TIMEOUT_S = 60.0
-PROMPT_VERSION = "phase4-v2"
+PROMPT_VERSION = "phase6-v1"
 
 # USD per 1K tokens, calibrated 2026-09-27 against gateway-actual costs rather
 # than Sonnet-class guesses. Basis: the 91 ``llm_usage`` rows in Mongo

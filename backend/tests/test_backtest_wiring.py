@@ -78,7 +78,9 @@ def _cfg(**overrides: Any) -> dict[str, Any]:
 def _stub_always_long(monkeypatch: pytest.MonkeyPatch, atr: float = 2.0) -> None:
     """Every bar evaluates to a long setup at its close with fixed ATR."""
 
-    def _fake(h4: Any, h1: Any, m15: Any, sparams: Any = None) -> DetectorResult:
+    def _fake(
+        h4: Any, h1: Any, m15: Any, sparams: Any = None, *, event_windows: Any = ()
+    ) -> DetectorResult:
         price = float(m15[-1].close)
         setup = Setup(
             direction="long",
@@ -221,16 +223,18 @@ def test_drawdown_gate_trips_and_cools_down(monkeypatch: pytest.MonkeyPatch) -> 
         _bar(mon + 3600, 2000.0, 2000.5, 1990.0, 1990.0),  # SL: -3.55%
         _bar(tue, 1990.0, 1990.5, 1989.5, 1990.0),  # open again (daily holds)
         _bar(tue + 3600, 1990.0, 1990.5, 1980.0, 1980.0),  # SL: peak-to-trough >5%
-        _bar(wed, 1980.0, 1980.5, 1979.5, 1980.0),  # drawdown veto
-        _bar(thu, 1980.0, 1980.5, 1979.5, 1980.0),  # still cooling off
+        _bar(wed, 1980.0, 1980.5, 1979.5, 1980.0),  # fresh drawdown trip → veto + arm
+        _bar(thu, 1980.0, 1980.5, 1979.5, 1980.0),  # cooldown expired (wed+24h): resume
     ]
     decisions = _run_strategy(m15, cfg)
     assert decisions[0].sim_event == "opened"
     assert decisions[2].sim_event == "opened"
     assert decisions[4].veto_gate == "drawdown"
     assert decisions[4].sim_event is None
-    assert decisions[5].veto_gate == "drawdown"
-    assert decisions[5].sim_event is None
+    # Cooldown armed on the fresh trip expires at thu noon; the baseline is reset
+    # to the current equity, so the next setup is NOT vetoed (trading resumes).
+    assert decisions[5].veto_gate is None
+    assert decisions[5].sim_event == "opened"
 
 
 def test_open_risk_gate_vetoes_second_setup_on_backtest_path(

@@ -66,9 +66,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from statistics import median
 from typing import Any, Literal
@@ -91,10 +93,16 @@ from app.backtest.costs import (
     round_trip_usd_cost,
 )
 from app.backtest.repository import BacktestRunDoc, BacktestRunRepository
-from app.backtest.stats import classify_trade, compute_stats, downsample_curve
+from app.backtest.stats import (
+    classify_trade,
+    compute_stats,
+    downsample_curve,
+    oos_distribution_summary,
+)
 from app.backtest.warmup import required_fetch_start
 from app.broker.base import Bar, SymbolSpec
 from app.db.client import MongoDatabase
+from app.db.collections import BACKTEST_RUNS
 from app.db.models import DEFAULT_RISK_CONFIG, StrategyMethod
 from app.db.repositories import OhlcRepository
 from app.forecast.interface import ForecastResult
@@ -168,12 +176,13 @@ class BacktestParams(BaseModel):
     dateTo: str
     atrPeriod: int = Field(ge=1)
     autoBackfill: bool = True
-    #: Strategy evaluation method (P2-1). Defaults to the legacy baseline so
-    #: runs stored before the selector existed stay valid. ``multi_agent`` and
-    #: ``detector_only`` are the parity baseline; ``forecaster_only`` requires a
-    #: forecast stream; ``fixed_fusion`` runs the deterministic fusion rule with
-    #: proxy seats (P2-3 option 1).
-    method: StrategyMethod = "multi_agent"
+    #: Strategy evaluation method (P2-1). Defaults to the shipped
+    #: ``detector_only`` so runs stored before the selector existed stay valid
+    #: and the default is deterministic (no LLM decider). ``multi_agent`` is the
+    #: legacy LLM path, selectable but non-default; ``forecaster_only`` requires
+    #: a forecast stream; ``fixed_fusion`` runs the deterministic fusion rule
+    #: with proxy seats (P2-3 option 1).
+    method: StrategyMethod = "detector_only"
 
 
 class BlockedWindowInput(BaseModel):
@@ -236,6 +245,114 @@ def _parse_range(date_from: str, date_to: str) -> tuple[int, int]:
     return start, end
 
 
+#: Fixed (frozen) out-of-sample holdout window, UTC epoch seconds. This is ONE
+#: canonical calendar range — never a fraction of the requested run window — so
+#: shrinking ``dateTo`` can no longer relocate or hide the holdout and repeated
+#: peeking is impossible (roadmap §0.3). The window must not be moved once runs
+#: have been judged against it; the developer never tunes on it.
+HOLDOUT_START_UTC = int(datetime(2026, 7, 1, tzinfo=UTC).timestamp())
+HOLDOUT_END_UTC = int(datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC).timestamp())
+#: Reason string reported when the run window never reaches the fixed holdout.
+HOLDOUT_EXCLUDED_REASON = "run window excludes the fixed holdout"
+
+
+def _config_hash(
+    params: BacktestParams,
+    costs: CostConfig,
+    strategy_params: StrategyParams,
+) -> str:
+    """Stable hash of the canonical run inputs (dates+params+method+costs+strategy).
+
+    The full ``StrategyParams`` is hashed via ``dataclasses.asdict`` so a sweep
+    that varies ANY behaviour-affecting knob (round_step, break_even_at_r,
+    partial_tp_*, session_rsi_bands, exhaustion gates, ...) is never mis-marked
+    as a duplicate of the default config.
+    """
+    canonical = {
+        "params": params.model_dump(by_alias=True, mode="json"),
+        "costs": {
+            "spreadUsd": costs.spread_usd,
+            "slippageUsdPerSide": costs.slippage_usd_per_side,
+            "commissionUsdPerSide": costs.commission_usd_per_side,
+        },
+        "strategyParams": asdict(strategy_params),
+    }
+    blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _partition_stats(
+    trades: list[dict[str, Any]],
+    equity_values: list[float],
+    times_s: list[int],
+    boundary_s: int,
+    *,
+    costs: CostConfig,
+) -> tuple[dict[str, Any], dict[str, Any], list[float]]:
+    """Split the single run into in-sample and holdout contract stats.
+
+    Each trade is labelled by its *entry* bar (``openedAt``); the equity
+    sub-series is the matching contiguous slice (the holdout is the tail at or
+    after ``boundary_s``). Returns ``(in_sample, out_of_sample,
+    holdout_equity)``: the full-run stats stay on the existing code path,
+    unchanged — these are additive.
+    """
+
+    def _stats(subset: list[dict[str, Any]], values: list[float]) -> dict[str, Any]:
+        ref_lots = float(median([t["lots"] for t in subset])) if subset else 1.0
+        thresholds = [round_trip_usd_cost(t["lots"], costs) for t in subset]
+        return compute_stats(
+            values,
+            [t["pnl"] for t in subset],
+            round_trip_usd_cost(ref_lots, costs),
+            breakeven_thresholds=thresholds,
+        ).to_contract_dict()
+
+    in_trades = [t for t in trades if (t["openedAt"] // 1000) < boundary_s]
+    oos_trades = [t for t in trades if (t["openedAt"] // 1000) >= boundary_s]
+    split = next((i for i, t in enumerate(times_s) if t >= boundary_s), len(times_s))
+    return (
+        _stats(in_trades, equity_values[:split]),
+        _stats(oos_trades, equity_values[split:]),
+        equity_values[split:],
+    )
+
+
+#: FALLBACK holdout fraction, used ONLY when the run window is degenerate (no
+#: positive time range) and therefore cannot intersect the fixed window. It is
+#: reported with ``"fallback": true`` so no result is ever silently mislabelled.
+HOLDOUT_FRACTION = 0.10
+
+
+def _fixed_holdout_window(start_s: int, date_to_s: int) -> tuple[int, int] | None:
+    """Intersection of the run window with the FIXED holdout calendar range.
+
+    Returns ``(lo, hi)`` (epoch seconds, ``lo < hi``) when the fixed window
+    ``[HOLDOUT_START_UTC, HOLDOUT_END_UTC]`` overlaps the run window, else
+    ``None`` — the caller then reports ``holdout = {"available": false, ...}``
+    instead of inventing a different split. A degenerate (zero/negative) run
+    range also returns ``None``.
+    """
+    if date_to_s <= start_s:
+        return None
+    lo = max(HOLDOUT_START_UTC, start_s)
+    hi = min(HOLDOUT_END_UTC, date_to_s)
+    return (lo, hi) if lo < hi else None
+
+
+def _fallback_holdout_boundary(start_s: int, date_to_s: int) -> int:
+    """Documented fallback split for a degenerate window (labelled at the caller).
+
+    The most recent ``HOLDOUT_FRACTION`` of the range, clamped into it so a
+    split always exists; only reached when :func:`_fixed_holdout_window` returns
+    ``None`` and the range is still positive.
+    """
+    span = date_to_s - start_s
+    if span <= 0:
+        return date_to_s
+    return min(max(date_to_s - int(round(span * HOLDOUT_FRACTION)), start_s), date_to_s)
+
+
 def _flat_hhmm(value: Any) -> str:
     """Extract ``HH:MM`` from ``weekendFlatTimeGMT`` (``"21:45"`` or ``"21:45 Friday"``)."""
     token = str(value).split()[0] if str(value).split() else ""
@@ -295,6 +412,12 @@ class _RunRequest:
     flat_time: str = "21:45"
     bar_delay_s: float = 0.0
     method: str = "multi_agent"
+    #: Canonical input hash + the run's date window and duplicate pointer, set
+    #: once by :meth:`BacktestRunner.start` and stamped into provenance.
+    config_hash: str = ""
+    duplicate_of: str | None = None
+    params_date_from: str = ""
+    params_date_to: str = ""
     #: Forecast stream keyed by anchor bar-open second (``ForecastResult.max_bar_time``):
     #: the terminal point-path direction ("long"/"short"/None) the P2-2 decision
     #: core reads per setup. Empty means "no forecast stream supplied": then
@@ -486,9 +609,9 @@ def _simulate(
     """Walk sizing decisions into contract trades + per-bar equity values.
 
     Mirrors the strategy's open/close pairing by construction (one ``opened``
-    per flat stretch, one ``sl``/``tp``/``flatten-close`` per close): entries
+    per flat stretch, one ``sl``/``tp``/``time``/``flatten-close`` per close): entries
     at the trigger close, exits at the stop/target level (bar close for
-    weekend-flatten), both worsened by the cost model. Equity marks open
+    weekend-flatten and the time stop), both worsened by the cost model. Equity marks open
     positions at each bar close; a position still open at the last bar stays
     out of the trade list while its unrealized value flows into the curve.
     """
@@ -528,7 +651,7 @@ def _simulate(
         if (
             open_pos is not None
             and decision is not None
-            and decision.sim_event in ("sl", "tp", "flatten-close")
+            and decision.sim_event in ("sl", "tp", "time", "flatten-close")
         ):
             # Book exits at the strategy-recorded level: the rolled
             # (trailing-aware) stop on "sl" — which differs from the original
@@ -672,6 +795,33 @@ def _shape_summary(doc: BacktestRunDoc) -> dict[str, Any]:
     return payload
 
 
+def _is_duplicate_run(run: Mapping[str, Any]) -> bool:
+    """Whether a stored run is a re-run duplicate (``provenance.duplicate_of`` set).
+
+    Accepts either a full contract-shaped dict (``run["provenance"]``) or a bare
+    provenance dict, so it works off both :meth:`BacktestRunner.get` output and a
+    raw repository row.
+    """
+    provenance = run.get("provenance") if "provenance" in run else run
+    if not isinstance(provenance, Mapping):
+        return False
+    return bool(provenance.get("duplicate_of"))
+
+
+def deduplicated_corpus(runs: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Corpus counts with duplicate configs excluded from the unique tally.
+
+    ``duplicate_of`` is stamped at start from the canonical ``config_hash``
+    (see :meth:`BacktestRunner.start`); this is the consumer that stops re-runs
+    from inflating the corpus. Returns ``{"total", "unique", "duplicates"}``
+    where ``total`` is every run supplied and ``unique`` excludes any run whose
+    ``provenance.duplicate_of`` is set. Pure; no IO.
+    """
+    duplicates = sum(1 for run in runs if _is_duplicate_run(run))
+    total = len(runs)
+    return {"total": total, "unique": total - duplicates, "duplicates": duplicates}
+
+
 def _backfill_payload(report: BackfillReport | None) -> dict[str, Any] | None:
     """Serialize a backfill report for provenance (JSON/BSON-safe).
 
@@ -727,6 +877,7 @@ class BacktestRunner:
         """
         if max_points < 2:
             raise ValueError("max_points must be at least 2")
+        self._db = db
         self._ohlc = OhlcRepository(db)
         self._runs = BacktestRunRepository(db)
         self._max_points = max_points
@@ -858,6 +1009,15 @@ class BacktestRunner:
                     "reason": window.reason,
                 }
             )
+        config_hash = _config_hash(validated, resolved_costs, resolved_sparams)
+        # O(1)-ish duplicate guard: one equality query on the canonical hash
+        # over *complete* runs only. A match marks the new run as a duplicate
+        # (excluded from corpus counts) but never changes its result.
+        prior = await self._db[BACKTEST_RUNS].find_one(
+            {"status": "complete", "provenance.config_hash": config_hash},
+            {"_id": 1},
+        )
+        duplicate_of = str(prior["_id"]) if prior is not None else None
         run_id = uuid4().hex
         doc = BacktestRunDoc(
             id=run_id,
@@ -882,6 +1042,7 @@ class BacktestRunner:
                 "breakEvenAtR": resolved_sparams.break_even_at_r,
                 "partialTpFraction": resolved_sparams.partial_tp_fraction,
                 "partialTpAtR": resolved_sparams.partial_tp_at_r,
+                "timeStopBars": resolved_sparams.time_stop_bars,
                 # P3-3 long-book / session-honesty knobs (additive provenance;
                 # defaults are behaviour-preserving).
                 "allowLongs": resolved_sparams.allow_longs,
@@ -923,6 +1084,10 @@ class BacktestRunner:
             flat_time=flat_time,
             bar_delay_s=bar_delay_s,
             method=validated.method,
+            config_hash=config_hash,
+            duplicate_of=duplicate_of,
+            params_date_from=validated.dateFrom,
+            params_date_to=validated.dateTo,
             forecast_by_anchor=forecast_by_anchor,
         )
         self._tasks[run_id] = asyncio.create_task(self._execute(req, validated))
@@ -1224,6 +1389,63 @@ class BacktestRunner:
             round_trip_usd_cost(ref_lots, req.costs),
             breakeven_thresholds=thresholds,
         ).to_contract_dict()
+        start_s, date_to_s = _parse_range(req.params_date_from, req.params_date_to)
+        fixed = _fixed_holdout_window(start_s, date_to_s)
+        holdout_equity: list[float] = []
+        if fixed is not None:
+            boundary_s = fixed[0]
+            in_sample, holdout, holdout_equity = _partition_stats(
+                trades,
+                equity_values,
+                times_s,
+                boundary_s,
+                costs=req.costs,
+            )
+            holdout_report: dict[str, Any] = {
+                "available": True,
+                "fixed": True,
+                "holdoutStartMs": fixed[0] * 1000,
+                "holdoutEndMs": fixed[1] * 1000,
+                "boundary_ms": boundary_s * 1000,
+                "in_sample": in_sample,
+                "out_of_sample": holdout,
+            }
+        else:
+            # The run never reaches the fixed window: report it explicitly and
+            # do not pretend a different split is the fixed holdout (roadmap
+            # §0.3). A degenerate (non-positive) range keeps a clearly-labelled
+            # fallback fraction so a report shape still exists.
+            fallback = date_to_s > start_s
+            holdout_report = {
+                "available": False,
+                "fixed": False,
+                "reason": HOLDOUT_EXCLUDED_REASON,
+                "fallback": fallback,
+            }
+            if fallback:
+                boundary_s = _fallback_holdout_boundary(start_s, date_to_s)
+                _, holdout, holdout_equity = _partition_stats(
+                    trades,
+                    equity_values,
+                    times_s,
+                    boundary_s,
+                    costs=req.costs,
+                )
+                holdout_report["boundary_ms"] = boundary_s * 1000
+                holdout_report["out_of_sample"] = holdout
+        report = {
+            "holdout": holdout_report,
+            "oos": oos_distribution_summary([holdout_equity]),
+            "config_hash": req.config_hash,
+        }
+        if req.duplicate_of is not None:
+            report["duplicate_of"] = req.duplicate_of
+        # Merge onto the bar provenance recorded earlier (symbol/timeframes/
+        # history) rather than replacing it: the new fields are additive.
+        existing = await self._runs.get(req.run_id)
+        merged: dict[str, Any] = dict(existing.provenance) if existing is not None else {}
+        merged.update(report)
+        await self._record_provenance(req, merged)
         await self._runs.set_complete(
             req.run_id,
             finished_at_ms=_now_ms(),
@@ -1286,6 +1508,8 @@ __all__ = [
     "DEFAULT_EQUITY",
     "DEFAULT_MAX_POINTS",
     "DEFAULT_SYMBOL",
+    "HOLDOUT_END_UTC",
+    "HOLDOUT_START_UTC",
     "LOAD_LIMIT",
     "RISK_DEFAULTS",
     "BacktestNotFoundError",
@@ -1295,6 +1519,7 @@ __all__ = [
     "BacktestValidationError",
     "BlockedWindowInput",
     "ConcurrencyBusy",
+    "deduplicated_corpus",
     "default_gold_spec",
     "session_for_timestamp",
 ]

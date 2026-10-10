@@ -59,11 +59,49 @@ def test_suffix_gap_returns_tail_interval() -> None:
 
 
 def test_warmup_bars_match_strategy_param_derivation() -> None:
+    from app.strategy.regime import RegimeParams
+
     params = StrategyParams()
-    assert WARMUP_BARS == {"H4": 51, "H1": 60, "M15": 15}
-    assert WARMUP_BARS["H4"] == params.ema_slow + 1
+    regime = RegimeParams()
+    assert WARMUP_BARS == {"H4": 52, "H1": 60, "M15": 15}
+    # H4 = max(ema_slow + 1, regime's _h4_sufficient floor) = max(51, 52).
+    sufficient = (
+        max(
+            2 * regime.adx_period,
+            regime.ema_slow,
+            regime.atr_period,
+            regime.range_width_bars - regime.trend_confirm_bars + 1,
+        )
+        + regime.trend_confirm_bars
+        - 1
+    )
+    assert WARMUP_BARS["H4"] == max(params.ema_slow + 1, sufficient)
     assert WARMUP_BARS["H1"] == params.level_lookback
     assert WARMUP_BARS["M15"] == params.rsi_period + 1
+
+
+def test_h4_warmup_clears_regime_sufficient_floor() -> None:
+    # The regime classifier's ``_h4_sufficient`` floor must be cleared by the
+    # first evaluated bar, for both the default and a custom (ema_slow=30) set.
+    from app.strategy.regime import RegimeParams
+
+    regime = RegimeParams()
+    sufficient = (
+        max(
+            2 * regime.adx_period,
+            regime.ema_slow,
+            regime.atr_period,
+            regime.range_width_bars - regime.trend_confirm_bars + 1,
+        )
+        + regime.trend_confirm_bars
+        - 1
+    )
+    assert sufficient == 52
+    assert WARMUP_BARS["H4"] >= sufficient
+    assert WARMUP_BARS["H4"] >= 2 * regime.adx_period + regime.trend_confirm_bars - 1
+    custom = StrategyParams(ema_slow=30)
+    fetch = required_fetch_start(1_000_000, custom)
+    assert fetch["H4"] <= 1_000_000 - sufficient * TIMEFRAME_SECONDS["H4"] - WEEKEND_SLACK_SECONDS
 
 
 def test_required_fetch_start_is_before_start_with_weekend_slack() -> None:
@@ -79,6 +117,7 @@ def test_required_fetch_start_is_before_start_with_weekend_slack() -> None:
 def test_required_fetch_start_respects_custom_params() -> None:
     params = StrategyParams(ema_slow=30, level_lookback=20, rsi_period=7, atr_period=7)
     fetch = required_fetch_start(1_000_000, params)
-    assert fetch["H4"] == 1_000_000 - 31 * TIMEFRAME_SECONDS["H4"] - WEEKEND_SLACK_SECONDS
+    # H4 is floored by the regime-sufficient bar count (52), not ema_slow + 1.
+    assert fetch["H4"] == 1_000_000 - 52 * TIMEFRAME_SECONDS["H4"] - WEEKEND_SLACK_SECONDS
     assert fetch["H1"] == 1_000_000 - 20 * TIMEFRAME_SECONDS["H1"] - WEEKEND_SLACK_SECONDS
     assert fetch["M15"] == 1_000_000 - 8 * TIMEFRAME_SECONDS["M15"] - WEEKEND_SLACK_SECONDS

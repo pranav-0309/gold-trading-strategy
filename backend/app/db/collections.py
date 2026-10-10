@@ -23,11 +23,13 @@ CONFIG = "config"
 BACKTEST_RUNS = "backtest_runs"
 LLM_USAGE = "llm_usage"
 LOOP_STATE = "loop_state"
+PRIMARY_WEIGHTS = "primary_weights"
 
 # Fixed ``_id`` values for the singleton documents.
 RUNTIME_STATE_ID = "runtime"
 CONFIG_ID = "risk"
 LOOP_STATE_ID = "loop"
+PRIMARY_WEIGHTS_ID = "primary"
 
 
 async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
@@ -115,8 +117,8 @@ async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
     await db[LLM_USAGE].create_index([("agent", ASCENDING), ("timestamp", DESCENDING)])
     await db[LLM_USAGE].create_index([("model", ASCENDING), ("timestamp", DESCENDING)])
 
-    # runtime_state / config / loop_state: singletons keyed by _id (implicit
-    # index) — nothing to add.
+    # runtime_state / config / loop_state / primary_weights: singletons keyed by
+    # _id (implicit index) — nothing to add.
 
 
 __all__ = [
@@ -132,6 +134,8 @@ __all__ = [
     "LOOP_STATE_ID",
     "NEWS_CACHE",
     "PREDICTIONS",
+    "PRIMARY_WEIGHTS",
+    "PRIMARY_WEIGHTS_ID",
     "RUNTIME_STATE",
     "RUNTIME_STATE_ID",
     "TICKS_OHLC",

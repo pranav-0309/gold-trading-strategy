@@ -54,6 +54,7 @@ from app.news.calendar import (
 )
 from app.news.exa_tools import ExaMCPToolExecutor, ExaToolConfig
 from app.news.windows import CalendarSnapshot, WindowsConfig, evaluate_calendar
+from app.risk import engine as risk_engine
 from app.services.config_service import ConfigService
 from app.services.runtime_state import RuntimeStateService
 from app.strategy.params import StrategyParams
@@ -180,9 +181,9 @@ async def try_reserve_run_slot(
     return True
 
 
-def resolve_phase4_configs(settings: Settings) -> tuple[
-    AgentLLMConfig, ForecastConfig, CalendarConfig, WindowsConfig
-]:
+def resolve_phase4_configs(
+    settings: Settings,
+) -> tuple[AgentLLMConfig, ForecastConfig, CalendarConfig, WindowsConfig]:
     """Build every Phase 4 config from ``Settings`` (single source of truth, I4).
 
     ``from_env()`` stays as the test fallback; production (routes/script)
@@ -197,7 +198,9 @@ def resolve_phase4_configs(settings: Settings) -> tuple[
     )
 
 
-def resolve_phase4_configs_with_exa(settings: Settings) -> tuple[
+def resolve_phase4_configs_with_exa(
+    settings: Settings,
+) -> tuple[
     AgentLLMConfig,
     ForecastConfig,
     CalendarConfig,
@@ -334,9 +337,7 @@ async def _load_calendar_snapshot(
         try:
             events = parse_calendar_payload(record.payload).events
         except CalendarParseError as exc:
-            logger.warning(
-                "pipeline: cached calendar unparsable", extra=log_extra(error=str(exc))
-            )
+            logger.warning("pipeline: cached calendar unparsable", extra=log_extra(error=str(exc)))
             events = ()
     return evaluate_calendar(
         events,
@@ -393,11 +394,24 @@ async def _build_risk_inputs(
     paused = False
     day_baseline: float | None = None
     peak_equity: float | None = None
+    cooldown_until: datetime | None = None
     if runtime is not None:
         state = await runtime.snapshot()
         paused = state.systemState == "paused"
         day_baseline = state.dayBaseline
-        peak_equity = state.peakEquity if state.peakEquity > 0 else None
+        # Resolve the drawdown state (expire-then-reset) before freezing inputs,
+        # exactly as ``observe_equity`` and the backtest do: a passed cooldown
+        # resets the stale peak to the current equity so a strategy run that
+        # lands between cooldown expiry and the next equity observation cannot
+        # emit a spurious fresh-trip veto (and re-arm) against a stale peak.
+        resolved_peak, resolved_until = risk_engine.resolve_drawdown_state(
+            now,
+            float(equity),
+            state.peakEquity,
+            runtime.drawdown_cooldown_until,
+        )
+        peak_equity = resolved_peak if resolved_peak > 0 else None
+        cooldown_until = resolved_until
     return RiskInputs(
         equity=equity,
         spec=spec,
@@ -407,6 +421,7 @@ async def _build_risk_inputs(
         paused=paused,
         day_baseline=day_baseline,
         peak_equity=peak_equity,
+        drawdown_cooldown_until=cooldown_until,
     )
 
 
@@ -475,8 +490,7 @@ async def _persist_llm_usage(db: Any, *, result: PipelineRunResult) -> None:
         details = exc.details or {}
         write_errors = details.get("writeErrors", [])
         if write_errors and all(
-            isinstance(error, dict) and error.get("code") == 11000
-            for error in write_errors
+            isinstance(error, dict) and error.get("code") == 11000 for error in write_errors
         ):
             logger.info(
                 "pipeline: llm usage already persisted",
@@ -610,21 +624,15 @@ async def run_pipeline_for_setup(
         resolved = resolve_phase4_configs_with_exa(settings)
         resolved_llm_config = llm_config if llm_config is not None else resolved[0]
         resolved_forecast_config = forecast_config if forecast_config is not None else resolved[1]
-        resolved_calendar_config = (
-            calendar_config if calendar_config is not None else resolved[2]
-        )
-        resolved_windows_config = (
-            windows_config if windows_config is not None else resolved[3]
-        )
+        resolved_calendar_config = calendar_config if calendar_config is not None else resolved[2]
+        resolved_windows_config = windows_config if windows_config is not None else resolved[3]
         resolved_exa_config: ExaToolConfig | None = resolved[4]
         # I4: PIPELINE_MAX_CONCURRENT is the documented single-flight cap —
         # v1 supports exactly 1; anything else is a config error or a
         # deliberate future extension point, never silent.
         max_concurrent = settings.pipeline_max_concurrent
         if max_concurrent < 1:
-            raise ValueError(
-                f"pipeline_max_concurrent must be >= 1, got {max_concurrent}"
-            )
+            raise ValueError(f"pipeline_max_concurrent must be >= 1, got {max_concurrent}")
         if max_concurrent != 1:
             logger.warning(
                 "pipeline: pipeline_max_concurrent != 1 is unsupported in v1; "
@@ -632,9 +640,7 @@ async def run_pipeline_for_setup(
                 extra=log_extra(max_concurrent=max_concurrent),
             )
     else:
-        resolved_llm_config = (
-            llm_config if llm_config is not None else AgentLLMConfig.from_env()
-        )
+        resolved_llm_config = llm_config if llm_config is not None else AgentLLMConfig.from_env()
         resolved_forecast_config = (
             forecast_config if forecast_config is not None else ForecastConfig()
         )
@@ -654,9 +660,7 @@ async def run_pipeline_for_setup(
         macro_config
         if macro_config is not None
         else (
-            MacroConfig.from_settings(settings)
-            if settings is not None
-            else MacroConfig.from_env()
+            MacroConfig.from_settings(settings) if settings is not None else MacroConfig.from_env()
         )
     )
     resolved_forecast_node_config = (
@@ -937,9 +941,7 @@ async def _run_once(
     # failure the history stays empty and the node keeps the LLM value.
     forecast_result = await _with_band_width_history(db, forecast_result)
     if db is not None:
-        forecast_ref = await ForecastRepository(db).save_result(
-            forecast_result, run_id=run_id
-        )
+        forecast_ref = await ForecastRepository(db).save_result(forecast_result, run_id=run_id)
 
     # Step 2 (continued): calendar + news (both degrade-never-raise).
     # Independent fetches — gather them off the 30–90 s budget.
@@ -968,9 +970,7 @@ async def _run_once(
             proposal=None,
             violation=None,
             steps=[],
-            totals=RunTotals(
-                latency_ms=0.0, prompt_tokens=0, completion_tokens=0, cost_usd=0.0
-            ),
+            totals=RunTotals(latency_ms=0.0, prompt_tokens=0, completion_tokens=0, cost_usd=0.0),
             forecast_degraded=not forecast_result.success,
             calendar_stale=snapshot.calendar_stale,
             news_degraded=news_result.degraded,
@@ -990,9 +990,7 @@ async def _run_once(
         wall_latency_ms = (time.perf_counter() - wall_started) * 1000.0
         logger.info(
             "pipeline run",
-            extra=log_extra(
-                run_id=run_id, outcome="pass", reason="llm-unavailable", cost_usd=0.0
-            ),
+            extra=log_extra(run_id=run_id, outcome="pass", reason="llm-unavailable", cost_usd=0.0),
         )
         return _summarize(empty, provenance, wall_latency_ms)
 
@@ -1035,9 +1033,7 @@ async def _run_once(
     # env overrides still apply).
     resolved_macro = macro_config if macro_config is not None else MacroConfig.from_env()
     resolved_forecast_node = (
-        forecast_node_config
-        if forecast_node_config is not None
-        else ForecastNodeConfig.from_env()
+        forecast_node_config if forecast_node_config is not None else ForecastNodeConfig.from_env()
     )
     logger.debug(
         "pipeline: agentic tool budgets",

@@ -18,9 +18,13 @@ Conventions (per ``docs/plans/phase-3-risk-backtest.md`` §9):
 """
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
+
+import numpy as np
+
+from app.backtest.validation import oos_distribution, per_window_table
 
 #: M15 bars per year for annualisation: 96 bars/day * 252 trading days.
 M15_BARS_PER_YEAR = 24192
@@ -172,6 +176,22 @@ def compute_stats(
     )
 
 
+def oos_distribution_summary(paths: Sequence[Sequence[float]]) -> dict[str, object]:
+    """OOS equity-path summary, delegating to :func:`validation.oos_distribution`.
+
+    Thin re-export so the runner/report layer builds the OOS report without
+    duplicating the drawdown/percentile math; empty input is safe.
+    """
+    if len(paths) == 0:
+        return oos_distribution(np.empty((0, 1)))
+    return oos_distribution(paths)
+
+
+def backtest_window_table(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Normalise raw window rows, delegating to :func:`validation.per_window_table`."""
+    return per_window_table(rows)
+
+
 def downsample_curve[T](points: Sequence[T], max_points: int = BACKTEST_MAX_POINTS) -> list[T]:
     """Downsample a curve to at most ``max_points`` entries (even stride).
 
@@ -192,9 +212,11 @@ __all__ = [
     "M15_BARS_PER_YEAR",
     "BacktestStats",
     "TradeOutcome",
+    "backtest_window_table",
     "classify_trade",
     "compute_stats",
     "downsample_curve",
+    "oos_distribution_summary",
     "max_drawdown_pct",
     "sharpe_ratio",
     "sortino_ratio",

@@ -195,16 +195,19 @@ def _hhmm_token(value: str) -> str:
     return token[0] if token else value
 
 
-def resolve_strategy_params() -> StrategyParams:
+def resolve_strategy_params(persisted: StrategyParams | None = None) -> StrategyParams:
     """Return the live detector params.
 
-    No StrategyParams singleton exists in Mongo: backtests persist params per
-    run (``BacktestRunDoc.strategyParams`` sidecar; ``BacktestRunner.start``
-    defaults to ``StrategyParams()`` with an ``atrPeriod`` override). Live
-    resolves the same defaults path so backtest-to-live parity holds by
-    construction.
+    ``atr_period`` has exactly ONE source of truth (Phase 0 0.2):
+    ``StrategyParams`` — not ``RiskConfig`` (``atrPeriod`` was deleted from
+    it). Callers pass the doc read once at wiring via
+    ``ConfigService.get_strategy_params()`` (``config`` collection,
+    ``_id="strategy_params"``); the no-arg form falls back to
+    ``StrategyParams()`` defaults so backtest-to-live parity holds by
+    construction when nothing is persisted (a backtest may still override
+    ``BacktestParams.atrPeriod`` per run; live reads the singleton).
     """
-    return StrategyParams()
+    return persisted if persisted is not None else StrategyParams()
 
 
 def lifecycle_config_from_risk(risk: RiskConfig) -> LifecycleConfig:
@@ -236,6 +239,7 @@ def build_trade_gates(
     paused: bool = False,
     day_baseline: float | None = None,
     peak_equity: float | None = None,
+    drawdown_cooldown_until: datetime | None = None,
     calendar_windows: Sequence[BlockedWindow] = (),
 ) -> GateSnapshot:
     """Assemble one fresh GateSnapshot for an order attempt (per-trade granularity).
@@ -263,6 +267,7 @@ def build_trade_gates(
         paused=paused,
         day_baseline=day_baseline,
         peak_equity=peak_equity,
+        drawdown_cooldown_until=drawdown_cooldown_until,
         blocked_windows=tuple(calendar_windows),
     )
 
@@ -383,6 +388,24 @@ _GATE_LATCH_REASONS = ("gate-veto", "veto", "gates-tripped")
 _PROBE_LATCH_GATES = ("paused", "daily_loss", "drawdown")
 
 
+def _probe_engine_eval(snapshot: GateSnapshot) -> Any:
+    """Evaluate a dummy idea against ``snapshot`` (the cheap account-gate probe)."""
+    return risk_engine.evaluate(
+        TradeIdea(sl_distance=1.0, price=1.0, direction="long"),
+        equity=snapshot.equity,
+        config=snapshot.config,
+        spec=snapshot.spec,
+        now=now_utc(),
+        day_baseline=snapshot.day_baseline,
+        peak_equity=snapshot.peak_equity,
+        positions=snapshot.positions,
+        specs=snapshot.specs,
+        paused=snapshot.paused,
+        blocked_windows=(),
+        drawdown_cooldown_until=snapshot.drawdown_cooldown_until,
+    )
+
+
 class GateProbeCache:
     """Async-refreshable account snapshot with a sync cheap-gate probe.
 
@@ -424,20 +447,7 @@ class GateProbeCache:
         snapshot = self._snapshot
         if snapshot is None:
             raise RuntimeError("gate-probe snapshot unavailable")
-        sizing = risk_engine.evaluate(
-            TradeIdea(sl_distance=1.0, price=1.0, direction="long"),
-            equity=snapshot.equity,
-            config=snapshot.config,
-            spec=snapshot.spec,
-            now=now_utc(),
-            day_baseline=snapshot.day_baseline,
-            peak_equity=snapshot.peak_equity,
-            positions=snapshot.positions,
-            specs=snapshot.specs,
-            paused=snapshot.paused,
-            blocked_windows=(),
-        )
-        veto = sizing.veto
+        veto = _probe_engine_eval(snapshot).veto
         if veto is not None and veto.gate in _PROBE_LATCH_GATES:
             return (True, veto.gate)
         return (False, None)
@@ -645,8 +655,9 @@ async def _wire_live_loop(
     (operator edits apply to the next order; one single-doc read) while the
     scheduler cutoffs + lifecycle trailing/weekend values are resolved once
     at wiring (per-lifecycle-construction) — those need a restart. Detector
-    params are ``resolve_strategy_params()`` defaults (no persisted
-    singleton exists; same path the backtest uses).
+    params are resolved once at wiring too: the persisted StrategyParams
+    singleton (single source of truth, Phase 0 0.2) read via
+    ``get_strategy_params()``, or defaults when absent — needs a restart.
     """
     if not _loop_enabled(settings):
         logger.info("Live loop disabled (LOOP_ENABLED=false); API serves loop-free")
@@ -668,6 +679,10 @@ async def _wire_live_loop(
             risk_initial = DEFAULT_RISK_CONFIG
         friday_cutoff, sunday_reopen = scheduler_cutoffs_from_risk(risk_initial)
         gold = settings.mt5_symbol_gold
+        try:
+            persisted_params = await config_service.get_strategy_params()
+        except Exception:
+            persisted_params = None
 
         async def _lifecycle_bars(symbol: str, from_ms: int, to_ms: int) -> Sequence[Bar]:
             # OhlcRepository.get_range speaks epoch SECONDS; the lifecycle
@@ -765,16 +780,28 @@ async def _wire_live_loop(
                     reconciled=False,
                 )
             snapshot = await runtime.snapshot()
+            # Resolve the drawdown state before gating, matching ``observe_equity``
+            # and the backtest: a passed cooldown resets the stale peak to the
+            # current equity so the order path cannot emit a spurious fresh-trip
+            # veto (and re-arm) against a peak that will never be revisited.
+            trade_now = now_utc()
+            trade_peak, trade_cooldown = risk_engine.resolve_drawdown_state(
+                trade_now,
+                account_data.equity,
+                snapshot.peakEquity,
+                runtime.drawdown_cooldown_until,
+            )
             gates = build_trade_gates(
                 equity=account_data.equity,
                 gold_spec=spec,
-                now=now_utc(),
+                now=trade_now,
                 risk=risk_cfg,
                 positions=tuple(positions),
                 registry=symbol_registry,
                 paused=snapshot.systemState == "paused",
                 day_baseline=snapshot.dayBaseline,
-                peak_equity=snapshot.peakEquity,
+                peak_equity=trade_peak,
+                drawdown_cooldown_until=trade_cooldown,
                 calendar_windows=calendar_cache.read(),
             )
             return await place_order(
@@ -784,7 +811,8 @@ async def _wire_live_loop(
                 gates=gates,
                 max_entry_slippage_points=settings.max_entry_slippage_points,
                 trades=store,
-                opened_at_ms=utc_to_epoch_ms(now_utc()),
+                opened_at_ms=utc_to_epoch_ms(trade_now),
+                on_drawdown_trip=lambda: runtime.arm_drawdown_cooldown(now_utc()),
             )
 
         def _tick_fn() -> tuple[float, float] | None:
@@ -879,10 +907,16 @@ async def _wire_live_loop(
                 symbol=gold,
                 friday_cutoff=friday_cutoff,
                 sunday_reopen=sunday_reopen,
+                # Phase 0 (0.1): explicit, not the dataclass default — the cap
+                # is a deliberate live-safety decision (post-mortem RC-3
+                # stacking), and an explicit value pins it against future
+                # default changes. Same-direction stacking is additionally
+                # refused in scheduler._precheck (reason ``same-direction``).
+                max_open_positions=1,
             ),
             method_fn=_method_fn,
             risk_config_fn=_risk_config_fn,
-            params=resolve_strategy_params(),
+            params=resolve_strategy_params(persisted_params),
             paused_fn=lambda: runtime.system_state == "paused",
             calendar_fn=calendar_cache.read,
             gate_probe_fn=_gate_probe,
@@ -939,20 +973,42 @@ async def _wire_live_loop(
             if probe_spec is None:
                 logger.warning("Gate-probe refresh skipped; unknown gold spec")
                 return
-            probe_cache.update(
-                build_trade_gates(
-                    equity=account.equity,
-                    gold_spec=probe_spec,
-                    now=now_utc(),
-                    risk=risk,
-                    positions=tuple(positions),
-                    registry=symbol_registry,
-                    paused=snap.systemState == "paused",
-                    day_baseline=snap.dayBaseline,
-                    peak_equity=snap.peakEquity,
-                    calendar_windows=(),
-                )
+            # Resolve the drawdown state before assembling gates, exactly as
+            # ``observe_equity`` does: once the cooldown has expired the frozen
+            # peak must reset to the current equity, otherwise this out-of-band
+            # probe emits a numeric fresh-trip veto and re-arms on the stale
+            # peak (a live-vs-backtest divergence; the backtest resolves per bar).
+            probe_now = now_utc()
+            probe_peak, probe_cooldown = risk_engine.resolve_drawdown_state(
+                probe_now,
+                account.equity,
+                snap.peakEquity,
+                runtime.drawdown_cooldown_until,
             )
+            snapshot = build_trade_gates(
+                equity=account.equity,
+                gold_spec=probe_spec,
+                now=probe_now,
+                risk=risk,
+                positions=tuple(positions),
+                registry=symbol_registry,
+                paused=snap.systemState == "paused",
+                day_baseline=snap.dayBaseline,
+                peak_equity=probe_peak,
+                drawdown_cooldown_until=probe_cooldown,
+                calendar_windows=(),
+            )
+            probe_cache.update(snapshot)
+            # A FRESH drawdown trip seen by the cheap probe arms the persisted
+            # cooldown through the one runtime-state source; the next scan (and
+            # any order attempt this cycle) then reads a cooldown verdict.
+            veto = _probe_engine_eval(snapshot).veto
+            if (
+                veto is not None
+                and veto.gate == "drawdown"
+                and isinstance(veto.observed, (int, float))
+            ):
+                await runtime.arm_drawdown_cooldown(now_utc())
             probe_last_m = now_m
 
         async def _recover_once() -> None:
@@ -992,7 +1048,10 @@ async def _wire_live_loop(
             # Managed tickets are INPUT to run_cycle (stamped on the
             # heartbeat): previous-cycle DB truth, fetched before the cycle.
             # A failed read must NOT look like "no positions open" — it fails
-            # the P0-4 cap closed via ``tickets_unavailable``.
+            # the P0-4 cap closed via ``tickets_unavailable``. Ticket rows are
+            # ``(ticket, direction)`` pairs so the scheduler's same-direction
+            # refusal (Phase 0 0.1) can see orientation; legs missing a
+            # readable direction fall back to position-cap only.
             tickets_unavailable = False
             try:
                 open_legs = await store.list_open()
@@ -1003,9 +1062,15 @@ async def _wire_live_loop(
                 )
                 open_legs = []
                 tickets_unavailable = True
-            tickets = [
-                str(leg.get("ticket", "")) for leg in open_legs if str(leg.get("ticket", ""))
-            ]
+            tickets = []
+            for leg in open_legs:
+                ticket = str(leg.get("ticket", ""))
+                if not ticket:
+                    continue
+                direction = leg.get("direction")
+                tickets.append(
+                    (ticket, direction) if direction in ("long", "short") else ticket
+                )
             report = await scheduler.run_cycle(
                 active_tickets=tickets, tickets_unavailable=tickets_unavailable
             )
@@ -1115,9 +1180,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     ohlc_repo = OhlcRepository(db)
     tick_repo = TickRepository(db)
-    runtime = RuntimeStateService(RuntimeStateRepository(db))
-    await runtime.load()
     config = ConfigService(ConfigRepository(db), ConfigVersionRepository(db))
+    runtime = RuntimeStateService(RuntimeStateRepository(db), config)
+    await runtime.load()
     account = AccountService(runtime, config)
     broadcaster = Broadcaster()
     aggregator = BarAggregator()

@@ -9,6 +9,7 @@ Helpers for building the frozen broker/config value types live here on purpose:
 ``conftest.py`` is owned by the foundation wave and must not be edited.
 """
 
+from datetime import timedelta
 from typing import Literal
 
 import pytest
@@ -26,6 +27,7 @@ from app.services.account import AccountService
 from app.services.broadcaster import Broadcaster, StreamEventEnvelope
 from app.services.config_service import ConfigService
 from app.services.runtime_state import RuntimeStateService
+from app.timeutil import now_utc
 
 GOLD = "XAUUSD-VIP"
 EPOCH_MS = 1_700_000_000_000
@@ -263,7 +265,7 @@ async def test_noop_save_yields_empty_diffs(test_db: MongoDatabase) -> None:
 
 async def test_compute_diffs_reports_each_changed_field() -> None:
     old = make_config()
-    new = make_config(riskPerTradePct=2, atrPeriod=20)
+    new = make_config(riskPerTradePct=2, coolingOffHours=12)
 
     diffs = ConfigService.compute_diffs(old, new)
 
@@ -271,14 +273,14 @@ async def test_compute_diffs_reports_each_changed_field() -> None:
     assert diffs[0].param == "riskPerTradePct"
     assert diffs[0].from_ == 1
     assert diffs[0].to == 2
-    assert diffs[1].param == "atrPeriod"
-    assert diffs[1].from_ == 14
-    assert diffs[1].to == 20
+    assert diffs[1].param == "coolingOffHours"
+    assert diffs[1].from_ == 24
+    assert diffs[1].to == 12
 
 
 async def test_compute_diffs_renders_strategy_method_as_strings() -> None:
     """P2-1: the ConfigDiff string path renders the method change verbatim."""
-    old = make_config()
+    old = make_config(strategyMethod="multi_agent")
     new = make_config(strategyMethod="detector_only")
 
     diffs = ConfigService.compute_diffs(old, new)
@@ -391,3 +393,39 @@ async def test_to_position_maps_all_fields(test_db: MongoDatabase) -> None:
     assert mapped.pnl == 48.0
     assert mapped.currentPrice == 2005.0
     assert mapped.pnlPct == pytest.approx(48.0 / 100_000.0 * 100)
+
+
+# ---------------------------------------------------------------------------
+# RuntimeStateService: live drawdown-cooldown latch (parity with the backtest)
+# ---------------------------------------------------------------------------
+
+
+async def test_observe_equity_expires_cooldown_and_resets_peak(
+    test_db: MongoDatabase,
+) -> None:
+    runtime = make_runtime(test_db)
+    await runtime.observe_equity(100_000.0)
+    assert runtime.peak_equity == 100_000.0
+
+    # Arm a cooldown that is already in the past (25h ago + 24h default = expired):
+    # the frozen 100k peak can never be revisited, so the next observation resets
+    # the baseline to current equity and clears the latch.
+    await runtime.arm_drawdown_cooldown(now_utc() - timedelta(hours=25))
+    await runtime.observe_equity(94_000.0)
+
+    assert runtime.peak_equity == 94_000.0
+    assert runtime.drawdown_cooldown_until is None
+    assert runtime.drawdown_pct(94_000.0) == 0.0
+
+
+async def test_drawdown_cooldown_persists_across_reload(test_db: MongoDatabase) -> None:
+    runtime = make_runtime(test_db)
+    await runtime.observe_equity(100_000.0)
+    await runtime.arm_drawdown_cooldown(now_utc())
+    armed = runtime.drawdown_cooldown_until
+    assert armed is not None
+
+    reloaded = make_runtime(test_db)
+    await reloaded.load()
+
+    assert reloaded.drawdown_cooldown_until is not None

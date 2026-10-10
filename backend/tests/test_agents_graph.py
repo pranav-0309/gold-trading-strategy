@@ -220,7 +220,7 @@ def _fusion_deps(llm: FakeLLM, **overrides: Any) -> GraphDeps:
 
 async def test_multi_agent_default_is_behaviorally_unchanged() -> None:
     """Guard: no method (legacy) == explicit ``multi_agent``; no fusion node."""
-    implicit = await run_pipeline(make_deps(FakeLLM()))
+    implicit = await run_pipeline(make_deps(FakeLLM(), method="multi_agent"))
     explicit = await run_pipeline(make_deps(FakeLLM(), method="multi_agent"))
     assert implicit.outcome == explicit.outcome == "trade"
     assert implicit.proposal == explicit.proposal

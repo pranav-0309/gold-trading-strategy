@@ -53,7 +53,7 @@ def _harness(**overrides: Any) -> dict[str, Any]:
 
 
 def test_prompt_version_is_bumped_to_v2() -> None:
-    assert PROMPT_VERSION == "phase4-v2"
+    assert PROMPT_VERSION == "phase6-v1"
 
 
 def test_prompt_version_is_pinned_into_config() -> None:

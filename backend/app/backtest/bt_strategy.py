@@ -79,7 +79,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from typing import Any
 
 import backtrader as bt  # type: ignore[import-untyped]
@@ -145,6 +145,8 @@ class SimPosition:
     partial_taken: bool = False
     #: Net USD already banked by scaled-out legs of this position.
     realized_partial_pnl: float = 0.0
+    #: Closed bars this position has been open (time-stop counter, roadmap 3.3).
+    bars_held: int = 0
 
     @property
     def open_lots(self) -> float:
@@ -257,25 +259,30 @@ def roll_sim_position(
     break_even_at_r: float | None = None,
     partial_tp_fraction: float | None = None,
     partial_tp_at_r: float | None = None,
+    time_stop_bars: int | None = None,
 ) -> SimRoll:
     """Roll ``pos`` over one closed ``bar``.
 
     Returns a :class:`SimRoll`: the updated position (``None`` when the bar
-    closed it), the event (``"sl"`` / ``"tp"`` / ``"partial"`` / None), the
-    final-leg ``exit_mid`` on a close, and the scaled-out leg (``partial_lots``
-    + ``partial_exit_mid``) when a partial fired.
+    closed it), the event (``"sl"`` / ``"tp"`` / ``"partial"`` / ``"time"`` /
+    None), the final-leg ``exit_mid`` on a close, and the scaled-out leg
+    (``partial_lots`` + ``partial_exit_mid``) when a partial fired.
 
     Ordering is conservative and matches the module's SL-before-TP tie-break:
     the rolled (break-even/trailing-aware) stop is checked first, so a bar that
     reaches both the partial level and a stop books the stop on the whole
     position and takes no partial. A partial followed by the final TP on the
-    same bar is allowed (both are favourable) and books the partial first.
+    same bar is allowed (both are favourable) and books the partial first. The
+    time stop (``time_stop_bars``, roadmap 3.3) is checked last: a bar that
+    reaches the stop or TP books that exit, otherwise a position open for
+    ``time_stop_bars`` closed bars is closed at the bar close (event ``"time"``).
     Excursion and the ATR trail come from
     :func:`app.risk.trailing.compute_trailing_stop` with the position's original
     risk distance (1R never drifts with the stop); ``break_even_at_r`` and a set
     ``partial_tp_*`` only change behaviour when a sweep explicitly opts in.
     """
     partial_enabled = partial_tp_fraction is not None and partial_tp_at_r is not None
+    timed_out = time_stop_bars is not None and pos.bars_held + 1 >= time_stop_bars
     if pos.direction == "long":
         excursion = max(pos.excursion, bar.high)
         candidate = trailing.compute_trailing_stop(
@@ -293,7 +300,7 @@ def roll_sim_position(
             break_even_at_r=break_even_at_r,
         )
         stop = candidate if candidate is not None else pos.sl
-        updated = replace(pos, excursion=excursion, sl=stop)
+        updated = replace(pos, excursion=excursion, sl=stop, bars_held=pos.bars_held + 1)
         if bar.low <= stop:
             return SimRoll(None, "sl", stop)
         roll = SimRoll(updated, None, None)
@@ -309,6 +316,8 @@ def roll_sim_position(
             roll = SimRoll(updated, "partial", None, partial_lots, partial_mid)
         if bar.high >= pos.tp:
             return SimRoll(None, "tp", pos.tp, roll.partial_lots, roll.partial_exit_mid)
+        if timed_out:
+            return SimRoll(None, "time", bar.close, roll.partial_lots, roll.partial_exit_mid)
         return roll
     excursion = min(pos.excursion, bar.low)
     candidate = trailing.compute_trailing_stop(
@@ -326,7 +335,7 @@ def roll_sim_position(
         break_even_at_r=break_even_at_r,
     )
     stop = candidate if candidate is not None else pos.sl
-    updated = replace(pos, excursion=excursion, sl=stop)
+    updated = replace(pos, excursion=excursion, sl=stop, bars_held=pos.bars_held + 1)
     if bar.high >= stop:
         return SimRoll(None, "sl", stop)
     roll = SimRoll(updated, None, None)
@@ -342,6 +351,8 @@ def roll_sim_position(
         roll = SimRoll(updated, "partial", None, partial_lots, partial_mid)
     if bar.low <= pos.tp:
         return SimRoll(None, "tp", pos.tp, roll.partial_lots, roll.partial_exit_mid)
+    if timed_out:
+        return SimRoll(None, "time", bar.close, roll.partial_lots, roll.partial_exit_mid)
     return roll
 
 
@@ -497,6 +508,9 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
             self._h1[: self._h1_end],
             self._m15[: self._cursor],
             self._sparams,
+            event_windows=tuple(
+                (int(w.start.timestamp()), int(w.end.timestamp())) for w in self._blocked
+            ),
         )
         # Simulated equity as of this bar close (realized net + open mark).
         # Matches the runner's equity curve: realized legs carry fill costs,
@@ -515,6 +529,12 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
         elif day_key != self._day_key:
             self._day_key = day_key
             self._day_baseline = self._prev_equity
+        # Expire a passed drawdown cooldown BEFORE folding the peak: a frozen
+        # peak can never be revisited in a closed system, so the baseline is
+        # reset to current equity and the cooldown cleared (fresh 5% fall needed).
+        self._peak, self._dd_cooldown_until = engine.resolve_drawdown_state(
+            ts, equity_now, self._peak, self._dd_cooldown_until
+        )
         self._peak = max(self._peak, equity_now)
         # Session allowlist (contract ``sessionWindows``): off-session bars
         # record a session veto instead of sizing — entries halt, the open
@@ -589,9 +609,13 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
                     lots = sizing.lots
                 else:
                     veto_gate = sizing.veto.gate
+                    # Arm ONLY on a fresh trip: an active-cooldown verdict reports
+                    # a string ``observed``, so the numeric guard distinguishes it
+                    # from the one-shot fresh trip and never re-arms.
                     if veto_gate == "drawdown" and isinstance(sizing.veto.observed, (int, float)):
-                        cooldown_h = float(_rcfg(self._risk_config, "coolingOffHours", 24))
-                        self._dd_cooldown_until = ts + timedelta(hours=cooldown_h)
+                        self._dd_cooldown_until = engine.drawdown_cooldown_until(
+                            ts, self._risk_config
+                        )
         elif not entry_allowed and setup is not None:
             veto_gate = "hour" if session_allowed else "session"
         # P2-2/P2-3 method decision core: runs after detection/sizing and only
@@ -623,6 +647,7 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
                 break_even_at_r=self._sparams.break_even_at_r,
                 partial_tp_fraction=self._sparams.partial_tp_fraction,
                 partial_tp_at_r=self._sparams.partial_tp_at_r,
+                time_stop_bars=self._sparams.time_stop_bars,
             )
             event, exit_mid = rolled.event, rolled.exit_mid
             partial_lots, partial_exit_mid = rolled.partial_lots, rolled.partial_exit_mid
@@ -643,7 +668,7 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
                 )
                 self._realized += leg_pnl
                 banked += leg_pnl
-            if event in ("sl", "tp") and exit_mid is not None:
+            if event in ("sl", "tp", "time") and exit_mid is not None:
                 final_lots = closed.open_lots - partial_lots
                 pnl = sim_close_pnl(
                     closed.direction,
@@ -711,7 +736,7 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
             event = "opened"
 
         if self._trade_enabled:
-            if flatten or event in ("sl", "tp", "flatten-close"):
+            if flatten or event in ("sl", "tp", "time", "flatten-close"):
                 self._broker_flat()
             elif event == "opened" and self._sim is not None:
                 size = self._sim.lots * self._spec.contract_size

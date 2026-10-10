@@ -404,16 +404,16 @@ def test_old_stored_config_loads_with_new_defaults() -> None:
     assert loaded.riskReward == 2.0
     assert loaded.atrTrailMultiplier == 2.0
     assert loaded.breakEvenBufferPoints == 10
-    assert loaded.strategyMethod == "multi_agent"
+    assert loaded.strategyMethod == "detector_only"
 
 
-def test_strategy_method_accepts_all_four_and_defaults_to_multi_agent() -> None:
-    """P2-1: every contract method validates; the model default is legacy."""
-    assert DEFAULT_RISK_CONFIG.strategyMethod == "multi_agent"
+def test_strategy_method_accepts_all_four_and_defaults_to_detector_only() -> None:
+    """P2-1: every contract method validates; the model default is shipped."""
+    assert DEFAULT_RISK_CONFIG.strategyMethod == "detector_only"
     # A stored config missing the field takes the default on load.
     without = DEFAULT_RISK_CONFIG.model_dump()
     without.pop("strategyMethod")
-    assert RiskConfig.model_validate(without).strategyMethod == "multi_agent"
+    assert RiskConfig.model_validate(without).strategyMethod == "detector_only"
     for method in ("multi_agent", "forecaster_only", "detector_only", "fixed_fusion"):
         cfg = RiskConfig(**{**DEFAULT_RISK_CONFIG.model_dump(), "strategyMethod": method})
         assert cfg.strategyMethod == method

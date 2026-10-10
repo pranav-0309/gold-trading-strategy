@@ -67,4 +67,37 @@ def kelly_risk_pct(
     return min(kelly_fraction * full_kelly * 100.0, risk_cap_pct)
 
 
-__all__ = ["DAY_MS", "KellyTrade", "YEAR_MS", "kelly_risk_pct"]
+def kelly_fraction_from_pwin(
+    p_win: float,
+    *,
+    payoff: float,
+    kelly_fraction: float = 0.25,
+    cap_pct: float = 1.0,
+) -> float:
+    """Fractional-Kelly risk-pct from a win probability (roadmap 5.3).
+
+    Full Kelly for a binary bet with payoff ratio ``payoff`` (win amount ÷ loss
+    amount) is ``p_win - (1 - p_win) / payoff``; the fraction bets
+    ``kelly_fraction`` of it and the result is expressed as a percent, capped at
+    ``cap_pct`` and floored at 0. This is the sizer's "filter's P(win)," not the
+    raw historical win rate: the caller passes the meta-filter's probability.
+
+    Total and defensive: ``payoff <= 0`` or ``p_win`` outside ``[0, 1]`` returns
+    ``0.0`` (never a negative or infinite bet); a non-positive full Kelly also
+    floors at 0.
+    """
+    if payoff <= 0.0 or not 0.0 <= p_win <= 1.0:
+        return 0.0
+    full_kelly = p_win - (1.0 - p_win) / payoff
+    if full_kelly <= 0.0:
+        return 0.0
+    return min(kelly_fraction * full_kelly * 100.0, cap_pct)
+
+
+__all__ = [
+    "DAY_MS",
+    "KellyTrade",
+    "YEAR_MS",
+    "kelly_fraction_from_pwin",
+    "kelly_risk_pct",
+]

@@ -10,6 +10,9 @@ Variants (pinned by ``tests/test_indicators.py`` hand-computed fixtures):
 * RSI: standard Wilder RSI-14 (period parameterized). First average gain/loss
   is the mean over the first ``period`` changes, then Wilder-smoothed.
   ``avg_loss == 0`` yields 100 (or 50 when ``avg_gain`` is also 0).
+* ADX: Wilder direction-movement system (period parameterized). Smoothed
+  ``+DM``/``-DM``/``TR`` over ``period`` bars seed the first ``DX``; the first
+  ADX is the mean of the first ``period`` ``DX`` values, then Wilder-smoothed.
 
 All functions are pure (no IO) and raise ``ValueError`` on empty input,
 short series, or ``period < 1``.
@@ -77,6 +80,65 @@ def atr(bars: Sequence[Bar], period: int) -> list[float]:
     return out
 
 
+def adx(bars: Sequence[Bar], period: int) -> list[float]:
+    """Average directional index (Wilder-smoothed, see module docstring).
+
+    Directional movement and true range are Wilder-smoothed; ``DX`` is
+    ``100 * |DI+ - DI-| / (DI+ + DI-)`` and the first ADX is the mean of the
+    first ``period`` DX values, then Wilder-smoothed. Returns
+    ``len(bars) - 2 * period + 1`` entries (the first needs ``2 * period``
+    bars). Raises ``ValueError`` on empty/short input or ``period < 1``; a
+    zero smoothed true range yields ``DX = 0`` rather than a division error.
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period}")
+    n = len(bars)
+    if n == 0:
+        raise ValueError("bars must not be empty")
+    if n < 2 * period:
+        raise ValueError(f"need at least {2 * period} bars, got {n}")
+    plus_dm: list[float] = []
+    minus_dm: list[float] = []
+    trs: list[float] = []
+    for i in range(1, n):
+        prev = bars[i - 1]
+        up = bars[i].high - prev.high
+        down = prev.low - bars[i].low
+        plus_dm.append(up if up > down and up > 0.0 else 0.0)
+        minus_dm.append(down if down > up and down > 0.0 else 0.0)
+        trs.append(
+            max(
+                bars[i].high - bars[i].low,
+                abs(bars[i].high - prev.close),
+                abs(bars[i].low - prev.close),
+            )
+        )
+    tr_s = sum(trs[:period])
+    plus_s = sum(plus_dm[:period])
+    minus_s = sum(minus_dm[:period])
+    dxs: list[float] = [_dx(plus_s, minus_s, tr_s)]
+    for i in range(period, n - 1):
+        tr_s = tr_s - tr_s / period + trs[i]
+        plus_s = plus_s - plus_s / period + plus_dm[i]
+        minus_s = minus_s - minus_s / period + minus_dm[i]
+        dxs.append(_dx(plus_s, minus_s, tr_s))
+    out: list[float] = [sum(dxs[:period]) / period]
+    for dx in dxs[period:]:
+        out.append((out[-1] * (period - 1) + dx) / period)
+    return out
+
+
+def _dx(plus_s: float, minus_s: float, tr_s: float) -> float:
+    if tr_s <= 0.0:
+        return 0.0
+    di_plus = 100.0 * plus_s / tr_s
+    di_minus = 100.0 * minus_s / tr_s
+    denom = di_plus + di_minus
+    if denom == 0.0:
+        return 0.0
+    return 100.0 * abs(di_plus - di_minus) / denom
+
+
 def rsi(closes: Sequence[float], period: int = 14) -> list[float]:
     """Relative strength index with Wilder smoothing (see module docstring).
 
@@ -114,4 +176,4 @@ def _rsi_from_averages(avg_gain: float, avg_loss: float) -> float:
     return 100.0 - 100.0 / (1.0 + rs)
 
 
-__all__ = ["atr", "ema", "rsi"]
+__all__ = ["adx", "atr", "ema", "rsi"]

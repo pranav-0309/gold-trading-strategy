@@ -18,7 +18,7 @@ sizing / trailing / session logic is identical by construction on both paths.
 from __future__ import annotations
 
 import pathlib
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import backtrader as bt
 import pytest
@@ -27,7 +27,13 @@ from app.backtest.adapter import FixedPerSideCommission, apply_costs, make_feed
 from app.backtest.bt_strategy import DecisionRecord, GoldStrategy
 from app.backtest.costs import CostConfig, entry_fill_price, exit_fill_price
 from app.broker.base import Bar, PositionData, SymbolSpec
-from app.risk.engine import TradeIdea, sl_distance_from_atr, tp_distance
+from app.risk.engine import (
+    TradeIdea,
+    drawdown_cooldown_until,
+    resolve_drawdown_state,
+    sl_distance_from_atr,
+    tp_distance,
+)
 from app.risk.engine import evaluate as evaluate_risk
 from app.risk.kelly import KellyTrade, kelly_risk_pct
 from app.risk.session import should_flatten
@@ -178,6 +184,7 @@ def _direct_decisions(
         elif ts.date() != day_key:
             day_key = ts.date()
             day_baseline = prev_equity
+        peak, cooldown_until = resolve_drawdown_state(ts, equity_now, peak, cooldown_until)
         peak = max(peak, equity_now)
         kelly_pct = kelly_risk_pct(
             closed,
@@ -236,9 +243,7 @@ def _direct_decisions(
                 if veto_gate == "drawdown" and isinstance(
                     sizing.veto.observed, (int, float)
                 ):
-                    cooldown_until = ts + timedelta(
-                        hours=float(cfg.get("coolingOffHours", 24))
-                    )
+                    cooldown_until = drawdown_cooldown_until(ts, cfg)
         flatten = should_flatten(ts, flat_time=FLAT_TIME)
 
         event = None

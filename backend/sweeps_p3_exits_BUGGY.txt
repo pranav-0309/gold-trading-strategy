@@ -1,0 +1,27 @@
+Exit sweep · XAUUSD-VIP · 2024-02-20..2026-10-08 · equity 100,000 · 9 variants (ofat)
+
+variant                                n      win       netPnl expectancy    maxDD medWinR  medMFE meanMFE    >=0.5R    >=1.0R
+------------------------------------------------------------------------------------------------------------------------------
+be=None pt=None trail=off rr=2      1225    37.3%       22,069       18.0   16.64%    1.95    0.59    0.71     54.9%     27.5%
+be=0.5R pt=None trail=off rr=2      1796     8.5%       -9,620       -5.4   10.30%    1.96    0.24    0.26      0.9%      0.0%
+be=1.0R pt=None trail=off rr=2      1396    23.9%       -8,970       -6.4   14.31%    1.95    0.36    0.44     38.3%      0.0%
+be=None pt=0.5@1R trail=off rr=2    1225    37.2%       67,304       54.9   10.17%    1.45    0.58    0.71     54.5%     27.3%
+be=None pt=None trail=off rr=1      1606    53.6%       -7,464       -4.6   19.09%    0.95    0.37    0.44     37.6%      0.9%
+be=None pt=None trail=off rr=1.5    1345    43.4%       11,898        8.8   12.60%    1.45    0.47    0.59     48.2%     18.0%
+be=None pt=None trail=on rr=2       1432    33.6%      -12,670       -8.8   17.35%    1.33    0.36    0.43     37.6%      0.0%
+be=None pt=None trail=off rr=2 ts=16  1029    39.8%      111,435      108.3   13.30%    1.94    0.55    0.71     52.0%     26.1%
+be=1.0R pt=0.5@1R trail=off rr=2 ts=16  1219    43.7%       -4,771       -3.9   11.33%    1.26    0.41    0.52     41.8%      5.1%
+
+variant                              method   oosMean   oosStd     oosP5    PBO    DSR
+--------------------------------------------------------------------------------------
+be=None pt=None trail=off rr=2         cpcv    22.279   41.844   -37.152  0.044  0.543
+be=0.5R pt=None trail=off rr=2         cpcv  -108.631   22.730  -143.130  0.044  0.000
+be=1.0R pt=None trail=off rr=2         cpcv   -17.481   29.347   -65.612  0.044  0.008
+be=None pt=0.5@1R trail=off rr=2       cpcv    14.045   29.651   -27.971  0.044  0.438
+be=None pt=None trail=off rr=1         cpcv     4.604   26.856   -28.457  0.044  0.191
+be=None pt=None trail=off rr=1.5       cpcv     9.542   29.358   -28.605  0.044  0.278
+be=None pt=None trail=on rr=2          cpcv   -41.719   27.123   -78.633  0.044  0.000
+be=None pt=None trail=off rr=2 ts=16     cpcv    37.547   40.537   -20.080  0.044  0.638
+be=1.0R pt=0.5@1R trail=off rr=2 ts=16     cpcv   -42.326   27.817   -88.108  0.044  0.000
+
+Best OOS mean R: be=None pt=None trail=off rr=2 ts=16 (oosMean 37.547R, oosP5 -20.080R, DSR 0.638, PBO 0.044; peak-expectancy 108.3 USD/trade, net 111,435)

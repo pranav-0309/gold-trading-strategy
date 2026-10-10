@@ -1,5 +1,14 @@
 """Deterministic strategy-method decision cores (P2-2): fixed fusion + threshold.
 
+Phase 6 (roadmap 6.4): this module is the **rule of record** for every kept LLM
+decision path. Any LLM seat (the trader) is veto-only/filter-only: it can never
+initiate a trade, set direction, or produce entry/SL/TP/lots — those come from
+the code below. If the written rule and an LLM's prose ever disagree, THIS FILE
+WINS. The shipped live default is ``detector_only`` (deterministic, no LLM);
+``multi_agent`` is the LEGACY LLM decider — selectable but non-default, and its
+LLM-chosen direction must be validated against the detector bias before it could
+ever be trusted as a decider. Do not silently re-enable it.
+
 This module owns the *pure, replayable* decision rules for the non-LLM and
 veto-only strategy methods, so ``graph.py`` and the backtest engine call the
 **same** rule instead of re-implementing it. It is deliberately import-light
@@ -8,7 +17,9 @@ scheduler can reach the forecaster threshold without pulling the graph.
 
 ``fixed_fusion`` (Method D)
 ---------------------------
-The LLM trader may only *veto*, never initiate. The decision core is:
+The LLM trader may only *veto*, never initiate — the veto/filter semantics
+below apply to the LLM-bearing methods (``multi_agent``/``fixed_fusion``); under
+``detector_only`` no trader LLM runs at all. The decision core is:
 
 1. The detector-bias direction (``bias``) is the only direction a trade may
    take. A neutral/unavailable detector bias cannot trade
@@ -145,6 +156,9 @@ def fuse_votes(
     min_agreement: int = FIXED_FUSION_MIN_AGREEMENT,
 ) -> FusedDecision:
     """Apply the deterministic ``fixed_fusion`` rule to raw votes (pure).
+
+    Rule of record (Phase 6, 6.4): this function — not any LLM prompt — defines
+    when a fused trade happens. The LLM trader may only veto.
 
     ``bias`` is the detector-bias *direction* (``long``/``short``/``neutral``).
     ``technical_vote``/``macro_vote`` are ``long``/``short``/``neutral``;

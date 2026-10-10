@@ -13,6 +13,7 @@ harness ``test_backtest_wiring.py`` uses.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -77,7 +78,9 @@ def _cfg(**overrides: Any) -> dict[str, Any]:
 def _stub_long_from(monkeypatch: pytest.MonkeyPatch, start: int, atr: float = 2.0) -> None:
     """Long setup at every bar's close once the bar time reaches ``start``."""
 
-    def _fake(h4: Any, h1: Any, m15: Any, sparams: Any = None) -> DetectorResult:
+    def _fake(
+        h4: Any, h1: Any, m15: Any, sparams: Any = None, *, event_windows: Any = ()
+    ) -> DetectorResult:
         price = float(m15[-1].close)
         if m15[-1].time < start:
             return DetectorResult(bias="long", setup=None, reasons=(), atr=atr)
@@ -168,6 +171,221 @@ def test_partial_requires_both_fields() -> None:
         StrategyParams(partial_tp_fraction=0.5)
     with pytest.raises(ValueError, match="partial_tp_at_r"):
         StrategyParams(partial_tp_fraction=0.5, partial_tp_at_r=0.0)
+
+
+def test_time_stop_default_none_and_validation() -> None:
+    assert StrategyParams().time_stop_bars is None
+    assert StrategyParams(time_stop_bars=16).time_stop_bars == 16
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="time_stop_bars"):
+            StrategyParams(time_stop_bars=bad)
+
+
+def test_time_stop_closes_at_bar_close_after_n_bars() -> None:
+    """A position open for N closed bars with no SL/TP hit is closed at the close."""
+    pos = SimPosition(
+        direction="long",
+        lots=1.0,
+        entry=2000.0,
+        sl=1997.0,
+        tp=2006.0,
+        entry_atr=2.0,
+        risk_distance=3.0,
+        excursion=2000.0,
+    )
+    bar = _bar(WED_12H + 900, 2000.0, 2002.0, 1999.0, 2001.0)
+    # bars_held=0, N=1 -> this bar (the first) times out at its close.
+    first = roll_sim_position(
+        pos,
+        bar,
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=1,
+    )
+    assert first.event == "time"
+    assert first.position is None
+    assert first.exit_mid == bar.close
+    # N=3: the first two bars stay open, the third times out.
+    held = replace(pos, bars_held=2)
+    third = roll_sim_position(
+        held,
+        bar,
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=3,
+    )
+    assert third.event == "time"
+    # No time stop -> the same bar stays open.
+    off = roll_sim_position(
+        pos,
+        bar,
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=None,
+    )
+    assert off.event is None and off.position is not None
+
+
+def test_time_stop_does_not_override_sl_or_tp() -> None:
+    """A stop or target on the timeout bar books that exit, not the time exit."""
+    pos = SimPosition(
+        direction="long",
+        lots=1.0,
+        entry=2000.0,
+        sl=1997.0,
+        tp=2006.0,
+        entry_atr=2.0,
+        risk_distance=3.0,
+        excursion=2000.0,
+    )
+    stop_bar = _bar(WED_12H + 900, 2000.0, 2001.0, 1996.0, 1998.0)
+    hit_stop = roll_sim_position(
+        pos,
+        stop_bar,
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=1,
+    )
+    assert hit_stop.event == "sl"
+    tp_bar = _bar(WED_12H + 900, 2000.0, 2006.5, 1999.0, 2005.0)
+    hit_tp = roll_sim_position(
+        pos,
+        tp_bar,
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=1,
+    )
+    assert hit_tp.event == "tp"
+
+
+def test_runner_replay_books_time_stop_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_simulate`` must close on the strategy's ``"time"`` event (roadmap 3.3).
+
+    Regression for the P0 where the runner's replay only treated ``sl``/``tp``/
+    ``flatten-close`` as closes: a time-stopped position never cleared, so the
+    following real entry was dropped and its close booked against the phantom
+    position — silently corrupting every time-stop variant's persisted trades.
+    """
+    _stub_long_from(monkeypatch, WED_12H)
+    # Open at WED_12H; a flat bar, then two more flat bars (no SL/TP), with
+    # time_stop_bars=3 so the third closed bar times the position out at close.
+    path = _lead_in(WED_12H) + [
+        _bar(WED_12H, 2000.0, 2001.0, 1999.5, 2000.0),
+        _bar(WED_12H + 900, 2000.0, 2000.5, 1999.5, 2000.0),
+        _bar(WED_12H + 1800, 2000.0, 2000.5, 1999.5, 2000.0),
+        _bar(WED_12H + 2700, 2000.0, 2000.5, 1999.5, 2000.0),
+    ]
+    sparams = StrategyParams(time_stop_bars=3)
+    decisions = _run_strategy(path, _cfg(), sparams=sparams)
+    assert any(d.sim_event == "time" for d in decisions)
+    trades, _ = _simulate(decisions, path, sparams, _cfg(), CostConfig(), EQUITY, _spec())
+    # The one position closes exactly once (time stop), nothing is dropped.
+    assert len(trades) == 1
+    assert trades[0]["closedAt"] == (WED_12H + 2700) * 1000
+    # Flat path: exit at the timeout bar's close, ~zero P&L before costs.
+    assert trades[0]["exit"] == pytest.approx(2000.0, abs=1.0)
+
+
+def test_runner_replay_partial_and_time_stop_same_bar() -> None:
+    """A partial leg + a time stop on the same bar bank once, remainder once.
+
+    Parity guard for the same class as :func:`test_runner_replay_books_time_stop_close`:
+    when ``roll_sim_position`` returns ``event="time"`` carrying a scaled-out leg,
+    the replay must bank the partial exactly once and close only the remainder.
+    """
+    # Long 1.0 lot at 2000, SL 1997 (1R = 3.0), TP far away at 2012. A bar whose
+    # high reaches entry+1R (2003) but stays under TP, and with one closed bar
+    # already held, times out with a half-scale at 1R.
+    pos = SimPosition(
+        direction="long",
+        lots=1.0,
+        entry=2000.0,
+        sl=1997.0,
+        tp=2012.0,
+        entry_atr=2.0,
+        risk_distance=3.0,
+        excursion=2000.0,
+        bars_held=0,
+    )
+    bar = _bar(WED_12H + 900, 2000.0, 2003.5, 1999.0, 2002.0)
+    rolled = roll_sim_position(
+        pos,
+        bar,
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        partial_tp_fraction=0.5,
+        partial_tp_at_r=1.0,
+        time_stop_bars=1,
+    )
+    assert rolled.event == "time"
+    assert rolled.position is None
+    assert rolled.partial_lots == pytest.approx(0.5)
+    assert rolled.exit_mid == bar.close
+
+    # Replay it through the runner's decision path and check the money exactly.
+    decision = DecisionRecord(
+        bar_time=bar.time,
+        bias="long",
+        reasons=(),
+        setup_direction=None,
+        lots=0.0,
+        veto_gate=None,
+        flatten=False,
+        sim_event="time",
+        sim_open=False,
+        trailing_sl=None,
+        exit_mid=bar.close,
+        partial_lots=0.5,
+        partial_exit_mid=2003.0,
+        kelly_pct=None,
+    )
+    open_bar = _bar(WED_12H, 2000.0, 2000.5, 1999.5, 2000.0)
+    open_decision = DecisionRecord(
+        bar_time=open_bar.time,
+        bias="long",
+        reasons=(),
+        setup_direction="long",
+        lots=1.0,
+        veto_gate=None,
+        flatten=False,
+        sim_event="opened",
+        sim_open=True,
+        trailing_sl=1997.0,
+        exit_mid=None,
+        partial_lots=0.0,
+        partial_exit_mid=None,
+        kelly_pct=None,
+    )
+    path = [open_bar, bar]
+    trades, _ = _simulate(
+        [open_decision, decision],
+        path,
+        StrategyParams(partial_tp_fraction=0.5, partial_tp_at_r=1.0, time_stop_bars=1),
+        _cfg(),
+        CostConfig(),
+        EQUITY,
+        _spec(),
+    )
+    assert len(trades) == 1
+    costs = CostConfig()
+    # Half scaled at 1R, half at the bar close; entry commission once, exit once
+    # per leg (the partial pays its own, the remainder pays one).
+    partial = sim_close_pnl("long", 0.5, 2000.0, 2003.0, costs, _spec(), commission_sides=1.0)
+    remainder = sim_close_pnl("long", 0.5, 2000.0, 2002.0, costs, _spec())
+    assert trades[0]["pnl"] == pytest.approx(partial + remainder)
+
 
 
 # ---------------------------------------------------------------------------

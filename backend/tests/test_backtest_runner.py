@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from app.backtest.costs import CostConfig
+from app.backtest.costs import DEFAULT_SPREAD_USD, CostConfig
 from app.backtest.repository import BacktestRunRepository
 from app.backtest.runner import (
     BacktestNotFoundError,
@@ -220,9 +220,9 @@ async def test_happy_path_complete_with_trades_and_provenance(test_db: MongoData
 # ---------------------------------------------------------------------------
 
 
-def test_backtest_params_method_defaults_to_multi_agent() -> None:
-    assert _params().method == "multi_agent"
-    assert _params(method="detector_only").method == "detector_only"
+def test_backtest_params_method_defaults_to_detector_only() -> None:
+    assert _params().method == "detector_only"
+    assert _params(method="multi_agent").method == "multi_agent"
 
 
 async def test_run_doc_and_provenance_carry_default_method(test_db: MongoDatabase) -> None:
@@ -232,10 +232,10 @@ async def test_run_doc_and_provenance_carry_default_method(test_db: MongoDatabas
     run_id = await runner.start(_params(), risk_overrides={"maxPositionPct": 1000.0})
     run = await runner.wait_for(run_id, timeout_s=120.0)
     assert run["status"] == "complete"
-    assert run["params"]["method"] == "multi_agent"
+    assert run["params"]["method"] == "detector_only"
     stored = await BacktestRunRepository(test_db).get(run_id)
     assert stored is not None
-    assert stored.provenance["method"] == "multi_agent"
+    assert stored.provenance["method"] == "detector_only"
 
 
 async def test_forecaster_only_without_stream_is_rejected_clearly(
@@ -280,7 +280,7 @@ async def test_detector_only_matches_default_trade_count_on_same_fixture(
     assert stored is not None
     assert stored.provenance["method"] == "detector_only"
     assert stored.params["method"] == "detector_only"
-    assert stored.costs["spreadUsd"] == 0.35
+    assert stored.costs["spreadUsd"] == DEFAULT_SPREAD_USD
     assert stored.blockedWindows == []
 
 

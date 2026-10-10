@@ -3,7 +3,10 @@
 Each backtest/seed run must fetch extra bars before ``start_s`` so the
 EMA/RSI/ATR/level detectors are already stable at the first evaluated bar:
 
-* ``H4`` needs ``ema_slow + 1`` bars (slow EMA dominates the trend filter).
+* ``H4`` needs ``max(ema_slow + 1, regime's ``_h4_sufficient`` floor)`` bars:
+  the slow EMA dominates the trend filter, while the Phase 2 regime gate needs
+  its own floor (ADX + both EMAs + ATR + range width, each requiring
+  ``period + trend_confirm_bars - 1``).
 * ``H1`` needs ``level_lookback`` bars (swing-high/low + round-number scan).
 * ``M15`` needs ``max(rsi_period, atr_period) + 1`` bars (Wilder RSI + ATR seed).
 
@@ -15,16 +18,41 @@ Saturday/Sunday contribute no bars.
 from __future__ import annotations
 
 from app.strategy.params import StrategyParams
+from app.strategy.regime import RegimeParams
 from app.timeframes import TIMEFRAME_SECONDS
 
 #: Extra wall-clock slack covering a long weekend plus margin (4 days).
 WEEKEND_SLACK_SECONDS = 4 * 86400
 
 _DEFAULT_PARAMS = StrategyParams()
+_DEFAULT_REGIME = RegimeParams()
+
+
+def _h4_warmup(ema_slow: int, regime: RegimeParams) -> int:
+    """H4 warm-up: the slow EMA, or regime's ``_h4_sufficient`` floor.
+
+    The regime classifier needs ``max(2*adx_period, ema_slow, atr_period,
+    range_width_bars - trend_confirm_bars + 1) + trend_confirm_bars - 1`` bars
+    (its ``_h4_sufficient``); the detector still needs ``ema_slow + 1`` for the
+    bias. Take the larger, so the first evaluated bar always clears regime.
+    """
+    confirm = regime.trend_confirm_bars
+    sufficient = (
+        max(
+            2 * regime.adx_period,
+            regime.ema_slow,
+            regime.atr_period,
+            regime.range_width_bars - confirm + 1,
+        )
+        + confirm
+        - 1
+    )
+    return max(ema_slow + 1, sufficient)
+
 
 #: Warm-up bars per timeframe derived from the default ``StrategyParams``.
 WARMUP_BARS: dict[str, int] = {
-    "H4": _DEFAULT_PARAMS.ema_slow + 1,
+    "H4": _h4_warmup(_DEFAULT_PARAMS.ema_slow, _DEFAULT_REGIME),
     "H1": _DEFAULT_PARAMS.level_lookback,
     "M15": max(_DEFAULT_PARAMS.rsi_period, _DEFAULT_PARAMS.atr_period) + 1,
 }
@@ -33,7 +61,7 @@ WARMUP_BARS: dict[str, int] = {
 def _warmup_bars_for(params: StrategyParams) -> dict[str, int]:
     """Return warm-up bars per timeframe derived from ``params``."""
     return {
-        "H4": params.ema_slow + 1,
+        "H4": _h4_warmup(params.ema_slow, _DEFAULT_REGIME),
         "H1": params.level_lookback,
         "M15": max(params.rsi_period, params.atr_period) + 1,
     }

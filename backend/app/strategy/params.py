@@ -91,6 +91,10 @@ class StrategyParams:
     break_even_at_r: float | None = None
     partial_tp_fraction: float | None = None
     partial_tp_at_r: float | None = None
+    #: Time stop (roadmap 3.3): close a still-open position after this many M15
+    #: bars at the bar close. ``None`` = no time stop (current behaviour, so the
+    #: parity invariant holds unless a sweep explicitly opts in).
+    time_stop_bars: int | None = None
     #: Exhaustion / reversal filters (post-mortem RC-1, remediation F6 / F8).
     #: Every knob defaults to its "off" value (``None`` / ``False``), so the
     #: detector output is byte-identical to the pre-F6 behaviour unless a sweep
@@ -139,6 +143,43 @@ class StrategyParams:
     allow_longs: bool = True
     blocked_hours_utc: tuple[int, ...] = ()
     session_rsi_bands: tuple[SessionRsiBand, ...] = ()
+    #: Causal regime gate (Phase 2, target-architecture §1.2; roadmap 2.2).
+    #: When ``False`` (the default) the detector never classifies a regime, so
+    #: its output is byte-identical to the pre-Phase-2 behaviour and the
+    #: live/backtest parity baseline is preserved; a CPCV sweep flips it later.
+    #: When ``True`` the detector classifies the regime (via
+    #: :func:`app.strategy.regime.classify_regime`, reusing ``RegimeParams()``
+    #: defaults — no knobs are duplicated here) on the closed-bar window and:
+    #:
+    #: * a ``range`` regime blocks a trend/breakout entry with reason
+    #:   ``regime-range``;
+    #: * a ``high_vol_event`` regime blocks *all* new entries with reason
+    #:   ``regime-event``.
+    #:
+    #: The trade-off: the gate suppresses entries the detector would otherwise
+    #: take (fewer, possibly higher-quality trades) at the cost of missing real
+    #: trend starts that chop-like early bars mislabel. Because the gate lives
+    #: in the pure detector and reads only ``(h4, h1, m15, now_s)``, backtest
+    #: and live classify identically for the same bars — parity holds by
+    #: construction.
+    regime_gate_enabled: bool = False
+    #: Optional counter-trend / structure-break path (Phase 2, target-architecture
+    #: §1.3; roadmap 2.5). When ``False`` (the default) a counter-bias
+    #: confirmation still reports ``wrong-bias`` exactly as before, so the output
+    #: is byte-identical to the pre-Phase-2 detector and the live/backtest parity
+    #: baseline holds. When ``True`` a bar that is counter to the H4 bias may
+    #: still fire **if** it also prints a recent M15 structure break against that
+    #: bias (a failed-high for a counter-short, a failed-low for a counter-long)
+    #: while the level gate is already satisfied; it then emits a setup with
+    #: direction opposite to ``bias`` and reason ``counter-trend-structure``.
+    #:
+    #: Minimal defensible reading of §1.3: the doc's full gate (``regime == range
+    #: OR (trend AND exhaustion)`` plus a >=X×ATR distance and a tighter stop)
+    #: needs the regime classifier, the exhaustion knobs and an SL override the
+    #: pure detector does not own, so only the structure-break + level-touch core
+    #: is wired here. Validate under CPCV before shipping (the knob is validated
+    #: separately; the defaults stay off).
+    counter_trend_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not self.version:
@@ -199,6 +240,8 @@ class StrategyParams:
                 raise ValueError(
                     f"partial_tp_at_r must be > 0 when set, got {self.partial_tp_at_r}"
                 )
+        if self.time_stop_bars is not None and self.time_stop_bars < 1:
+            raise ValueError(f"time_stop_bars must be >= 1 when set, got {self.time_stop_bars}")
         for name in (
             "require_new_low_bars",
             "require_new_high_bars",

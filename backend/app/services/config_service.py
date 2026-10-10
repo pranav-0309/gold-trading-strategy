@@ -13,6 +13,8 @@ record of every accepted save rather than a filtered one.
 """
 
 import logging
+from dataclasses import asdict, fields
+from typing import Any
 from uuid import uuid4
 
 from app.db.models import (
@@ -24,6 +26,7 @@ from app.db.models import (
 )
 from app.db.repositories import ConfigRepository, ConfigVersionRepository
 from app.logging_setup import log_extra
+from app.strategy.params import StrategyParams
 from app.timeutil import now_utc, utc_to_epoch_ms
 
 logger = logging.getLogger(__name__)
@@ -45,6 +48,56 @@ def _diff_value(value: object) -> str | int | bool:
     return str(value)
 
 
+#: Singleton ``_id`` of the StrategyParams document in the ``config`` collection.
+STRATEGY_PARAMS_ID = "strategy_params"
+
+
+def _strategy_params_from_doc(doc: dict[str, Any]) -> StrategyParams:
+    """Build ``StrategyParams`` from a stored document, dropping unknown keys.
+
+    Tolerant by design: a document stored by a newer/older schema revision may
+    carry fields the current dataclass does not define; ``getattr`` skips them
+    instead of crashing boot.
+    """
+    names = {f.name for f in fields(StrategyParams)}
+    filtered = {
+        key: value for key, value in doc.items() if key in names and not key.startswith("_")
+    }
+    try:
+        return StrategyParams(**filtered)
+    except (TypeError, ValueError):
+        return StrategyParams()
+
+
+def _strategy_params_to_doc(params: StrategyParams) -> dict[str, Any]:
+    """Serialize ``StrategyParams`` (nested tuples/dataclasses incl.) to plain dict."""
+    dumped = asdict(params)
+    return {key: dumped[key] for key in [f.name for f in fields(StrategyParams)]}
+
+
+class StrategyParamsRepository:
+    """The ``config`` singleton holding the live :class:`StrategyParams` doc."""
+
+    def __init__(self, collection: Any) -> None:
+        self._collection = collection
+
+    async def get(self) -> StrategyParams | None:
+        try:
+            document = await self._collection.find_one({"_id": STRATEGY_PARAMS_ID})
+        except Exception:
+            return None
+        if document is None:
+            return None
+        return _strategy_params_from_doc(dict(document))
+
+    async def save(self, params: StrategyParams) -> None:
+        await self._collection.update_one(
+            {"_id": STRATEGY_PARAMS_ID},
+            {"$set": _strategy_params_to_doc(params)},
+            upsert=True,
+        )
+
+
 class ConfigService:
     """Owns the current risk config and its change history."""
 
@@ -52,9 +105,15 @@ class ConfigService:
         self,
         config_repo: ConfigRepository,
         version_repo: ConfigVersionRepository,
+        strategy_params_repo: StrategyParamsRepository | None = None,
     ) -> None:
         self._config_repo = config_repo
         self._version_repo = version_repo
+        #: The single persisted StrategyParams doc (``config`` collection,
+        #: ``_id="strategy_params"``) — the ONE source of truth for atr_period
+        #: after Phase 0 0.2 removed ``RiskConfig.atrPeriod``. Optional: when
+        #: the caller does not wire one, params resolve to defaults.
+        self._strategy_params_repo = strategy_params_repo
 
     async def get(self) -> RiskConfig:
         """Return the stored config, seeding and persisting defaults on first run."""
@@ -64,6 +123,20 @@ class ConfigService:
         await self._config_repo.save_current(DEFAULT_RISK_CONFIG)
         logger.info("Seeded default risk config")
         return DEFAULT_RISK_CONFIG
+
+    async def get_strategy_params(self) -> StrategyParams:
+        """Return the persisted live StrategyParams, or defaults when absent/unreadable.
+
+        Defensive: a missing repo or a Mongo read failure degrades to
+        ``StrategyParams()`` so boot never crashes on a config read.
+        """
+        try:
+            repo = getattr(self, "_strategy_params_repo", None)
+            if repo is None:
+                return StrategyParams()
+            return await repo.get() or StrategyParams()
+        except Exception:  # pragma: no cover - defensive
+            return StrategyParams()
 
     async def save(self, cfg: RiskConfig, reason: str) -> ConfigVersion:
         """Persist ``cfg``, append an audit entry, and return the contract version.
@@ -121,4 +194,9 @@ class ConfigService:
         return diffs
 
 
-__all__ = ["ConfigService"]
+__all__ = [
+    "STRATEGY_PARAMS_ID",
+    "ConfigService",
+    "StrategyParamsRepository",
+    "_strategy_params_from_doc",
+]

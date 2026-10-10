@@ -10,6 +10,7 @@ import { StaggerIn } from '@/components/audit/StaggerIn'
 import { ParamsForm } from '@/components/backtest/ParamsForm'
 import { RunProgress } from '@/components/backtest/RunProgress'
 import { StatsPanel } from '@/components/backtest/StatsPanel'
+import { HoldoutPanel } from '@/components/backtest/HoldoutPanel'
 import { TradeList } from '@/components/backtest/TradeList'
 import { RunHistory } from '@/components/backtest/RunHistory'
 import { EquityChart } from '@/components/charts/EquityChart'
@@ -35,7 +36,7 @@ const DEFAULT_PARAMS: BacktestParams = {
   trailingStop: DEFAULT_RISK_CONFIG.trailingStopEnabled,
   dateFrom: isoDaysAgo(75),
   dateTo: isoDaysAgo(3),
-  atrPeriod: DEFAULT_RISK_CONFIG.atrPeriod,
+  atrPeriod: 14,
   autoBackfill: true,
   method: 'multi_agent',
 }
@@ -227,6 +228,8 @@ export default function BacktestView() {
                     : undefined
                 }
               />
+
+              <HoldoutPanel provenance={completed.run.provenance} />
 
               <Card data-view-chart>
                 <CardContent className="flex flex-col gap-2">

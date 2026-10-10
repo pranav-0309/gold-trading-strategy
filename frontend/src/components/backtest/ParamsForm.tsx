@@ -54,7 +54,7 @@ const PRESETS: Preset[] = [
       biasTimeframe: 'H4',
       entryTimeframe: 'M15',
       trailingStop: DEFAULT_RISK_CONFIG.trailingStopEnabled,
-      atrPeriod: DEFAULT_RISK_CONFIG.atrPeriod,
+      atrPeriod: 14,
     }),
   },
   {

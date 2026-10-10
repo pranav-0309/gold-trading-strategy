@@ -155,6 +155,7 @@ SKIP_REASONS: frozenset[str] = frozenset(
         "position-cap",
         "setup-duplicate",
         "tickets-unavailable",
+        "same-direction",
     }
 )
 
@@ -170,6 +171,7 @@ class DetectorFn(Protocol):
         params: StrategyParams,
         *,
         m15_forming: bool = ...,
+        event_windows: Sequence[tuple[int, int]] = ...,
     ) -> DetectorResult:
         """Evaluate one aligned (H4, H1, M15) window of closed bars."""
         ...
@@ -205,11 +207,14 @@ class PipelineRunner(Protocol):
 TradeFn = Callable[[OrderProposal, float], Awaitable[OrderOutcome]]
 
 #: Resolves the active strategy method for the next setup (P2-1). Production
-#: reads the per-setup risk config; the default is the legacy ``multi_agent``.
+#: reads the per-setup risk config; the default is the shipped ``detector_only``
+#: (deterministic — the detector owns direction/entry/stop, no LLM decider). The
+#: legacy ``multi_agent`` LLM path stays selectable but is NOT the default.
 MethodFn = Callable[[], str]
 
-#: Default strategy method when no ``method_fn`` is wired (legacy baseline).
-DEFAULT_STRATEGY_METHOD = "multi_agent"
+#: Default strategy method when no ``method_fn`` is wired. ``detector_only`` is
+#: the shipped live default (roadmap §1.5): deterministic, no LLM call.
+DEFAULT_STRATEGY_METHOD = "detector_only"
 
 #: Lots ceiling carried by a ``detector_only`` proposal. The detector supplies
 #: the direction/entry/stop; the order path re-sizes from the live snapshot and
@@ -308,8 +313,14 @@ class SchedulerConfig:
     parity_halt_after: int = 3
     #: Maximum concurrent open tickets allowed before entries are gated. The
     #: live loop is single-symbol, so ``active_tickets`` is effectively a global
-    #: cap (see :meth:`LiveScheduler._precheck`).
+    #: cap (see :meth:`LiveScheduler._precheck`). Wired explicitly (=1) in
+    #: ``main.py`` (Phase 0 0.1).
     max_open_positions: int = 1
+    #: Refuse a new entry while any *same-direction* position is open, even
+    #: below the global cap (Phase 0 0.1: backtest holds one position at a
+    #: time, so this is the live↔backtest concurrency-parity rule — the
+    #: single-symbol loop has exactly one direction to check).
+    refuse_same_direction: bool = True
     symbol: str = "XAUUSD-VIP"
     session: str = "live"
     friday_cutoff: str = "21:30"
@@ -459,6 +470,13 @@ def _is_busy_error(exc: BaseException) -> bool:
 def _is_number(value: Any) -> TypeGuard[int | float]:
     """True for real numerics (bools excluded — ``isinstance(True, int)``)."""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _ticket_strs(
+    active_tickets: Sequence[str | tuple[str, str | None]],
+) -> tuple[str, ...]:
+    """Plain ticket strings for persistence (a tuple entry's ticket is [0])."""
+    return tuple(t[0] if isinstance(t, tuple) else t for t in active_tickets)
 
 
 def build_order_proposal(
@@ -800,7 +818,10 @@ class LiveScheduler:
             await self._sleep(self._config.poll_interval_s)
 
     async def run_cycle(
-        self, *, active_tickets: Sequence[str] = (), tickets_unavailable: bool = False
+        self,
+        *,
+        active_tickets: Sequence[str | tuple[str, str | None]] = (),
+        tickets_unavailable: bool = False
     ) -> CycleReport:
         """Run one fixed-order cycle: heartbeat → poll → lifecycle → scan → fold.
 
@@ -819,7 +840,7 @@ class LiveScheduler:
         now = self._now_fn()
         stamp_ms = utc_to_epoch_ms(now)
         self._last_heartbeat_ms = stamp_ms
-        tickets = tuple(active_tickets)
+        tickets = _ticket_strs(active_tickets)
 
         # Step 1 — heartbeat stamp (the watchdog's stall signal).
         await self._marker.heartbeat(
@@ -954,7 +975,7 @@ class LiveScheduler:
                 stamp_ms=stamp_ms,
                 trigger_bar=latest,
                 paused=paused,
-                active_tickets=tickets,
+                active_tickets=active_tickets,
                 tickets_unavailable=tickets_unavailable,
                 blocked_windows=blocked_windows,
             )
@@ -1040,7 +1061,7 @@ class LiveScheduler:
         stamp_ms: int,
         trigger_bar: Bar,
         paused: bool,
-        active_tickets: Sequence[str] = (),
+        active_tickets: Sequence[str | tuple[str, str | None]] = (),
         tickets_unavailable: bool = False,
         blocked_windows: Sequence[BlockedWindow] = (),
     ) -> DecisionRecord | None:
@@ -1060,7 +1081,14 @@ class LiveScheduler:
         m15_window = list(self._windows["M15"])
         try:
             result = self._detector(
-                h4_window, h1_window, m15_window, self._params, m15_forming=False
+                h4_window,
+                h1_window,
+                m15_window,
+                self._params,
+                m15_forming=False,
+                event_windows=tuple(
+                    (int(w.start.timestamp()), int(w.end.timestamp())) for w in blocked_windows
+                ),
             )
         except Exception as exc:
             logger.warning(
@@ -1085,7 +1113,8 @@ class LiveScheduler:
 
         # Step 5 — cheap pre-checks before LLM spend (fixed order, first trip
         # wins). Still precedes any pipeline/LLM spend; skips now carry the
-        # setup id since the detector already identified the setup.
+        # setup id since the detector already identified the setup. The
+        # setup's direction feeds the same-direction refusal (Phase 0 0.1).
         setup = result.setup
         precheck = self._precheck(
             now=now,
@@ -1093,6 +1122,7 @@ class LiveScheduler:
             windows=blocked_windows,
             active_tickets=active_tickets,
             tickets_unavailable=tickets_unavailable,
+            direction=setup.direction,
         )
         if precheck is not None:
             reason, gate, detail = precheck
@@ -1172,7 +1202,7 @@ class LiveScheduler:
         await self._marker.heartbeat(
             heartbeat_ms=stamp_ms,
             cycle=cycle,
-            active_tickets=tuple(active_tickets),
+            active_tickets=_ticket_strs(active_tickets),
             in_flight_setup_id=setup_id,
             in_flight_run_id=run_id,
         )
@@ -1222,7 +1252,7 @@ class LiveScheduler:
             await self._marker.heartbeat(
                 heartbeat_ms=refreshed_ms,
                 cycle=cycle,
-                active_tickets=tuple(active_tickets),
+                active_tickets=_ticket_strs(active_tickets),
                 in_flight_setup_id=None,
                 in_flight_run_id=None,
             )
@@ -1509,8 +1539,9 @@ class LiveScheduler:
         now: datetime,
         paused: bool,
         windows: Sequence[BlockedWindow],
-        active_tickets: Sequence[str] = (),
+        active_tickets: Sequence[str | tuple[str, str | None]] = (),
         tickets_unavailable: bool = False,
+        direction: Literal["long", "short"] | None = None,
     ) -> tuple[str, str | None, str | None] | None:
         """Return ``(reason, gate, detail)`` when entries must not proceed.
 
@@ -1518,14 +1549,22 @@ class LiveScheduler:
         (fail-closed: without a probe answer the loop must not spend) — never
         a task crash.
 
-        ``active_tickets`` is the lifecycle pass's full managed-ticket list.
-        The live loop is single-symbol, so ``len(active_tickets)`` is treated
-        as the total open-position count and gated against
+        ``active_tickets`` is the lifecycle pass's full managed-ticket list,
+        pairs of the form ``(ticket, direction)`` may be given as tuples so
+        the same-direction rule can see orientation; plain ``str`` tickets are
+        treated as direction-unknown (skip the directional rule for them). The
+        live loop is single-symbol, so the length is treated as the total
+        open-position count and gated against
         ``SchedulerConfig.max_open_positions`` (a global cap by design).
 
-        ``tickets_unavailable`` fails the cap **closed**: when the managed-ticket
-        read failed, the open set is unknown, so entries are skipped rather than
-        letting an unreadable list masquerade as "nothing open" (P0-4).
+        ``refuse_same_direction`` (Phase 0 0.1): when ``direction`` is given
+        and any active ticket carries the same direction, the entry is refused
+        with reason ``same-direction`` even below the global cap — the
+        backtest engine holds at most one position, so stacking is a live-only
+        divergence this rule removes. ``tickets_unavailable`` fails the cap
+        **closed**: when the managed-ticket read failed, the open set is
+        unknown, so entries are skipped rather than letting an unreadable list
+        masquerade as "nothing open" (P0-4).
         """
         if paused:
             return ("paused", "paused", "kill-switch engaged")
@@ -1539,6 +1578,15 @@ class LiveScheduler:
                 "position-cap",
                 "managed-ticket list unreadable; failing cap closed",
             )
+        if self._config.refuse_same_direction and direction is not None:
+            for entry in active_tickets:
+                ticket_direction = entry[1] if isinstance(entry, tuple) else None
+                if ticket_direction == direction:
+                    return (
+                        "same-direction",
+                        "same-direction",
+                        f"{len(active_tickets)} open, same-direction {direction} already open",
+                    )
         cap = self._config.max_open_positions
         if len(active_tickets) >= cap:
             return ("position-cap", "position-cap", f"{len(active_tickets)} open >= cap {cap}")

@@ -31,6 +31,8 @@ from app.db.collections import (
     CONFIG_ID,
     CONFIG_VERSIONS,
     LLM_USAGE,
+    PRIMARY_WEIGHTS,
+    PRIMARY_WEIGHTS_ID,
     RUNTIME_STATE,
     RUNTIME_STATE_ID,
     TICKS_OHLC,
@@ -40,6 +42,7 @@ from app.db.models import (
     ConfigVersionDoc,
     LlmUsageDoc,
     OhlcBarDoc,
+    PrimaryWeightsDoc,
     RiskConfig,
     RuntimeStateDoc,
     TickDoc,
@@ -303,6 +306,28 @@ class RuntimeStateRepository:
         )
 
 
+class PrimaryWeightsRepository:
+    """The ``primary_weights`` singleton holding the Phase-7 bandit state."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[PRIMARY_WEIGHTS]
+
+    async def get(self) -> PrimaryWeightsDoc:
+        """Return the stored state, or model defaults when the document is absent."""
+        document = await self._collection.find_one({"_id": PRIMARY_WEIGHTS_ID})
+        if document is None:
+            return PrimaryWeightsDoc()
+        return PrimaryWeightsDoc.model_validate(document)
+
+    async def save(self, doc: PrimaryWeightsDoc) -> None:
+        """Upsert ``doc`` as the singleton primary-weights document."""
+        await self._collection.update_one(
+            {"_id": PRIMARY_WEIGHTS_ID},
+            {"$set": doc.model_dump(by_alias=True)},
+            upsert=True,
+        )
+
+
 class LlmUsageRepository:
     """Appends to and reads the ``llm_usage`` AI cost audit log."""
 
@@ -451,6 +476,7 @@ __all__ = [
     "ConfigVersionRepository",
     "LlmUsageRepository",
     "OhlcRepository",
+    "PrimaryWeightsRepository",
     "RuntimeStateRepository",
     "TickRepository",
 ]

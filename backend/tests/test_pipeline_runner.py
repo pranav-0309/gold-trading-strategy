@@ -179,7 +179,12 @@ async def test_pipeline_stamps_method_onto_summary_and_provenance() -> None:
     assert stored["provenance"]["method"] == "fixed_fusion"
 
 
-async def test_pipeline_method_defaults_to_multi_agent() -> None:
+async def test_pipeline_method_falls_back_to_multi_agent_when_unset() -> None:
+    """P2-1: ``run_pipeline_for_setup``'s own fallback is the legacy baseline.
+
+    The live entrypoint always passes the resolved method explicitly; this
+    fallback only applies to a direct caller that omits it.
+    """
     harness = _harness()
     summary = await run_pipeline_for_setup(make_setup(), make_bar_bundle(), **harness)
     assert summary.method == "multi_agent"

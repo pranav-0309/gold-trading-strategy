@@ -24,7 +24,18 @@ Pipeline (fixed order, first applicable stage decides the reasons):
    (inclusive bounds) AND a rejection candle (``wick_fraction`` via
    :mod:`app.strategy.candles`). A bar confirming only the counter-bias
    direction reports ``wrong-bias``.
-4. Exhaustion/reversal gates (post-mortem RC-1, remediation F6), appended
+4. Counter-trend structure-break path (Phase 2, §1.3; roadmap 2.5), evaluated on
+   a counter-bias confirmation **before** the ``wrong-bias`` veto and inert
+   unless ``counter_trend_enabled`` is set. When on, a counter-bias bar that
+   would otherwise report ``wrong-bias`` may fire instead if the trend
+   direction's own extreme has stopped extending (``_no_new_extreme`` on the
+   bias side) — the §1.3 failed-low/failed-high structure break — and the fade
+   is not too close to the extreme when ``min_distance_from_extreme_atr`` is
+   set. It emits a setup whose ``direction`` is opposite to ``bias`` with reason
+   ``counter-trend-structure``. With the knob off this stage is skipped and the
+   output is byte-identical to the pre-Phase-2 detector.
+
+5. Exhaustion/reversal gates (post-mortem RC-1, remediation F6), appended
    after the existing bias/level checks and after the counter-bias veto, so a
    counter-trend bar still reports ``wrong-bias`` rather than hiding behind a
    trend-aligned gate. Each is inert unless its ``StrategyParams`` knob is set.
@@ -52,11 +63,26 @@ Pipeline (fixed order, first applicable stage decides the reasons):
    The gates apply **symmetrically** — the same rules run for the aligned
    direction whichever side the bias is on (mirroring ``wrong-bias``).
 
+6. Regime gate (Phase 2, target-architecture §1.2), the *last* gate before a
+   setup is emitted and inert unless ``regime_gate_enabled`` is set. It
+   classifies the causal regime on the same closed-bar window (with the
+   optional ``event_windows``): a ``range`` regime blocks a trend/breakout
+   entry (``regime-range``); a ``high_vol_event`` regime blocks every new entry
+   (``regime-event``). A ``range`` verdict whose ``detail`` is
+   ``insufficient-data`` is a too-short H4 window rather than genuine chop, so
+   it is INERT (the setup is still emitted, byte-identical to the knob-off
+   path); ``high_vol_event`` only ever arises from an event window or an ATR
+   spike, so it always blocks. Because it runs after the exhaustion gates, a
+   counter-trend bar still reports ``wrong-bias`` and the exhaustion reasons
+   still win. With the knob off the classifier is never called, so the output
+   is byte-identical to the pre-Phase-2 detector.
+
 Reason vocabulary: ``forming-bar``, ``insufficient-data``, ``neutral-bias``
 (plus ``ema-cross`` | ``ema-separation`` | ``price-vs-ema-fail``),
 ``no-level-touch``, ``long-disabled``, ``rsi-zone-fail``, ``no-rejection``,
 ``wrong-bias``, ``too-close-to-extreme``, ``no-new-extreme``,
-``structure-reversal``, ``setup-ok``.
+``structure-reversal``, ``regime-range``, ``regime-event``,
+``counter-trend-structure``, ``setup-ok``.
 
 Long-book / session knobs (post-mortem §4.4, remediation P3-3), all inert at
 their defaults:
@@ -74,12 +100,13 @@ strategy modules only. No MT5/Mongo/FastAPI/Backtrader imports.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from app.risk.session import session_for_timestamp
 from app.risk.types import BarSeries
-from app.strategy import candles, indicators, levels
+from app.strategy import candles, indicators, levels, regime
 from app.strategy.params import StrategyParams
 
 Bias = Literal["long", "short", "neutral"]
@@ -254,6 +281,25 @@ def _structure_reversal(
     )
 
 
+def _counter_trend_structure(
+    bias: Direction, m15: BarSeries, trigger_idx: int, params: StrategyParams
+) -> bool:
+    """True when the trend's own extreme has stopped extending (exhaustion confirmed).
+
+    ``bias`` is the trend side being faded; §1.3's "failed-low for longs /
+    failed-high for shorts" is the trend-direction exhaustion confirmation, so
+    this delegates to the existing failed-extreme rule ``_no_new_extreme`` on
+    ``bias``: a long bias is exhausted when its high stopped making new highs; a
+    short bias when its low stopped making new lows. Only meaningful when the
+    matching ``require_new_low_bars`` / ``require_new_high_bars`` window is set
+    (otherwise ``_no_new_extreme`` is inert and the counter-trend path never
+    fires). The §1.3 regime / ``>=X×ATR`` clauses are handled elsewhere: the
+    regime gate is a separate detector stage and the tighter stop is a risk-layer
+    concern the pure detector does not own.
+    """
+    return _no_new_extreme(bias, m15, trigger_idx, params)
+
+
 def evaluate(
     h4: BarSeries,
     h1: BarSeries,
@@ -261,8 +307,15 @@ def evaluate(
     params: StrategyParams | None = None,
     *,
     m15_forming: bool = False,
+    event_windows: Sequence[tuple[int, int]] = (),
 ) -> DetectorResult:
-    """Evaluate one aligned (H4, H1, M15) window; see the module docstring."""
+    """Evaluate one aligned (H4, H1, M15) window; see the module docstring.
+
+    ``event_windows`` are optional ``(start_s, end_s)`` UTC calendar-event
+    windows handed to the regime gate; the default ``()`` keeps every existing
+    caller (backtest, live) byte-identical. They only matter when
+    ``regime_gate_enabled`` is set.
+    """
     resolved = params if params is not None else StrategyParams()
     if m15_forming:
         return DetectorResult(bias="neutral", setup=None, reasons=("forming-bar",), atr=None)
@@ -306,6 +359,34 @@ def evaluate(
     else:
         aligned_ok, counter_ok = short_ok, long_ok
     if not aligned_ok and counter_ok:
+        # Optional counter-trend / structure-break path (Phase 2, §1.3; roadmap
+        # 2.5), placed BEFORE the ``wrong-bias`` gate as the plan requires.
+        # Inert unless ``counter_trend_enabled`` is set, so the default path
+        # returns ``wrong-bias`` byte-identically to the pre-Phase-2 detector.
+        if resolved.counter_trend_enabled:
+            trigger_idx = len(m15) - 1
+            counter_direction: Direction = "short" if bias == "long" else "long"
+            structure_break = _counter_trend_structure(bias, m15, trigger_idx, resolved)
+            # §1.3's ``>= X × ATR from the extreme`` clause: skip only when the
+            # distance gate (if set) says the fade is too close to the extreme.
+            far_enough = not _too_close_to_extreme(
+                counter_direction, m15, trigger_idx, atr_trigger, resolved
+            )
+            if structure_break and far_enough:
+                setup = Setup(
+                    direction=counter_direction,
+                    bias=bias,
+                    trigger_price=price,
+                    atr_at_trigger=atr_trigger,
+                    reasons=("counter-trend-structure",),
+                    touched_level=touched,
+                )
+                return DetectorResult(
+                    bias=bias,
+                    setup=setup,
+                    reasons=("counter-trend-structure",),
+                    atr=atr_trigger,
+                )
         return DetectorResult(bias=bias, setup=None, reasons=("wrong-bias",), atr=atr_trigger)
     if aligned_ok:
         trigger_idx = len(m15) - 1
@@ -324,6 +405,30 @@ def evaluate(
             return DetectorResult(
                 bias=bias, setup=None, reasons=("structure-reversal",), atr=atr_trigger
             )
+        # Regime gate (Phase 2): LAST gate before emitting a setup, so a
+        # counter-trend bar still reports ``wrong-bias`` and the exhaustion
+        # reasons stay the most specific. Inert unless the knob is set, so the
+        # default path never calls the classifier (byte-identical parity).
+        if resolved.regime_gate_enabled:
+            regime_result = regime.classify_regime(
+                h4, h1, m15, now_s=trigger.time, event_windows=event_windows
+            )
+            if regime_result.regime is regime.Regime.HIGH_VOL_EVENT:
+                return DetectorResult(
+                    bias=bias, setup=None, reasons=("regime-event",), atr=atr_trigger
+                )
+            # A RANGE carrying ``insufficient-data`` is a too-short H4 window,
+            # not chop: it must be INERT (fall through to emit the setup), so
+            # the knob-on path stays byte-identical to the knob-off path there.
+            # HIGH_VOL_EVENT never comes from insufficient data (event-window /
+            # atr-spike only), so its block stays unconditional.
+            if (
+                regime_result.regime is regime.Regime.RANGE
+                and regime_result.detail != "insufficient-data"
+            ):
+                return DetectorResult(
+                    bias=bias, setup=None, reasons=("regime-range",), atr=atr_trigger
+                )
         setup = Setup(
             direction=bias,
             bias=bias,

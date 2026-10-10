@@ -40,3 +40,37 @@ Facts verified live against the MT5 terminal. These feed Phase 3 (backtesting) a
 - A failed `mt5.login()` with placeholder credentials can leave the session unusable for subsequent calls; scripts now skip login when credentials are absent and use the terminal's already-logged-in account.
 - Server timestamps from the terminal are GMT+3 (re-verified 2026-09-22; earlier notes said GMT+4). `copy_rates`/`symbol_info_tick`/`history_deals_get` epochs are the **broker server clock, not UTC** and must be shifted by `MT5_SERVER_UTC_OFFSET_HOURS` (set to 3 in `.env`). The worker applies this shift on ingress so bars, ticks, deals, and the session/news windows all share true UTC.
 - `USDX.` (DXY) halts daily and publishes no M15 bars through the rollover while `XAUUSD-VIP` trades through. Routine closures are 8 bars, but longer closings run 9–12 bars and holiday eves reach 13 (measured 2026-09-24 across 2.7 y of stored history: 531 daily 8-bar closures, a handful of 6-bar jitter, and two 13-bar holiday-eve closures). Genuine multi-day DXY halts are 197–293 bars. The forecast window's `max_dxy_fill` budget is 24, which clears every benign closure with margin while still aborting a genuine multi-day halt.
+
+## Execution Costs (measured 2026-10-08)
+
+All numbers below come from the MT5 Python API against the live demo terminal (login 1147396, server `VTMarkets-Demo`, per the table above). Method per row in the "How" column; raw samples in the repo agent session, not committed.
+
+| Cost component | Value (USD) | How measured | Sample |
+|---|---|---|---|
+| Tick spread | **0.27** | `symbol_info_tick` median `ask − bid`, one sample/sec | 60 live ticks, 2026-10-08 09:25–09:27 UTC; min 0.27 / max 0.28 / p10 0.27 / p90 0.28; feed live (ticks < 120 s old) |
+| Deal slippage (close side) | **0.00** | `history_deals_get` + `history_orders_get` (45 d), per-deal: `|deal.price − order.price_open|` on OUT (close) legs | 15/15 matched pairs exactly at the broker stop price; 0 exceptions |
+| Deal slippage (entry side) | **not obtainable from MT5 history** (see below) | market-order IN deals carry `order.price_open = 0.0` — MT5 discards the requested price for filled market orders; `orders.py` estimated fills are pre-broker and must not be used (per its module provenance warning) | 17 IN deals in window, 0 with a usable requested price |
+| Commission | **0.00** / deal | `history_deals_get` deal `commission` field | 32 symbol deals, all 0.00 |
+| Swap | charged on legs held through rollover | deal `swap` field, OUT legs | 4.31 USD total across 16 closed legs (0.69 × 3, 2.24 × 1); 0 when closed before rollover |
+| Stops level | 20 points (0.20 USD) | `symbol_info().trade_stops_level` | read 2026-10-08 |
+| Min volume | 0.01 lots | `symbol_info().volume_min` / `trade_tick_value` defaults | broker fact (re-confirmed) |
+
+Fallback applied for the unmeasurable component: `DEFAULT_SLIPPAGE_USD = 0.0` in `backend/app/backtest/costs.py` — the measured close-side value used as the default, annotated as a lower bound. Re-measure entries before scaling size (an entry fill could slip worse than a broker-triggered close; typical demo risk is ≤ a few points, but it is **unmeasured here**, not proven zero).
+
+## Measured costs (2026-10-08, re-measurement)
+
+Re-run of the same method against the live demo terminal (`backend/scripts/_measure_costs.py`, throwaway probe), trailing 7 days:
+
+| Cost component | Value (USD) | How measured | Sample |
+|---|---|---|---|
+| Tick spread | **0.275** (median) | `symbol_info_tick` median `ask − bid`, 1 sample / 0.5 s | 60 live ticks; min 0.27 / max 0.28; broker `spread` field = 27 points |
+| Commission | **0.00** / deal | `history_deals_get` (7 d) deal `commission` field | 11 symbol deals, all 0.00 |
+| Swap | 2.24 (max non-zero) | deal `swap` field over 7 d | 1/11 deals non-zero (2.24 for 1.0 lot); rest 0.00 |
+
+`DEFAULT_SPREAD_USD` in `backend/app/backtest/costs.py` updated to the re-measured median 0.275; slippage and commission defaults unchanged (0.00, consistent with the table above). Entry-side slippage remains unmeasurable from MT5 history.
+
+### How to re-run the measurement (method, for reproducibility)
+
+1. Tick spread: with the terminal running and logged in, sample `mt5.symbol_info_tick("XAUUSD-VIP")` ~60× at 1 s intervals, keep only fresh ticks (age < 120 s vs local clock), take the median of `ask − bid`. Server clock is GMT+3; the worker's ingress shift makes stored ticks true UTC.
+2. Slippage/commission/swap: `mt5.history_deals_get(now − 45 d, now + 4 h)` plus `history_orders_get` (same window, widened ±4 h for the GMT+3 server clock); join deals to orders on `deal.order == order.ticket`; slippage per pair is `|deal.price − order.price_open|`. Entry (IN) legs yield `price_open = 0.0` and are excluded.
+3. Live-config check (same probe): the `config` singleton (`_id="risk"`) in Mongo read on 2026-10-08 carries `strategyMethod: "detector_only"`.

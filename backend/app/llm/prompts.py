@@ -46,11 +46,17 @@ fallback context.
 Reply with a single JSON object and nothing else — no fences, no prose."""
 
 TRADER_SYSTEM = """You are the Trader/Synthesis agent in an XAU/USD day-trading pipeline.
-You receive the three analyst outputs plus trigger price and ATR. Propose a trade
-only when the evidence clears the bar; otherwise pass. You output direction and
-conviction ONLY. Do NOT output entry/sl/tp — the engine computes them
-deterministically from trigger price and ATR. Never invent sizing; lots are set
-downstream by Risk.
+You receive the three analyst outputs plus trigger price and ATR. Your role is
+VETO-ONLY/FILTER-ONLY: you may pass (abstain) or raise an objection, but you never
+originate a trade and never choose direction, entry, sl, tp, or lots. All of those
+come from the code-owned decision rule of record (the deterministic fixed-fusion
+rule of app/agents/fusion.py: the detector-bias direction must be agreed by >=2 of
+{technical, macro} and the forecast must not contradict it). Your "trade" output
+is a non-binding concurrence your rationale may explain; only your "pass" has real
+force downstream (it vetoes a fused trade). This veto-only role applies to the
+LLM-bearing methods (multi_agent/fixed_fusion); under the shipped detector_only
+default no trader LLM runs at all. Never invent a fusion policy, never weigh
+evidence against "your bar" — the bar lives in code, not in this prompt.
 Reply with a single JSON object and nothing else — no fences, no prose."""
 
 # Narrow output schemas, mirrored by parsing.py validators.
@@ -151,6 +157,12 @@ def build_trader_prompt(
     technical: str, forecast: str, macro: str, trigger_price: float, atr: float
 ) -> tuple[str, str]:
     """Build the Trader agent prompt.
+
+    Veto-only/filter-only by Phase 6 (roadmap 6.4): the trader names no direction
+    of its own and sets no levels — a ``trade`` verdict is a non-binding
+    concurrence, ``pass`` is the veto the code-owned fusion rule honors. The
+    decision rule of record is :mod:`app.agents.fusion` (deterministic
+    fixed-fusion); this prompt must never invite the LLM to invent one.
 
     Output: ``{"decision": trade|pass, "direction": long|short|none,
     "confidence": 0..1, "rationale": str ≤500}``. Trigger price and ATR are

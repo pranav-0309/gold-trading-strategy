@@ -324,9 +324,19 @@ export interface RiskConfig {
   openRiskCapPct: number;
   kellyFraction: number;
   trailingStopEnabled: boolean;
-  atrPeriod: number;
   maxPositionPct: number;
   strategyMethod: StrategyMethod;
+  // Phase 5 knobs (roadmap 5.2-5.4); optional and off/unset by default.
+  volatilityTargetDailyPct?: number | null;
+  volTargetMinScale?: number;
+  volTargetMaxScale?: number;
+  kellyFromPwin?: boolean;
+  portfolioHeatPct?: number | null;
+  perDirectionOpenRiskCapPct?: number | null;
+  maxPositionsPerSymbol?: number | null;
+  // Phase 7 bandit over primaries (roadmap Phase 7); off by default. The backend
+  // emits this key, so keep it on the wire contract + defaults for fidelity.
+  primaryWeightMode?: 'off' | 'size';
 }
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
@@ -337,10 +347,11 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   openRiskCapPct: 3,
   kellyFraction: 0.25,
   trailingStopEnabled: false,
-  atrPeriod: 14,
-  // Must match backend: 10% allows 0.01-lot XAUUSD minimum above $3k gold.
-  maxPositionPct: 10,
-  strategyMethod: 'multi_agent',
+  // Must match backend: 150 is a catastrophe notional guard (roadmap 5.1), far
+  // above the risk-based size so riskPerTradePct binds; bound 0..200.
+  maxPositionPct: 150,
+  strategyMethod: 'detector_only',
+  primaryWeightMode: 'off',
 };
 
 // ---------------------------------------------------------------------------
@@ -357,10 +368,11 @@ export interface BacktestParams {
   /** ISO date strings. */
   dateFrom: string;
   dateTo: string;
+  /** ATR period for this run (per-run override of StrategyParams.atr_period). */
   atrPeriod: number;
   /** Auto-fetch missing bars from the broker before running (default on). */
   autoBackfill: boolean;
-  /** Strategy evaluation method (defaults to "multi_agent" when absent). */
+  /** Strategy evaluation method (defaults to "detector_only" when absent). */
   method?: StrategyMethod;
 }
 
@@ -409,6 +421,23 @@ export interface BacktestProvenance {
   total?: number;
   /** Serialized backfill report; null/absent when auto-backfill was off. */
   backfill?: BacktestBackfill | null;
+  /** Phase 1: canonical config hash + re-run duplicate marker (single source of truth). */
+  config_hash?: string;
+  duplicate_of?: string;
+  /** Phase 1: fixed-holdout out-of-sample report (metrics on the held-out window). */
+  holdout?: BacktestHoldout | null;
+  /** Phase 1: OOS distribution summary (mean/P5/... over held-out windows). */
+  oos?: Record<string, unknown> | null;
+}
+
+export interface BacktestHoldout {
+  /** Unix ms — holdout window boundary / bounds. */
+  boundary_ms?: number;
+  start_ms?: number;
+  end_ms?: number;
+  /** In-sample vs out-of-sample metric split. */
+  in_sample?: Record<string, number> | null;
+  out_of_sample?: Record<string, number> | null;
 }
 
 export interface BacktestRun {

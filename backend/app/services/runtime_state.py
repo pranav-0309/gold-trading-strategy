@@ -11,11 +11,14 @@ and :meth:`RuntimeStateService.snapshot`.
 """
 
 import logging
+from datetime import datetime
 
-from app.db.models import RuntimeStateDoc, SystemState
+from app.db.models import DEFAULT_RISK_CONFIG, RuntimeStateDoc, SystemState
 from app.db.repositories import RuntimeStateRepository
 from app.logging_setup import log_extra
-from app.timeutil import now_utc, utc_day_key, utc_to_epoch_ms
+from app.risk.engine import drawdown_cooldown_until, resolve_drawdown_state
+from app.services.config_service import ConfigService
+from app.timeutil import epoch_ms_to_utc, now_utc, utc_day_key, utc_to_epoch_ms
 
 logger = logging.getLogger(__name__)
 
@@ -23,8 +26,16 @@ logger = logging.getLogger(__name__)
 class RuntimeStateService:
     """In-memory operational state mirrored to the ``runtime_state`` singleton."""
 
-    def __init__(self, repo: RuntimeStateRepository) -> None:
+    def __init__(
+        self,
+        repo: RuntimeStateRepository,
+        config: ConfigService | None = None,
+    ) -> None:
         self._repo = repo
+        #: Risk-config source for the cooldown length (coolingOffHours). Optional:
+        #: when unwired, :meth:`arm_drawdown_cooldown` falls back to
+        #: ``DEFAULT_RISK_CONFIG`` so no hours value is ever hardcoded here.
+        self._config = config
         self._state = RuntimeStateDoc()
 
     async def load(self) -> None:
@@ -58,19 +69,61 @@ class RuntimeStateService:
         """Equity at the start of the current UTC day, or None before the first sample."""
         return self._state.dayBaseline
 
+    @property
+    def drawdown_cooldown_until(self) -> datetime | None:
+        """The active drawdown-cooldown expiry (UTC), or None when unset.
+
+        Persisted as Unix ms (``drawdownCooldownUntil``); this reads it back as an
+        aware-UTC datetime for the pure engine's ``drawdown_cooldown_until`` input.
+        """
+        ms = self._state.drawdownCooldownUntil
+        return None if ms is None else epoch_ms_to_utc(ms)
+
     async def observe_equity(self, equity: float) -> None:
         """Fold a fresh equity sample into the peak and the daily baseline.
 
-        ``peakEquity`` is a running maximum. When the UTC day key differs from the
-        stored one (including the first ever sample, where it is None) the day
-        baseline is reset to ``equity`` and the new key stored. The result is
-        persisted so both gates survive a restart.
+        First expire a passed drawdown cooldown: the frozen peak is reset to
+        ``equity`` and the latch cleared (via the pure engine helper) so trading
+        can resume on a fresh 5% fall rather than re-tripping forever. Then fold
+        ``peakEquity`` as the running maximum and reset the day baseline when the
+        UTC day key changes (including the first ever sample, where it is None).
+        The result is persisted so both gates survive a restart.
         """
+        peak, cooldown = resolve_drawdown_state(
+            now_utc(),
+            float(equity),
+            self._state.peakEquity,
+            self.drawdown_cooldown_until,
+        )
+        self._state.peakEquity = peak
+        self._state.drawdownCooldownUntil = (
+            None if cooldown is None else utc_to_epoch_ms(cooldown)
+        )
         self._state.peakEquity = max(self._state.peakEquity, equity)
         today = utc_day_key(now_utc())
         if self._state.dayKey != today:
             self._state.dayBaseline = equity
             self._state.dayKey = today
+        await self._repo.save(self._state)
+
+    async def arm_drawdown_cooldown(self, now: datetime) -> None:
+        """Arm (or refresh) the drawdown-cooldown latch for a FRESH trip.
+
+        The expiry is ``now + coolingOffHours`` read from the wired risk config
+        (never hardcoded); with no config source the default risk config is used.
+        Persisted through the same singleton — the runtime-state field is the one
+        source of truth for the live cooldown.
+        """
+        config = None
+        if self._config is not None:
+            try:
+                config = await self._config.get()
+            except Exception:  # pragma: no cover - defensive
+                logger.warning("Config read failed arming cooldown; using defaults", exc_info=True)
+        if config is None:
+            config = DEFAULT_RISK_CONFIG
+        until = drawdown_cooldown_until(now, config)
+        self._state.drawdownCooldownUntil = utc_to_epoch_ms(until)
         await self._repo.save(self._state)
 
     async def pause(self, reason: str) -> None:

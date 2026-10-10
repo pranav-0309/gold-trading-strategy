@@ -90,10 +90,14 @@ class AccountSummary(ContractModel):
 
 SystemState = Literal["running", "paused"]
 
-#: Strategy evaluation methods (P2-1). ``multi_agent`` is the legacy LLM
-#: baseline; ``detector_only`` is the parity baseline (no LLMs); the other two
-#: are wired by a later task. Kept as a ``Literal`` so mypy validates call
-#: sites and pydantic rejects unknown values at the boundary.
+#: Strategy evaluation methods (P2-1). ``detector_only`` is the SHIPPED DEFAULT:
+#: deterministic — the detector owns direction/entry/stop, no LLM decides.
+#: ``multi_agent`` is the LEGACY LLM decider: non-default, kept selectable only.
+#: Its LLM-chosen direction must be validated against the detector bias before
+#: it could ever be trusted as a decider; do NOT silently re-enable it.
+#: ``forecaster_only``/``fixed_fusion`` are the other selectable methods.
+#: Kept as a ``Literal`` so mypy validates call sites and pydantic rejects
+#: unknown values at the boundary.
 StrategyMethod = Literal["multi_agent", "forecaster_only", "detector_only", "fixed_fusion"]
 
 
@@ -120,15 +124,27 @@ class RiskConfig(ContractModel):
     The Phase 3 fields (``weekendFlatTimeGMT`` et al.) are additive with
     defaults, so configs stored by Phase 2 validate unchanged and take the
     defaults on load.
+
+    ``atrPeriod`` is deliberately NOT a field here (Phase 0 0.2): the ATR
+    period has exactly one source of truth — ``StrategyParams.atr_period``
+    (default 14, ``app/strategy/params.py``). A legacy operator value is still
+    stored in Mongo (e.g. ``atrPeriod: 3``); ``extra="ignore"`` drops it on
+    load instead of silently ignoring it at runtime. Backtests keep a separate
+    per-run ``atrPeriod`` input on ``BacktestParams`` (not risk config), which
+    overrides the default explicitly and is persisted in the run's sidecar.
     """
 
     riskPerTradePct: float = Field(ge=0, le=100)
     dailyLossCapPct: float = Field(ge=0, le=100)
     drawdownGatePct: float = Field(ge=0, le=100)
     openRiskCapPct: float = Field(ge=0, le=100)
-    maxPositionPct: float = Field(ge=0, le=100)
+    #: Catastrophe notional guard, NOT a sizing lever (roadmap 5.1). The default
+    #: is 150 (raised from 10, see ``DEFAULT_RISK_CONFIG``) so ``riskPerTradePct``
+    #: is the binding constraint; the field's upper bound is 200 (raised from 100)
+    #: because a binding risk-based size can exceed 100% notional on gold while
+    #: still being a sane stop-distance risk — the bound only rejects the absurd.
+    maxPositionPct: float = Field(ge=0, le=200)
     kellyFraction: float = Field(ge=0, le=1)
-    atrPeriod: int = Field(ge=1)
     coolingOffHours: int = Field(ge=0)
     trailingStopEnabled: bool
     weekendFlatTimeGMT: str = "21:45 Friday"
@@ -139,10 +155,57 @@ class RiskConfig(ContractModel):
     atrTrailMultiplier: float = Field(default=2.0, gt=0)
     breakEvenBufferPoints: float = Field(default=10, ge=0)
     #: Strategy evaluation method (P2-1). Additive-with-default so configs
-    #: stored before the method selector existed validate unchanged and take
-    #: the legacy ``multi_agent`` baseline. Resolves per setup in live (like
-    #: the rest of risk config) and per run in backtest.
-    strategyMethod: StrategyMethod = "multi_agent"
+    #: stored before the method selector existed validate unchanged. Default is
+    #: the shipped ``detector_only`` (deterministic, no LLM decider); the legacy
+    #: ``multi_agent`` LLM path stays selectable but is NOT the default. Resolves
+    #: per setup in live (like the rest of risk config) and per run in backtest.
+    strategyMethod: StrategyMethod = "detector_only"
+    #: Phase 4 meta-filter sizing mode (roadmap 4.5). Additive-with-default so
+    #: pre-Phase-4 configs validate unchanged and behave byte-identically.
+    #: ``off`` (default) never calls the meta-model; ``hard``/``linear``/``kelly``
+    #: scale the engine's lots by :func:`app.meta.model.size_from_pwin` when the
+    #: caller supplies a ``P(win)`` (see ``app.risk.engine.evaluate``'s optional
+    #: ``p_win`` argument). The filter can only shrink size or reject — it never
+    #: sets direction/entry/exit. **Inert until a trained artifact exists** and a
+    #: caller supplies a probability; with no artifact ``p_win`` is ``None`` and
+    #: an active mode fails closed (size 0). Read defensively by the engine.
+    metaFilterMode: Literal["off", "hard", "linear", "kelly"] = "off"
+    #: Phase 5 (roadmap 5.2-5.4) knobs. Every one defaults to its "off"/"unset"
+    #: value (``None`` / ``False``), so the engine's output is byte-identical to
+    #: the pre-Phase-5 behaviour unless an operator opts in — the live/backtest
+    #: parity invariant holds by construction. Read defensively by the engine.
+    #:
+    #: ``volatilityTargetDailyPct``: desired realized daily portfolio vol as a
+    #: % of equity. Single-symbol system, so "portfolio" == the one symbol's
+    #: realized vol. ``None`` = off. When set, the risk budget is scaled by
+    #: :func:`app.risk.engine.volatility_target_scale` using the caller's
+    #: ``realized_daily_vol_pct``. The min/max scale bound the scaling factor.
+    volatilityTargetDailyPct: float | None = Field(default=None, gt=0)
+    volTargetMinScale: float = Field(default=0.25, gt=0, le=1)
+    volTargetMaxScale: float = Field(default=2.0, ge=1)
+    #: ``kellyFromPwin``: when ``True`` and a caller supplies ``p_win`` (with no
+    #: explicit ``kelly_pct``), derive the Kelly risk-pct from that probability
+    #: via :func:`app.risk.kelly.kelly_fraction_from_pwin`, using ``riskReward``
+    #: as the payoff ratio. Default ``False`` = never consulted.
+    kellyFromPwin: bool = False
+    #: ``portfolioHeatPct``: total open risk incl. the candidate, as a % of
+    #: equity; ``None`` = fall back to the existing ``openRiskCapPct`` gate.
+    portfolioHeatPct: float | None = Field(default=None, ge=0, le=100)
+    #: ``perDirectionOpenRiskCapPct``: open risk in one direction (long/short)
+    #: incl. the candidate, as a % of equity. ``None`` = no per-direction cap.
+    perDirectionOpenRiskCapPct: float | None = Field(default=None, ge=0, le=100)
+    #: ``maxPositionsPerSymbol``: number of concurrently open tickets allowed on
+    #: a symbol. ``None`` = unlimited (the pre-Phase-5 behaviour).
+    maxPositionsPerSymbol: int | None = Field(default=None, ge=1)
+    #: Phase 7 (roadmap Phase 7): primary-weighting mode for the bandit over the
+    #: trend / range-fade / event-fade primaries. Additive-with-default so
+    #: pre-Phase-7 configs validate unchanged and behave byte-identically.
+    #: ``off`` (default) never consults the bandit; ``size`` scales the engine's
+    #: lots by a per-primary multiplier the caller supplies (see
+    #: ``app.bandit.service`` and ``app.risk.engine``'s optional
+    #: ``primary_multiplier``). The bandit only reallocates weight among whole
+    #: primaries -- it never tunes parameters, direction, entry, or exit.
+    primaryWeightMode: Literal["off", "size"] = "off"
 
     @field_validator("weekendFlatTimeGMT", "fridayEntryCutoffGMT", "sundayReopenGMT")
     @classmethod
@@ -167,11 +230,12 @@ DEFAULT_RISK_CONFIG = RiskConfig(
     openRiskCapPct=3,
     kellyFraction=0.25,
     trailingStopEnabled=False,
-    atrPeriod=14,
-    # 10% allows the 0.01-lot minimum on XAUUSD (contract 100) up to
-    # $10k gold at 100k equity; 3% vetoed every trade once gold passed $3k.
-    maxPositionPct=10,
-    strategyMethod="multi_agent",
+    # Roadmap 5.1: raised 10 -> 150 so ``riskPerTradePct`` binds. 150% notional
+    # is a catastrophe guard only — far above any risk-based size at sane stops
+    # — replacing the old 10% ceiling that vetoed or capped ordinary trades once
+    # gold passed $3k. The old value conflated "max position" with "max risk".
+    maxPositionPct=150,
+    strategyMethod="detector_only",
 )
 
 
@@ -345,12 +409,39 @@ class RuntimeStateDoc(ContractModel):
     peakEquity: float = 0.0
     dayBaseline: float | None = None
     dayKey: str | None = None
+    # Drawdown-cooldown latch (Unix ms, plan §5.3): the one source of truth for
+    # a live fresh drawdown trip's expiry. While it is set (and unexpired) the
+    # engine reports a cooldown verdict, never a fresh trip, so the latch cannot
+    # re-arm forever. On expiry the peak baseline is reset to current equity.
+    # Additive-with-default so documents stored before this field verify
+    # unchanged (None = no active cooldown).
+    drawdownCooldownUntil: int | None = None
     # Phase 4 pipeline single-flight marker (plan §9): run id holding the
     # guard plus its claim time (Unix ms). A stale marker (see
     # RuntimeStateService.claim_pipeline_run) is reclaimed so a restart
     # cannot orphan the guard; None means no active run.
     pipelineRunId: str | None = None
     pipelineClaimedAt: int | None = None
+
+
+class PrimaryWeightsDoc(ContractModel):
+    """Persisted Phase-7 bandit state: per-primary outcome history + weights."""
+
+    mode: Literal["off", "size"] = "off"
+    refreshedAt: datetime | None = None
+    updatedAt: datetime | None = None
+    #: primary value -> normalised allocation weight in [0, 1]
+    weights: dict[str, float] = Field(default_factory=dict)
+    #: primary value -> bounded recent outcome history (1 = win, 0 = loss)
+    outcomes: dict[str, list[int]] = Field(default_factory=dict)
+    #: BanditParams snapshot the weights were produced with. Bounded to the same
+    #: ranges as ``app.bandit.thompson.BanditParams`` so a hand-written doc can
+    #: never carry params the pure core would reject.
+    window: int = Field(default=200, ge=1)
+    decay: float = Field(default=1.0, gt=0, le=1)
+    minObservations: int = Field(default=20, ge=1)
+    minMultiplier: float = Field(default=0.5, gt=0, le=1)
+    maxMultiplier: float = Field(default=1.5, ge=1)
 
 
 class LlmUsageDoc(ContractModel):
@@ -421,6 +512,7 @@ __all__ = [
     "OhlcBarDoc",
     "Position",
     "PredictionDoc",
+    "PrimaryWeightsDoc",
     "RiskConfig",
     "RuntimeStateDoc",
     "StrategyMethod",

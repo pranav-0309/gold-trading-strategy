@@ -125,6 +125,8 @@ class TestStrategyParams:
         assert p.max_consecutive_lower_highs is None
         assert p.min_distance_from_extreme_atr is None
         assert p.reject_near_level_entries is False
+        assert p.regime_gate_enabled is False
+        assert p.counter_trend_enabled is False
 
     def test_invalid_params_raise(self) -> None:
         from app.strategy.params import StrategyParams
@@ -985,3 +987,203 @@ class TestGuards:
             src = path.read_text(encoding="utf-8")
             for lib in forbidden:
                 assert lib not in src, f"{path.name} must not reference {lib}"
+
+
+# ---------------------------------------------------------------------------
+# Regime gate (Phase 2, roadmap 2.2): default-off invariance + reason codes
+# ---------------------------------------------------------------------------
+
+
+def _chop_h4(n: int = 65, base: float = 2000.0) -> list[Bar]:
+    """Choppy H4 that still clears the long EMA bias (ADX stays 100)."""
+    bars: list[Bar] = []
+    prev = base
+    for i in range(n):
+        c = base + i * 0.3 + (6.0 if i % 2 == 0 else -6.0)
+        bars.append(_bar(i, prev, max(prev, c) + 3.0, min(prev, c) - 3.0, c))
+        prev = c
+    return bars
+
+
+class TestRegimeGate:
+    def test_default_off_preserves_output(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        h4, h1, m15 = _chop_h4(), _h1_span(), [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        implicit = evaluate(h4, h1, m15)
+        explicit = evaluate(h4, h1, m15, StrategyParams())
+        assert astuple(implicit) == astuple(explicit)
+        assert implicit.setup is not None
+        assert implicit.reasons == ("setup-ok",)
+
+    def test_range_regime_blocks_trend_entry(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        h4, h1, m15 = _chop_h4(), _h1_span(), [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        assert evaluate(h4, h1, m15).setup is not None
+        res = evaluate(h4, h1, m15, StrategyParams(regime_gate_enabled=True))
+        assert res.setup is None
+        assert res.reasons == ("regime-range",)
+
+    def test_high_vol_event_blocks_all_entries(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        params = StrategyParams(regime_gate_enabled=True)
+        h4, h1 = _chop_h4(), _h1_span()
+        long_m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        short_m15 = [*_m15_alt(2000.0), _trigger_short(2000.0)]
+        for h4_side, m15 in ((h4, long_m15), (_h4_short(), short_m15)):
+            assert evaluate(h4_side, h1, m15).setup is not None
+            res = evaluate(h4_side, h1, m15, params, event_windows=[(0, 1000)])
+            assert res.setup is None
+            assert res.reasons == ("regime-event",)
+
+    def test_event_windows_ignored_when_gate_off(self) -> None:
+        from app.strategy.detector import evaluate
+
+        h4, h1, m15 = _chop_h4(), _h1_span(), [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        res = evaluate(h4, h1, m15, event_windows=[(0, 1000)])
+        assert res.setup is not None
+        assert res.reasons == ("setup-ok",)
+
+    def test_insufficient_h4_window_is_inert_with_gate_on(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # 51 H4 bars clears the detector's need_h4 (= ema_slow + 1) but is one
+        # short of regime's ``_h4_sufficient`` floor (2*14 + 3 - 1 = 52), so the
+        # classifier returns RANGE/insufficient-data. That must be INERT: the
+        # setup is still emitted, byte-identical to the knob-off result.
+        h4 = _h4_long()[:51]
+        h1, m15 = _h1_span(), [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        off = evaluate(h4, h1, m15)
+        assert off.setup is not None
+        assert off.reasons == ("setup-ok",)
+        on = evaluate(h4, h1, m15, StrategyParams(regime_gate_enabled=True))
+        assert on.setup is not None
+        assert on.reasons == ("setup-ok",)
+        assert astuple(on) == astuple(off)
+
+    def test_classifier_not_consulted_when_gate_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from app.strategy import regime as regime_mod
+        from app.strategy.detector import evaluate
+
+        def _boom(*args: object, **kwargs: object) -> object:
+            raise AssertionError("classify_regime must not run when the gate is off")
+
+        monkeypatch.setattr(regime_mod, "classify_regime", _boom)
+        # A window that WOULD be RANGE/EVENT with the knob on; off it must not
+        # touch the classifier at all.
+        h4, h1, m15 = _chop_h4(), _h1_span(), [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        res = evaluate(h4, h1, m15, event_windows=[(0, 1000)])
+        assert res.setup is not None
+        assert res.reasons == ("setup-ok",)
+
+    def test_wrong_bias_precedes_regime_gate(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # Long bias, counter-trend (short-rejection) trigger bar: the counter
+        # veto must win, so the reason is ``wrong-bias`` even with the gate on.
+        h4, h1 = _chop_h4(), _h1_span()
+        m15 = [*_m15_alt(2000.0), _trigger_short(2000.0)]
+        res = evaluate(
+            h4, h1, m15, StrategyParams(regime_gate_enabled=True), event_windows=[(0, 1000)]
+        )
+        assert res.setup is None
+        assert res.reasons == ("wrong-bias",)
+
+
+# ---------------------------------------------------------------------------
+# Counter-trend structure-break path (Phase 2, §1.3; roadmap 2.5)
+# ---------------------------------------------------------------------------
+
+
+class TestCounterTrendPath:
+    def test_knob_default_off_is_byte_identical(self) -> None:
+        from dataclasses import astuple
+
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # Long bias, counter-bias short bar with the exhaustion window set but
+        # the counter-trend knob off: it still reports ``wrong-bias`` and matches
+        # the implicit-default evaluation byte-for-byte.
+        base = _m15_alt(2000.0)
+        base[5] = _bar(5, base[5].open, base[5].high, 1996.0, base[5].close)
+        m15 = [*base, _trigger_short(2000.0)]
+        implicit = evaluate(_h4_long(), _h1_span(), m15)
+        explicit = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(require_new_high_bars=10))
+        assert astuple(explicit) == astuple(implicit)
+        assert explicit.setup is None
+        assert explicit.reasons == ("wrong-bias",)
+
+    def test_fires_on_structure_break_with_knob_on(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # Long bias; counter-short bar. The long-side high stopped making new
+        # highs for 10 bars (failed-high structure break) and the knob is on
+        # -> a counter-trend short fires with the dedicated reason code.
+        m15 = [*_m15_alt(2000.0), _trigger_short(2000.0)]
+        res = evaluate(
+            _h4_long(),
+            _h1_span(),
+            m15,
+            StrategyParams(counter_trend_enabled=True, require_new_high_bars=10),
+        )
+        assert res.bias == "long"
+        assert res.setup is not None
+        assert res.setup.direction == "short"
+        assert res.setup.bias == "long"
+        assert res.reasons == ("counter-trend-structure",)
+        assert res.setup.reasons == ("counter-trend-structure",)
+
+    def test_inert_when_exhaustion_window_unset(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # Knob on but no ``require_new_*_bars`` window: the failed-extreme rule
+        # is inert, so the counter-trend path cannot fire and ``wrong-bias`` wins.
+        m15 = [*_m15_alt(2000.0), _trigger_short(2000.0)]
+        res = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(counter_trend_enabled=True))
+        assert res.setup is None
+        assert res.reasons == ("wrong-bias",)
+
+    def test_too_close_to_extreme_blocks_counter_trend(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # The §1.3 ``>= X × ATR`` clause: with a large distance gate the
+        # counter-short sits inside X×ATR of the pre-trigger low -> blocked back
+        # to the ``wrong-bias`` veto.
+        base = [_bar(b.time, b.open, b.high, 1999.5, b.close) for b in _m15_alt(2000.0)]
+        m15 = [*base, _trigger_short(2000.0)]
+        res = evaluate(
+            _h4_long(),
+            _h1_span(),
+            m15,
+            StrategyParams(
+                counter_trend_enabled=True,
+                require_new_high_bars=10,
+                min_distance_from_extreme_atr=1.0,
+            ),
+        )
+        assert res.setup is None
+        assert res.reasons == ("wrong-bias",)
+
+    def test_aligned_bar_unaffected_by_knob(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # A trend-aligned bar never enters the counter-trend branch, so turning
+        # the knob on leaves the setup byte-identical.
+        m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
+        off = evaluate(_h4_long(), _h1_span(), m15)
+        on = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(counter_trend_enabled=True))
+        assert off.setup is not None
+        assert on.reasons == ("setup-ok",)
+        assert on.setup is not None and on.setup.direction == "long"

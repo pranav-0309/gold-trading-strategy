@@ -16,7 +16,7 @@ Fakes only: ``FakeBroker``, in-memory marker/store, no MT5/network/keys.
 """
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from app.api.routes_loop import LoopController
 from app.broker.base import Bar
@@ -40,6 +40,7 @@ from app.main import (
     resolve_strategy_params,
     scheduler_cutoffs_from_risk,
 )
+from app.risk.engine import resolve_drawdown_state
 from app.strategy.detector import DetectorResult
 from app.strategy.params import StrategyParams
 
@@ -372,3 +373,33 @@ def test_gate_probe_snapshot_freezes_live_risk_inputs() -> None:
     frozen = cache.snapshot
     assert frozen.equity == 123_456.0
     assert frozen.spec == spec
+
+
+def test_expired_cooldown_probe_does_not_retrip_on_stale_peak() -> None:
+    """The live probe/gate seam must resolve the drawdown state before gating.
+
+    Regression for the live-vs-backtest divergence: after a cooldown expires the
+    frozen peak is stale. Unresolved, ``build_trade_gates`` would read
+    ``peak=100k`` vs ``equity=90k`` and emit a numeric fresh-trip veto (re-arming
+    forever). Resolving first (as ``observe_equity`` does) resets the peak to the
+    current equity, so the probe holds.
+    """
+    spec = make_spec(GOLD)
+    risk = _risk(drawdownGatePct=5.0)
+    expired = NOW - timedelta(hours=1)
+    peak, cooldown = resolve_drawdown_state(
+        NOW, 90_000.0, 100_000.0, expired
+    )
+    assert (peak, cooldown) == (90_000.0, None)
+    gate = build_trade_gates(
+        equity=90_000.0,
+        gold_spec=spec,
+        now=NOW,
+        risk=risk,
+        peak_equity=peak,
+        day_baseline=90_000.0,
+        drawdown_cooldown_until=cooldown,
+    )
+    cache = GateProbeCache()
+    cache.update(gate)
+    assert cache.probe() == (False, None)

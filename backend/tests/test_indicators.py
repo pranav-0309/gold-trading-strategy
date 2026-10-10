@@ -342,9 +342,65 @@ def test_pure_modules_have_no_forbidden_imports() -> None:
         backend / "app" / "strategy" / "indicators.py",
         backend / "app" / "strategy" / "candles.py",
         backend / "app" / "strategy" / "levels.py",
+        backend / "app" / "strategy" / "regime.py",
     ]
     forbidden = ("MetaTrader5", "pymongo", "motor", "fastapi", "backtrader")
     for path in pure_files:
         src = path.read_text(encoding="utf-8")
         for lib in forbidden:
             assert lib not in src, f"{path.name} must not reference {lib}"
+
+
+# ---------------------------------------------------------------------------
+# ADX (Wilder) — appended, hand-computed
+# ---------------------------------------------------------------------------
+
+
+class TestAdx:
+    @staticmethod
+    def _bars() -> list[Bar]:
+        # period=2; DM/TR per bar (i=1..4):
+        # +DM=[2,1,0,0], -DM=[0,0,2,1], TR=[3,2,3,2]
+        # seed sums (i=1,2): tr=5, +dm=3, -dm=0 -> DX0=100
+        # i=2: tr=5-2.5+3=5.5, +dm=3-1.5+0=1.5, -dm=0+2=2
+        #      -> DX=14.285714; i=3: tr=4.75, +dm=0.75, -dm=2 -> DX=45.454545
+        # ADX0 = mean(100, 14.285714) = 57.142857
+        # ADX1 = (57.142857 + 45.454545)/2 = 51.298701
+        return [
+            _bar(0, 10.0, 11.0, 9.0, 10.0),
+            _bar(1, 10.0, 13.0, 11.0, 12.0),
+            _bar(2, 12.0, 14.0, 12.0, 13.0),
+            _bar(3, 13.0, 12.0, 10.0, 11.0),
+            _bar(4, 11.0, 11.0, 9.0, 10.0),
+        ]
+
+    def test_wilder_hand_computed(self) -> None:
+        from app.strategy.indicators import adx
+
+        assert adx(self._bars(), 2) == pytest.approx(
+            [57.142857, 51.298701], abs=1e-4
+        )
+
+    def test_flat_series_is_zero(self) -> None:
+        from app.strategy.indicators import adx
+
+        bars = [_bar(i, 10.0, 11.0, 9.0, 10.0) for i in range(5)]
+        assert adx(bars, 2) == pytest.approx([0.0, 0.0])
+
+    def test_empty_raises(self) -> None:
+        from app.strategy.indicators import adx
+
+        with pytest.raises(ValueError):
+            adx([], 14)
+
+    def test_short_series_raises(self) -> None:
+        from app.strategy.indicators import adx
+
+        with pytest.raises(ValueError):
+            adx(self._bars()[:3], 2)
+
+    def test_bad_period_raises(self) -> None:
+        from app.strategy.indicators import adx
+
+        with pytest.raises(ValueError):
+            adx(self._bars(), 0)
