@@ -166,6 +166,14 @@ def test_risk_config_derives_scheduler_and_lifecycle() -> None:
     assert resolve_strategy_params() == StrategyParams()
 
 
+def test_lifecycle_config_reads_time_stop_from_strategy_params() -> None:
+    """Roadmap 3.3 time stop is sourced from StrategyParams (one source of truth)."""
+    risk = _risk()
+    assert lifecycle_config_from_risk(risk, StrategyParams(time_stop_bars=7)).time_stop_bars == 7
+    # No explicit params -> the shipped default (validated 16).
+    assert lifecycle_config_from_risk(risk).time_stop_bars == 16
+
+
 def test_gate_from_decisions_picks_first_tripped_gate() -> None:
     """Gate-veto / veto / gates-tripped rows feed the watchdog latch input."""
     assert gate_from_decisions(()) is None

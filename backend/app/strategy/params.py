@@ -92,9 +92,12 @@ class StrategyParams:
     partial_tp_fraction: float | None = None
     partial_tp_at_r: float | None = None
     #: Time stop (roadmap 3.3): close a still-open position after this many M15
-    #: bars at the bar close. ``None`` = no time stop (current behaviour, so the
-    #: parity invariant holds unless a sweep explicitly opts in).
-    time_stop_bars: int | None = None
+    #: bars at the bar close. Shipped default ``16``: the full-history exit sweep
+    #: (XAUUSD-VIP 2024-02 → 2026-10) showed ``ts=16`` nearly triples net PnL,
+    #: lifts expectancy ~2.2x, lowers max drawdown and improves the OOS P5/DSR
+    #: versus no time stop. ``None`` disables it. Live mirrors this through
+    #: ``LifecycleConfig.time_stop_bars`` so both sides stay in parity.
+    time_stop_bars: int | None = 16
     #: Exhaustion / reversal filters (post-mortem RC-1, remediation F6 / F8).
     #: Every knob defaults to its "off" value (``None`` / ``False``), so the
     #: detector output is byte-identical to the pre-F6 behaviour unless a sweep

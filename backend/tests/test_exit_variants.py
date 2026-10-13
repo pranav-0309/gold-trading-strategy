@@ -173,9 +173,11 @@ def test_partial_requires_both_fields() -> None:
         StrategyParams(partial_tp_fraction=0.5, partial_tp_at_r=0.0)
 
 
-def test_time_stop_default_none_and_validation() -> None:
-    assert StrategyParams().time_stop_bars is None
-    assert StrategyParams(time_stop_bars=16).time_stop_bars == 16
+def test_time_stop_default_and_validation() -> None:
+    # Shipped default is 16 (validated by the full-history exit sweep).
+    assert StrategyParams().time_stop_bars == 16
+    assert StrategyParams(time_stop_bars=None).time_stop_bars is None
+    assert StrategyParams(time_stop_bars=24).time_stop_bars == 24
     for bad in (0, -1):
         with pytest.raises(ValueError, match="time_stop_bars"):
             StrategyParams(time_stop_bars=bad)

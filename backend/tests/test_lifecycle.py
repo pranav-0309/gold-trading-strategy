@@ -824,3 +824,117 @@ async def test_flatten_r_multiple_uses_initial_sl_after_trailing_moves_stop() ->
     leg = await store.get_by_ticket("201")
     assert leg is not None
     assert leg["rMultiple"] == pytest.approx(250.0 / 300.0)
+
+
+# ---------------------------------------------------------------------------
+# Roadmap 3.3 — live time stop (mirrors bt_strategy's ``bars_held`` counter)
+# ---------------------------------------------------------------------------
+
+
+async def test_time_stop_closes_after_n_closed_bars() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")  # opened 1h ago == 4 closed M15 bars
+    broker.open_positions = [_position(101, profit=25.0)]
+    manager = _manager(store, broker, time_stop_bars=4)
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 1.0), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+
+    assert result.time_closed == ("101",)
+    assert result.held == ()
+    assert broker.closed_tickets == [101]
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["status"] == "closed"
+    assert leg["closeReason"] == "time-stop"
+    assert leg["pnl"] == 25.0
+    assert leg["lifecycle"][-1]["kind"] == "close"
+    assert leg["lifecycle"][-1]["actor"] == "loop"
+
+
+async def test_time_stop_holds_before_n_closed_bars() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+    broker.open_positions = [_position(101)]
+    manager = _manager(store, broker, time_stop_bars=5, trailing_enabled=False)
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 1.0), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+
+    assert result.time_closed == ()
+    assert result.held == ("101",)
+    assert broker.closed_tickets == []
+
+
+async def test_time_stop_disabled_when_none() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+    broker.open_positions = [_position(101)]
+    manager = _manager(store, broker, time_stop_bars=None, trailing_enabled=False)
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 1.0), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+
+    assert result.time_closed == ()
+    assert result.held == ("101",)
+
+
+async def test_time_stop_precedes_trailing() -> None:
+    """A timed-out leg is market-closed, never trailed (no modify)."""
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+    broker.open_positions = [_position(101)]
+    manager = _manager(store, broker, time_stop_bars=4, trailing_enabled=True)
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 10.0), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+
+    assert result.time_closed == ("101",)
+    assert result.modified == ()
+    assert broker.modifies == []
+
+
+async def test_time_stop_boundary_is_n_closed_bars() -> None:
+    """Exactly N closed M15 boundaries closes; N-1 holds (the backtest counter)."""
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await store.record_open(
+        "101",
+        symbol=GOLD,
+        direction="long",
+        lots=1.0,
+        entry=ENTRY,
+        sl=LONG_SL,
+        tp=LONG_TP,
+        opened_at_ms=NOW - 16 * 900_000,  # 16 bars ago
+        session="london",
+    )
+    broker.open_positions = [_position(101)]
+    manager = _manager(store, broker, time_stop_bars=16, trailing_enabled=False)
+    due = await manager.run_cycle(
+        prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+    assert due.time_closed == ("101",)
+
+    store2, broker2 = InMemoryTradeStore(), FakeBroker()
+    await store2.record_open(
+        "201",
+        symbol=GOLD,
+        direction="long",
+        lots=1.0,
+        entry=ENTRY,
+        sl=LONG_SL,
+        tp=LONG_TP,
+        opened_at_ms=NOW - 15 * 900_000,  # 15 bars ago -> one short
+        session="london",
+    )
+    broker2.open_positions = [_position(201)]
+    manager2 = _manager(store2, broker2, time_stop_bars=16, trailing_enabled=False)
+    held = await manager2.run_cycle(
+        prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+    assert held.time_closed == ()
+    assert held.held == ("201",)

@@ -15,7 +15,9 @@ mirror (the broker owns truth; the database is the audit mirror):
 * **SL/TP server-side reliance** — anything the broker reports closed is
   resolved through the missing-ticket path; the loop never holds through it.
 * **Time exits** — the Phase 3 weekend-flatten predicate market-closes every
-  managed ticket once ``weekendFlatTimeGMT`` passes (actor ``weekend``).
+  managed ticket once ``weekendFlatTimeGMT`` passes (actor ``weekend``); the
+  roadmap 3.3 time stop market-closes a leg once it has been open
+  ``time_stop_bars`` closed M15 bars (actor ``loop``, reason ``time-stop``).
 * **Kill-switch** — an observed pause flattens everything via
   ``close_position`` (actor ``kill-switch``); entries halt elsewhere, this
   module only flattens.
@@ -64,6 +66,9 @@ TradeOutcome = Literal["win", "loss", "breakeven"]
 
 #: Optional M15 bar reader: ``(symbol, from_ms, to_ms) -> bars`` for MAE/MFE.
 BarsReader = Callable[[str, int, int], Awaitable[Sequence[Bar]]]
+
+#: M15 bar length in milliseconds — the tick of the live time-stop counter.
+M15_MS = 15 * 60 * 1000
 
 
 class TradeStore(Protocol):
@@ -366,6 +371,11 @@ class LifecycleConfig:
     point: float = 0.01
     weekend_flat_time: str = "21:45"
     deals_lookback_ms: int = 7 * 24 * 3600 * 1000
+    #: Roadmap 3.3 time stop: market-close a managed position once it has been
+    #: open for this many **closed M15 bars** (the backtest's ``bars_held``
+    #: counter). ``None`` disables it (pre-3.3 behaviour). Wired from
+    #: ``StrategyParams.time_stop_bars`` so live matches the backtest default.
+    time_stop_bars: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,6 +388,7 @@ class CycleResult:
     modified: tuple[str, ...] = ()
     weekend_closed: tuple[str, ...] = ()
     kill_closed: tuple[str, ...] = ()
+    time_closed: tuple[str, ...] = ()
     held: tuple[str, ...] = ()
     widening_skipped: tuple[str, ...] = ()
     modify_failures: tuple[str, ...] = ()
@@ -568,11 +579,25 @@ class LifecycleManager:
         held: list[str] = []
         widening_skipped: list[str] = []
         modify_failures: list[str] = []
+        time_closed: list[str] = []
         open_map = {str(leg.get("ticket")): leg for leg in await self._store.list_open()}
         for position in managed:
             ticket = str(position.ticket)
             current_leg = open_map.get(ticket)
             if current_leg is None:  # Closed between reads; next cycle resolves it.
+                continue
+            if self._time_stop_due(current_leg, now_ms):
+                # Roadmap 3.3: time stop is the first management action — a
+                # timed-out position is market-closed, not trailed.
+                closed = await self._flatten(
+                    [position],
+                    prices,
+                    now_ms=now_ms,
+                    actor="loop",
+                    close_reason="time-stop",
+                    legs=open_map,
+                )
+                time_closed.extend(closed)
                 continue
             outcome = await self._trail_one(position, current_leg, prices, now_ms=now_ms)
             if outcome == "modified":
@@ -591,6 +616,7 @@ class LifecycleManager:
             held=tuple(held),
             widening_skipped=tuple(widening_skipped),
             modify_failures=tuple(modify_failures),
+            time_closed=tuple(time_closed),
         )
         await self._maybe_emit_positions(result, broker_by_ticket, prices, equity=equity)
         return result
@@ -617,6 +643,7 @@ class LifecycleManager:
             or result.modified
             or result.weekend_closed
             or result.kill_closed
+            or result.time_closed
         ):
             return
         try:
@@ -652,6 +679,23 @@ class LifecycleManager:
         """Return the ``HH:MM`` flatten time (RiskConfig may append a label)."""
         token = self._config.weekend_flat_time.split()
         return token[0] if token else "21:45"
+
+    def _time_stop_due(self, leg: Mapping[str, Any], now_ms: int) -> bool:
+        """True when a leg has been open ``time_stop_bars`` closed M15 bars.
+
+        The counter is the number of M15 boundaries crossed since ``openedAt``
+        (``now_ms // M15_MS - opened_ms // M15_MS``), mirroring the backtest's
+        per-closed-bar ``bars_held`` counter (``bt_strategy.roll_sim_position``).
+        Positions never span a weekend (the flatten pass closes them first), so
+        no market-closure correction is needed.
+        """
+        limit = self._config.time_stop_bars
+        if limit is None:
+            return False
+        opened_raw = leg.get("openedAt")
+        if not isinstance(opened_raw, int) or isinstance(opened_raw, bool):
+            return False
+        return (now_ms // M15_MS) - (opened_raw // M15_MS) >= limit
 
     async def _managed_positions(
         self, broker_by_ticket: dict[str, PositionData]

@@ -210,13 +210,23 @@ def resolve_strategy_params(persisted: StrategyParams | None = None) -> Strategy
     return persisted if persisted is not None else StrategyParams()
 
 
-def lifecycle_config_from_risk(risk: RiskConfig) -> LifecycleConfig:
-    """Build the lifecycle tuning from the operator's risk config (no re-declared copies)."""
+def lifecycle_config_from_risk(
+    risk: RiskConfig, strategy_params: StrategyParams | None = None
+) -> LifecycleConfig:
+    """Build the lifecycle tuning from the operator's risk config (no re-declared copies).
+
+    ``strategy_params`` supplies the detector/exit knobs owned by
+    ``StrategyParams`` — today the roadmap 3.3 ``time_stop_bars`` time stop — so
+    live reads the same source the backtest does (parity by construction). The
+    no-arg form falls back to ``StrategyParams()`` defaults.
+    """
+    resolved = strategy_params if strategy_params is not None else StrategyParams()
     return LifecycleConfig(
         trailing_enabled=risk.trailingStopEnabled,
         atr_trail_multiplier=risk.atrTrailMultiplier,
         break_even_buffer_points=risk.breakEvenBufferPoints,
         weekend_flat_time=_hhmm_token(risk.weekendFlatTimeGMT),
+        time_stop_bars=resolved.time_stop_bars,
     )
 
 
@@ -695,7 +705,9 @@ async def _wire_live_loop(
         lifecycle = LifecycleManager(
             store,
             broker,
-            config=lifecycle_config_from_risk(risk_initial),
+            config=lifecycle_config_from_risk(
+                risk_initial, resolve_strategy_params(persisted_params)
+            ),
             bars_fn=_lifecycle_bars,
             contract_size=gold_spec.contract_size if gold_spec is not None else None,
         )
