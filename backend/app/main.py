@@ -65,6 +65,7 @@ from app.forecast.interface import ForecastResult
 from app.live.cooldown import LossCooldown
 from app.live.decisions import DecisionLog
 from app.live.equity import EquityEngine
+from app.live.exit_judge import build_exit_judge
 from app.live.lifecycle import LifecycleConfig, LifecycleManager
 from app.live.orders import (
     GateSnapshot,
@@ -230,6 +231,8 @@ def lifecycle_config_from_risk(
         break_even_buffer_points=risk.breakEvenBufferPoints,
         weekend_flat_time=_hhmm_token(risk.weekendFlatTimeGMT),
         time_stop_bars=resolved.time_stop_bars,
+        time_stop_hold_min_r=resolved.time_stop_hold_min_r,
+        time_stop_extended_bars=resolved.time_stop_extended_bars,
     )
 
 
@@ -682,6 +685,7 @@ async def _wire_live_loop(
         store = TradeLifecycleRepository(db)
         decision_log = DecisionLog(DecisionRepository(db))
         cooldown = LossCooldown()
+        exit_judge = build_exit_judge(settings)
         ohlc_repo = OhlcRepository(db)
         equity_writer = EquityCurveRepository(db)
         try:
@@ -692,6 +696,7 @@ async def _wire_live_loop(
                 exc_info=True,
             )
             risk_initial = DEFAULT_RISK_CONFIG
+        exit_judge_settings_cell: dict[str, Any] = {"value": risk_initial}
         friday_cutoff, sunday_reopen = scheduler_cutoffs_from_risk(risk_initial)
         gold = settings.mt5_symbol_gold
         try:
@@ -717,6 +722,8 @@ async def _wire_live_loop(
             contract_size=gold_spec.contract_size if gold_spec is not None else None,
             decision_log=decision_log,
             cooldown=cooldown,
+            exit_judge=exit_judge,
+            exit_judge_settings_fn=lambda: exit_judge_settings_cell["value"],
         )
 
         engine = EquityEngine(
@@ -986,6 +993,7 @@ async def _wire_live_loop(
             # throttled read — one Mongo round-trip, not three (review F4/F5).
             method_cell["value"] = getattr(risk, "strategyMethod", DEFAULT_STRATEGY_METHOD)
             risk_config_cell["value"] = risk
+            exit_judge_settings_cell["value"] = risk
             probe_spec: SymbolSpec | None = None
             if symbol_registry.has(gold):
                 probe_spec = symbol_registry.get_spec(gold)

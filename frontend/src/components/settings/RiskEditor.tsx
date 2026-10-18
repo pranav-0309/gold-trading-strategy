@@ -201,13 +201,15 @@ export function RiskEditor({ config }: RiskEditorProps) {
   const dirty = useMemo(() => {
     return FIELDS.some((f) => draft[f.key] !== config[f.key]) ||
       draft.trailingStopEnabled !== config.trailingStopEnabled ||
-      draft.strategyMethod !== config.strategyMethod
+      draft.strategyMethod !== config.strategyMethod ||
+      draft.exitJudgeMode !== config.exitJudgeMode
   }, [draft, config])
 
   const defaultsDirty = useMemo(() => {
     return FIELDS.some((f) => draft[f.key] !== DEFAULT_RISK_CONFIG[f.key]) ||
       draft.trailingStopEnabled !== DEFAULT_RISK_CONFIG.trailingStopEnabled ||
-      draft.strategyMethod !== DEFAULT_RISK_CONFIG.strategyMethod
+      draft.strategyMethod !== DEFAULT_RISK_CONFIG.strategyMethod ||
+      draft.exitJudgeMode !== DEFAULT_RISK_CONFIG.exitJudgeMode
   }, [draft])
 
   const setField = (key: NumericRiskKey, v: number) => setDraft({ ...draft, [key]: v })
@@ -302,6 +304,43 @@ export function RiskEditor({ config }: RiskEditorProps) {
             </SelectContent>
           </Select>
         </div>
+
+        {draft.strategyMethod === 'detector_only' || draft.exitJudgeMode !== 'off' ? (
+          <div className="flex items-center justify-between gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4">
+            <div className="min-w-0">
+              <Label className="text-[13px]">
+                Jev exit judge
+                {draft.exitJudgeMode !== DEFAULT_RISK_CONFIG.exitJudgeMode ? (
+                  <span
+                    aria-label="differs from default"
+                    className="ml-1 inline-block size-1.5 shrink-0 translate-y-[-1px] rounded-full bg-foreground/50"
+                  />
+                ) : null}
+              </Label>
+              <p className="mt-1 truncate text-xs text-muted-foreground">
+                Bounded close / hold / extend; never changes SL, TP, or size
+              </p>
+            </div>
+            <Select
+              value={draft.exitJudgeMode}
+              onValueChange={(v) =>
+                setDraft({
+                  ...draft,
+                  exitJudgeMode: v as 'off' | 'shadow' | 'live',
+                })
+              }
+            >
+              <SelectTrigger size="sm" aria-label="Jev exit judge" className="w-40">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="off">Off</SelectItem>
+                <SelectItem value="shadow">Shadow (log only)</SelectItem>
+                <SelectItem value="live">Live (bounded)</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        ) : null}
       </div>
 
       {dirty ? (

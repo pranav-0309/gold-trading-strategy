@@ -168,6 +168,17 @@ class Settings(BaseSettings):
     agent_reasoning_trader: str = Field(
         default="high", description="Reasoning effort for the Trader agent."
     )
+    #: Jev exit judge (P2-2). Reuse AI_GATEWAY_API_KEY; the model is pinned.
+    exit_judge_model: str = Field(
+        default="typesafe-ai/jev-1.14.0", description="Pinned TypeSafe System One model."
+    )
+    exit_judge_base_url: str = Field(
+        default="https://ai-gateway.vercel.sh/typesafe",
+        description="TypeSafe-compatible base URL (Vercel AI Gateway).",
+    )
+    exit_judge_timeout_s: float = Field(
+        default=2.0, gt=0, description="Per-call Jev timeout, in seconds."
+    )
 
     # Macro ingestion via Exa MCP (plan §4 Phase A, §5 A4).
     exa_api_key: str | None = Field(

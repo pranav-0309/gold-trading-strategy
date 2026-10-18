@@ -77,6 +77,7 @@ a backtest:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
@@ -147,6 +148,8 @@ class SimPosition:
     realized_partial_pnl: float = 0.0
     #: Closed bars this position has been open (time-stop counter, roadmap 3.3).
     bars_held: int = 0
+    #: P2-1: the base time stop decided to hold this trade to the extended bar.
+    time_stop_extended: bool = False
 
     @property
     def open_lots(self) -> float:
@@ -248,6 +251,40 @@ def _maybe_partial(
     return updated, level, lots
 
 
+def _time_stop_action(
+    pos: SimPosition,
+    bar: Bar,
+    *,
+    time_stop_bars: int | None,
+    time_stop_hold_min_r: float | None,
+    time_stop_extended_bars: int | None,
+) -> tuple[bool, bool]:
+    """Return ``(timed_out, extended)`` for this bar (P2-1)."""
+    if time_stop_bars is None:
+        return (False, False)
+    if pos.risk_distance <= 0 or not math.isfinite(pos.risk_distance):
+        return (True, False)
+    bars_held = pos.bars_held + 1
+    if pos.time_stop_extended:
+        limit = time_stop_extended_bars
+        return (limit is not None and bars_held >= limit, True)
+    if bars_held < time_stop_bars:
+        return (False, False)
+    if (
+        time_stop_hold_min_r is not None
+        and time_stop_extended_bars is not None
+        and time_stop_extended_bars > time_stop_bars
+    ):
+        r_now = (
+            (bar.close - pos.entry) / pos.risk_distance
+            if pos.direction == "long"
+            else (pos.entry - bar.close) / pos.risk_distance
+        )
+        if r_now >= time_stop_hold_min_r:
+            return (False, True)
+    return (True, False)
+
+
 def roll_sim_position(
     pos: SimPosition,
     bar: Bar,
@@ -260,6 +297,8 @@ def roll_sim_position(
     partial_tp_fraction: float | None = None,
     partial_tp_at_r: float | None = None,
     time_stop_bars: int | None = None,
+    time_stop_hold_min_r: float | None = None,
+    time_stop_extended_bars: int | None = None,
 ) -> SimRoll:
     """Roll ``pos`` over one closed ``bar``.
 
@@ -282,7 +321,13 @@ def roll_sim_position(
     ``partial_tp_*`` only change behaviour when a sweep explicitly opts in.
     """
     partial_enabled = partial_tp_fraction is not None and partial_tp_at_r is not None
-    timed_out = time_stop_bars is not None and pos.bars_held + 1 >= time_stop_bars
+    timed_out, extended = _time_stop_action(
+        pos,
+        bar,
+        time_stop_bars=time_stop_bars,
+        time_stop_hold_min_r=time_stop_hold_min_r,
+        time_stop_extended_bars=time_stop_extended_bars,
+    )
     if pos.direction == "long":
         excursion = max(pos.excursion, bar.high)
         candidate = trailing.compute_trailing_stop(
@@ -300,7 +345,13 @@ def roll_sim_position(
             break_even_at_r=break_even_at_r,
         )
         stop = candidate if candidate is not None else pos.sl
-        updated = replace(pos, excursion=excursion, sl=stop, bars_held=pos.bars_held + 1)
+        updated = replace(
+            pos,
+            excursion=excursion,
+            sl=stop,
+            bars_held=pos.bars_held + 1,
+            time_stop_extended=extended,
+        )
         if bar.low <= stop:
             return SimRoll(None, "sl", stop)
         roll = SimRoll(updated, None, None)
@@ -335,7 +386,13 @@ def roll_sim_position(
         break_even_at_r=break_even_at_r,
     )
     stop = candidate if candidate is not None else pos.sl
-    updated = replace(pos, excursion=excursion, sl=stop, bars_held=pos.bars_held + 1)
+    updated = replace(
+        pos,
+        excursion=excursion,
+        sl=stop,
+        bars_held=pos.bars_held + 1,
+        time_stop_extended=extended,
+    )
     if bar.high >= stop:
         return SimRoll(None, "sl", stop)
     roll = SimRoll(updated, None, None)
@@ -652,6 +709,8 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
                 partial_tp_fraction=self._sparams.partial_tp_fraction,
                 partial_tp_at_r=self._sparams.partial_tp_at_r,
                 time_stop_bars=self._sparams.time_stop_bars,
+                time_stop_hold_min_r=self._sparams.time_stop_hold_min_r,
+                time_stop_extended_bars=self._sparams.time_stop_extended_bars,
             )
             event, exit_mid = rolled.event, rolled.exit_mid
             partial_lots, partial_exit_mid = rolled.partial_lots, rolled.partial_exit_mid

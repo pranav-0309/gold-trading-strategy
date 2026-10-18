@@ -45,6 +45,8 @@ while tests use :class:`InMemoryTradeStore` with a scripted ``FakeBroker``.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -54,6 +56,14 @@ from typing import Any, Literal, Protocol
 from app.broker.base import Bar, BrokerClient, BrokerError, PositionData
 from app.live.cooldown import LossCooldown
 from app.live.events import EventPublisher, emit_position_update, leg_to_contract_position
+from app.live.exit_judge import (
+    ExitBounds,
+    ExitDecision,
+    ExitJudge,
+    apply_decision,
+    build_state,
+    deterministic_action,
+)
 from app.logging_setup import log_extra
 from app.risk.session import session_for_timestamp, should_flatten
 from app.risk.trailing import compute_trailing_stop
@@ -380,11 +390,34 @@ class LifecycleConfig:
     #: counter). ``None`` disables it (pre-3.3 behaviour). Wired from
     #: ``StrategyParams.time_stop_bars`` so live matches the backtest default.
     time_stop_bars: int | None = None
+    #: P2-1 conditional time stop: at the base deadline, hold only when the
+    #: current R reaches ``time_stop_hold_min_r``; otherwise close. A held trade
+    #: gets the single extended deadline. Both ``None`` = unconditional ts16.
+    time_stop_hold_min_r: float | None = None
+    time_stop_extended_bars: int | None = None
 
     def __post_init__(self) -> None:
         if self.flatten_retry_backoff_ms < 0:
             raise ValueError(
                 f"flatten_retry_backoff_ms must be >= 0, got {self.flatten_retry_backoff_ms}"
+            )
+        if self.time_stop_hold_min_r is not None and self.time_stop_hold_min_r < 0.0:
+            raise ValueError(
+                "time_stop_hold_min_r must be >= 0 when set, got "
+                f"{self.time_stop_hold_min_r}"
+            )
+        if (self.time_stop_hold_min_r is None) != (self.time_stop_extended_bars is None):
+            raise ValueError(
+                "time_stop_hold_min_r and time_stop_extended_bars must be set together"
+            )
+        if (
+            self.time_stop_bars is not None
+            and self.time_stop_extended_bars is not None
+            and self.time_stop_extended_bars <= self.time_stop_bars
+        ):
+            raise ValueError(
+                "time_stop_extended_bars must exceed time_stop_bars, got "
+                f"{self.time_stop_extended_bars} <= {self.time_stop_bars}"
             )
 
 
@@ -488,6 +521,8 @@ class LifecycleManager:
         contract_size: float | None = None,
         decision_log: Any | None = None,
         cooldown: LossCooldown | None = None,
+        exit_judge: ExitJudge | None = None,
+        exit_judge_settings_fn: Callable[[], Any] | None = None,
     ) -> None:
         self._store = store
         self._broker = broker
@@ -497,6 +532,14 @@ class LifecycleManager:
         self._contract_size = contract_size
         self._decision_log = decision_log
         self._cooldown = cooldown
+        self._exit_judge = exit_judge
+        self._exit_judge_settings_fn = exit_judge_settings_fn
+        #: One judge call per actual M15 bar, and the latest answer per ticket.
+        self._last_judged_bars: dict[str, int] = {}
+        #: Applied live action per ticket for the current bar, so the next 5s
+        #: poll does not undo a Jev hold with the deterministic close.
+        self._last_judged_action: dict[str, str] = {}
+        self._last_exit_decision: dict[str, ExitDecision] = {}
         self._excursion: dict[str, float] = {}
         #: ticket -> earliest next flatten retry (Unix ms). Prevents the 5s
         #: loop from appending a "Market closed" note on every poll.
@@ -504,6 +547,10 @@ class LifecycleManager:
         #: Tickets already warned about a time-stop bar-read fallback; one
         #: warning per ticket, not one per 5s poll.
         self._time_stop_fallback_warned: set[str] = set()
+        #: Tickets whose base time stop decided to hold to the extended bar.
+        #: In-memory: after a restart an extended trade may be closed at the
+        #: next poll if its current R is below the hold threshold (conservative).
+        self._time_stop_extended: set[str] = set()
 
     @property
     def config(self) -> LifecycleConfig:
@@ -607,7 +654,120 @@ class LifecycleManager:
             current_leg = open_map.get(ticket)
             if current_leg is None:  # Closed between reads; next cycle resolves it.
                 continue
-            if await self._time_stop_due(current_leg, now_ms):
+            current_price = self._current_price(position, prices)
+            bars_held = await self._time_stop_bars_held(current_leg, now_ms)
+            close, bars_held, r_now, mark_extended = await self._time_stop_decision(
+                current_leg, now_ms, current_price, bars_held=bars_held
+            )
+            judge_closed = False
+            settings = (
+                self._exit_judge_settings_fn()
+                if self._exit_judge_settings_fn is not None
+                else None
+            )
+            mode = getattr(settings, "exitJudgeMode", "off") if settings is not None else "off"
+            max_bars = int(getattr(settings, "exitJudgeMaxBars", 32))
+            if mode == "live" and bars_held is not None and bars_held > max_bars:
+                close = True
+            cached_action = (
+                self._last_judged_action.get(ticket)
+                if mode == "live" and self._last_judged_bars.get(ticket) == bars_held
+                else None
+            )
+            if cached_action == "close":
+                close, judge_closed = True, True
+            elif cached_action == "hold":
+                close, mark_extended = False, False
+            if (
+                mode in ("shadow", "live")
+                and self._exit_judge is not None
+                and current_price is not None
+                and bars_held is not None
+                and 0 < bars_held <= max_bars
+                and self._last_judged_bars.get(ticket) != bars_held
+            ):
+                window = await self._bars_window(current_leg, now_ms)
+                quote = prices.get(str(current_leg.get("symbol", "")))
+                spread = abs(quote[1] - quote[0]) if quote is not None else 0.0
+                state = build_state(
+                    leg=current_leg,
+                    current_price=current_price,
+                    bars=window,
+                    bars_held=bars_held,
+                    time_stop_bars=self._config.time_stop_bars,
+                    now_ms=now_ms,
+                    spread=spread,
+                )
+                state_hash = hashlib.sha256(
+                    json.dumps(state, sort_keys=True, default=str).encode()
+                ).hexdigest()[:16]
+                decision = await self._exit_judge.decide(state)
+                self._last_judged_bars[ticket] = bars_held
+                if decision is not None:
+                    self._last_exit_decision[ticket] = decision
+                bounds = self._exit_bounds(settings)
+                judged = apply_decision(
+                    decision, bars_held=bars_held, r_now=r_now, bounds=bounds
+                )
+                deterministic, det_extended = deterministic_action(
+                    bars_held=bars_held,
+                    r_now=r_now,
+                    base_bars=self._config.time_stop_bars or 16,
+                    extended_bars=self._config.time_stop_extended_bars,
+                    hold_min_r=self._config.time_stop_hold_min_r,
+                    already_extended=ticket in self._time_stop_extended,
+                )
+                logger.info(
+                    "Exit judge decision",
+                    extra=log_extra(
+                        ticket=ticket,
+                        setup_id=current_leg.get("setupId"),
+                        mode=mode,
+                        bars_held=bars_held,
+                        r_now=r_now,
+                        action=None if decision is None else decision.action,
+                        confidence=None if decision is None else decision.confidence,
+                        hold_probability=(
+                            None if decision is None else decision.hold_probability
+                        ),
+                        close_probability=(
+                            None if decision is None else decision.close_probability
+                        ),
+                        judged=judged,
+                        deterministic=deterministic,
+                        state_hash=state_hash,
+                        latency_ms=None if decision is None else decision.latency_ms,
+                        cost_usd=None if decision is None else decision.cost_usd,
+                        model=None if decision is None else decision.model,
+                    ),
+                )
+                if mode == "live":
+                    self._last_judged_action[ticket] = judged
+                    if judged == "close":
+                        close, judge_closed = True, True
+                    elif judged == "hold":
+                        close, mark_extended = False, False
+                    else:
+                        close, mark_extended = (
+                            deterministic == "close",
+                            det_extended,
+                        )
+            if mark_extended and ticket not in self._time_stop_extended:
+                self._time_stop_extended.add(ticket)
+                await self._store.append_event(
+                    ticket,
+                    timestamp_ms=now_ms,
+                    kind="note",
+                    actor="loop",
+                    price=current_price,
+                    reason=(
+                        f"time-stop extended at bar {bars_held}: "
+                        f"r={r_now:.2f} >= {self._config.time_stop_hold_min_r:.2f}"
+                        if r_now is not None
+                        else f"time-stop extended at bar {bars_held}"
+                    ),
+                )
+            if close:
                 # Roadmap 3.3: time stop is the first management action — a
                 # timed-out position is market-closed, not trailed.
                 closed = await self._flatten(
@@ -615,7 +775,7 @@ class LifecycleManager:
                     prices,
                     now_ms=now_ms,
                     actor="loop",
-                    close_reason="time-stop",
+                    close_reason="exit-judge" if judge_closed else "time-stop",
                     legs=open_map,
                 )
                 time_closed.extend(closed)
@@ -701,8 +861,10 @@ class LifecycleManager:
         token = self._config.weekend_flat_time.split()
         return token[0] if token else "20:30"
 
-    async def _time_stop_due(self, leg: Mapping[str, Any], now_ms: int) -> bool:
-        """True when a leg has been open ``time_stop_bars`` **actual** M15 bars.
+    async def _time_stop_bars_held(
+        self, leg: Mapping[str, Any], now_ms: int
+    ) -> int | None:
+        """Return the actual closed M15 bars since ``openedAt``.
 
         Counts closed bars from the stored-bar reader instead of M15 clock
         boundaries: the broker has a daily 21:00-22:00 UTC gap, so a wall-clock
@@ -711,28 +873,28 @@ class LifecycleManager:
         closed at/before ``now_ms``.
 
         The wall-clock count is a safe upper bound (actual <= wall): below the
-        limit it returns early without touching the reader. If the reader is
+        base it returns early without touching the reader. If the reader is
         missing, raises, or returns an empty window, the wall-clock count is the
         fallback so a position is never left unmanaged. A raising/empty read
         warns once per ticket (a missing reader is silent). A mid-bar entry
         excludes its partial entry bar, so it may fire up to one M15 later than
         the old wall-clock counter — matching the backtest's ``bars_held``.
         """
-        limit = self._config.time_stop_bars
-        if limit is None:
-            return False
+        base = self._config.time_stop_bars
+        if base is None:
+            return None
         opened_raw = leg.get("openedAt")
         if not isinstance(opened_raw, int) or isinstance(opened_raw, bool):
-            return False
+            return None
         wall_bars = (now_ms // M15_MS) - (opened_raw // M15_MS)
-        if wall_bars < limit:
-            return False
+        if wall_bars < base:
+            return wall_bars
 
         ticket = str(leg.get("ticket", ""))
         symbol_raw = leg.get("symbol")
         symbol = symbol_raw if isinstance(symbol_raw, str) and symbol_raw else None
         if self._bars_fn is None or symbol is None:
-            return True
+            return wall_bars
         bars: Sequence[Bar] | None = None
         for attempt in range(2):
             try:
@@ -747,7 +909,7 @@ class LifecycleManager:
                         extra=log_extra(ticket=ticket, symbol=symbol),
                     )
                     self._time_stop_fallback_warned.add(ticket)
-                return True
+                return wall_bars
         if not bars:
             if ticket not in self._time_stop_fallback_warned:
                 logger.warning(
@@ -755,7 +917,7 @@ class LifecycleManager:
                     extra=log_extra(ticket=ticket, symbol=symbol),
                 )
                 self._time_stop_fallback_warned.add(ticket)
-            return True
+            return wall_bars
 
         actual_bars = sum(
             1
@@ -764,7 +926,98 @@ class LifecycleManager:
             and bar.time * 1000 + M15_MS <= now_ms
         )
         self._time_stop_fallback_warned.discard(ticket)
-        return actual_bars >= limit
+        return actual_bars
+
+    async def _time_stop_due(self, leg: Mapping[str, Any], now_ms: int) -> bool:
+        """True when the unconditional base deadline is reached (P0-2)."""
+        bars = await self._time_stop_bars_held(leg, now_ms)
+        limit = self._config.time_stop_bars
+        return bars is not None and limit is not None and bars >= limit
+
+    def _r_now(self, leg: Mapping[str, Any], current_price: float | None) -> float | None:
+        """Return current R from the entry-time stop basis, or None."""
+        if current_price is None:
+            return None
+        entry = _number(leg.get("entry"))
+        sl = _entry_sl(leg)
+        if sl is None or entry <= 0:
+            return None
+        risk = abs(entry - sl)
+        if risk <= 0:
+            return None
+        if _direction(leg) == "long":
+            return (current_price - entry) / risk
+        return (entry - current_price) / risk
+
+    async def _time_stop_decision(
+        self,
+        leg: Mapping[str, Any],
+        now_ms: int,
+        current_price: float | None,
+        *,
+        bars_held: int | None = None,
+    ) -> tuple[bool, int, float | None, bool]:
+        """Return ``(close, bars_held, r_now, mark_extended)`` for P2-1."""
+        base = self._config.time_stop_bars
+        bars = (
+            bars_held
+            if bars_held is not None
+            else await self._time_stop_bars_held(leg, now_ms)
+        )
+        if base is None or bars is None:
+            return (False, 0, None, False)
+        ticket = str(leg.get("ticket", ""))
+        r_now = self._r_now(leg, current_price)
+        if ticket in self._time_stop_extended:
+            extended = self._config.time_stop_extended_bars
+            return (extended is not None and bars >= extended, bars, r_now, False)
+        if bars < base:
+            return (False, bars, r_now, False)
+        hold = self._config.time_stop_hold_min_r
+        extended = self._config.time_stop_extended_bars
+        if (
+            hold is not None
+            and extended is not None
+            and r_now is not None
+            and r_now >= hold
+        ):
+            return (False, bars, r_now, True)
+        return (True, bars, r_now, False)
+
+    async def _bars_window(
+        self, leg: Mapping[str, Any], now_ms: int
+    ) -> Sequence[Bar]:
+        """Read the leg's **closed** M15 window for the judge state; never raises."""
+        opened = leg.get("openedAt")
+        symbol = leg.get("symbol")
+        if (
+            not isinstance(opened, int)
+            or isinstance(opened, bool)
+            or not isinstance(symbol, str)
+            or not symbol
+            or self._bars_fn is None
+        ):
+            return ()
+        try:
+            bars = await self._bars_fn(symbol, opened, now_ms)
+        except Exception:
+            return ()
+        return tuple(
+            bar for bar in bars if bar.time * 1000 + M15_MS <= now_ms
+        )
+
+    def _exit_bounds(self, settings: Any | None) -> ExitBounds:
+        """Build the hard bounds from the live RiskConfig (defaults when unset)."""
+        return ExitBounds(
+            base_bars=self._config.time_stop_bars or 16,
+            min_bars=int(getattr(settings, "exitJudgeMinBars", 2)),
+            max_bars=int(getattr(settings, "exitJudgeMaxBars", 32)),
+            loss_grace_bars=int(getattr(settings, "exitJudgeLossGraceBars", 8)),
+            profit_floor_r=float(getattr(settings, "exitJudgeProfitFloorR", 0.25)),
+            loss_floor_r=float(getattr(settings, "exitJudgeLossFloorR", -0.5)),
+            hold_threshold=float(getattr(settings, "exitJudgeHoldThreshold", 0.65)),
+            close_threshold=float(getattr(settings, "exitJudgeCloseThreshold", 0.65)),
+        )
 
     async def _managed_positions(
         self, broker_by_ticket: dict[str, PositionData]
@@ -892,6 +1145,7 @@ class LifecycleManager:
             self._excursion.pop(ticket, None)
             self._flatten_retry_at.pop(ticket, None)
             self._time_stop_fallback_warned.discard(ticket)
+            self._time_stop_extended.discard(ticket)
             logger.info(reason, extra=log_extra(ticket=ticket))
             return "deal"
         entry_raw = leg.get("entry", 0.0)
@@ -944,6 +1198,7 @@ class LifecycleManager:
         self._excursion.pop(ticket, None)
         self._flatten_retry_at.pop(ticket, None)
         self._time_stop_fallback_warned.discard(ticket)
+        self._time_stop_extended.discard(ticket)
         logger.warning(reason, extra=log_extra(ticket=ticket))
         return "unknown"
 
@@ -995,6 +1250,7 @@ class LifecycleManager:
             if not done:
                 self._flatten_retry_at.pop(ticket, None)
                 self._time_stop_fallback_warned.discard(ticket)
+                self._time_stop_extended.discard(ticket)
                 logger.warning(
                     "Flatten raced a broker close; next cycle resolves it",
                     extra=log_extra(ticket=ticket),
@@ -1043,6 +1299,7 @@ class LifecycleManager:
                 self._cooldown.record_close(position.side, now_ms, pnl)
             self._excursion.pop(ticket, None)
             self._time_stop_fallback_warned.discard(ticket)
+            self._time_stop_extended.discard(ticket)
             logger.info(reason, extra=log_extra(ticket=ticket))
             closed.append(ticket)
         return closed
@@ -1059,6 +1316,9 @@ class LifecycleManager:
         close_reason: str,
     ) -> None:
         """Attach the close outcome to the setup's decision row; fail-open."""
+        decision = self._last_exit_decision.pop(ticket, None)
+        self._last_judged_bars.pop(ticket, None)
+        self._last_judged_action.pop(ticket, None)
         if self._decision_log is None or leg is None:
             return
         setup_id = leg.get("setupId")
@@ -1077,6 +1337,9 @@ class LifecycleManager:
                     self._config.time_stop_bars if close_reason == "time-stop" else None
                 ),
                 time_stop_r=r_multiple if close_reason == "time-stop" else None,
+                jev_hold_probability=(
+                    decision.hold_probability if decision is not None else None
+                ),
             )
         except Exception:
             logger.warning(

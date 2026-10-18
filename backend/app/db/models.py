@@ -168,6 +168,23 @@ class RiskConfig(ContractModel):
     #: ``multi_agent`` LLM path stays selectable but is NOT the default. Resolves
     #: per setup in live (like the rest of risk config) and per run in backtest.
     strategyMethod: StrategyMethod = "detector_only"
+    #: Jev exit judge (P2-2). ``off`` = deterministic time stop; ``shadow`` =
+    #: call and log but apply the deterministic rule; ``live`` = apply the
+    #: bounded decision. Immediate (read per cycle, no restart).
+    exitJudgeMode: Literal["off", "shadow", "live"] = "off"
+    #: Pinned TypeSafe snapshot; the live client is built from Settings, this
+    #: field records the intended model on the config/audit row.
+    exitJudgeModel: str = "typesafe-ai/jev-1.14.0"
+    exitJudgeMinBars: int = Field(default=2, ge=1)
+    exitJudgeMaxBars: int = Field(default=32, ge=2)
+    exitJudgeLossGraceBars: int = Field(default=8, ge=0)
+    exitJudgeProfitFloorR: float = 0.25
+    exitJudgeLossFloorR: float = -0.5
+    exitJudgeHoldThreshold: float = Field(default=0.65, ge=0, le=1)
+    exitJudgeCloseThreshold: float = Field(default=0.65, ge=0, le=1)
+    #: Record-only; the live client timeout is Settings.exit_judge_timeout_s
+    #: (read at wiring, restart to change).
+    exitJudgeTimeoutS: float = Field(default=2.0, gt=0)
     #: Phase 4 meta-filter sizing mode (roadmap 4.5). Additive-with-default so
     #: pre-Phase-4 configs validate unchanged and behave byte-identically.
     #: ``off`` (default) never calls the meta-model; ``hard``/``linear``/``kelly``

@@ -328,6 +328,8 @@ export interface RiskConfig {
   trailingStopEnabled: boolean;
   maxPositionPct: number;
   strategyMethod: StrategyMethod;
+  /** Jev exit judge: off, shadow (log only), or live (bounded). */
+  exitJudgeMode: 'off' | 'shadow' | 'live';
   // Phase 5 knobs (roadmap 5.2-5.4); optional and off/unset by default.
   volatilityTargetDailyPct?: number | null;
   volTargetMinScale?: number;
@@ -354,6 +356,7 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   // above the risk-based size so riskPerTradePct binds; bound 0..200.
   maxPositionPct: 150,
   strategyMethod: 'detector_only',
+  exitJudgeMode: 'off',
   primaryWeightMode: 'off',
 };
 

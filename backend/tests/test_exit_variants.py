@@ -174,13 +174,24 @@ def test_partial_requires_both_fields() -> None:
 
 
 def test_time_stop_default_and_validation() -> None:
-    # Shipped default is 16 (validated by the full-history exit sweep).
-    assert StrategyParams().time_stop_bars == 16
+    # Shipped base is 16; the conditional extension defaults to 0.5R / 32 bars.
+    defaults = StrategyParams()
+    assert defaults.time_stop_bars == 16
+    assert defaults.time_stop_hold_min_r == 0.5
+    assert defaults.time_stop_extended_bars == 32
     assert StrategyParams(time_stop_bars=None).time_stop_bars is None
     assert StrategyParams(time_stop_bars=24).time_stop_bars == 24
     for bad in (0, -1):
         with pytest.raises(ValueError, match="time_stop_bars"):
             StrategyParams(time_stop_bars=bad)
+    with pytest.raises(ValueError, match="must be set together"):
+        StrategyParams(time_stop_hold_min_r=None)
+    with pytest.raises(ValueError, match="must be set together"):
+        StrategyParams(time_stop_extended_bars=None)
+    with pytest.raises(ValueError, match="time_stop_hold_min_r"):
+        StrategyParams(time_stop_hold_min_r=-0.1)
+    with pytest.raises(ValueError, match="must exceed"):
+        StrategyParams(time_stop_extended_bars=16)
 
 
 def test_time_stop_closes_at_bar_close_after_n_bars() -> None:
@@ -232,6 +243,172 @@ def test_time_stop_closes_at_bar_close_after_n_bars() -> None:
         time_stop_bars=None,
     )
     assert off.event is None and off.position is not None
+
+
+def test_conditional_time_stop_holds_a_profitable_trade() -> None:
+    pos = SimPosition(
+        direction="long",
+        lots=1.0,
+        entry=2000.0,
+        sl=1997.0,
+        tp=2006.0,
+        entry_atr=2.0,
+        risk_distance=3.0,
+        excursion=2000.0,
+        bars_held=15,
+    )
+    bar = _bar(WED_12H + 900, 2000.0, 2002.0, 1999.0, 2001.8)  # +0.6R
+    roll = roll_sim_position(
+        pos,
+        bar,
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=16,
+        time_stop_hold_min_r=0.5,
+        time_stop_extended_bars=32,
+    )
+    assert roll.event is None
+    assert roll.position is not None
+    assert roll.position.bars_held == 16
+    assert roll.position.time_stop_extended is True
+
+
+def test_conditional_time_stop_closes_a_stalled_trade() -> None:
+    pos = SimPosition(
+        direction="long",
+        lots=1.0,
+        entry=2000.0,
+        sl=1997.0,
+        tp=2006.0,
+        entry_atr=2.0,
+        risk_distance=3.0,
+        excursion=2000.0,
+        bars_held=15,
+    )
+    bar = _bar(WED_12H + 900, 2000.0, 2001.5, 1999.5, 2001.2)  # +0.4R
+    roll = roll_sim_position(
+        pos,
+        bar,
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=16,
+        time_stop_hold_min_r=0.5,
+        time_stop_extended_bars=32,
+    )
+    assert roll.event == "time"
+    assert roll.position is None
+    assert roll.exit_mid == bar.close
+
+
+def test_conditional_time_stop_closes_at_the_extended_bar() -> None:
+    pos = SimPosition(
+        direction="long",
+        lots=1.0,
+        entry=2000.0,
+        sl=1997.0,
+        tp=2006.0,
+        entry_atr=2.0,
+        risk_distance=3.0,
+        excursion=2000.0,
+        bars_held=31,
+        time_stop_extended=True,
+    )
+    bar = _bar(WED_12H + 32 * 900, 2000.0, 2002.0, 1999.0, 2001.8)
+    roll = roll_sim_position(
+        pos,
+        bar,
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=16,
+        time_stop_hold_min_r=0.5,
+        time_stop_extended_bars=32,
+    )
+    assert roll.event == "time"
+    assert roll.position is None
+
+
+def test_conditional_time_stop_mirrors_short() -> None:
+    pos = SimPosition(
+        direction="short",
+        lots=1.0,
+        entry=2000.0,
+        sl=2003.0,
+        tp=1994.0,
+        entry_atr=2.0,
+        risk_distance=3.0,
+        excursion=2000.0,
+        bars_held=15,
+    )
+    hold = roll_sim_position(
+        pos,
+        _bar(WED_12H + 900, 2000.0, 2001.0, 1998.2, 1998.4),
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=16,
+        time_stop_hold_min_r=0.5,
+        time_stop_extended_bars=32,
+    )
+    assert hold.event is None
+    assert hold.position is not None and hold.position.time_stop_extended is True
+
+    close = roll_sim_position(
+        pos,
+        _bar(WED_12H + 900, 2000.0, 2001.0, 1998.8, 1999.2),
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=16,
+        time_stop_hold_min_r=0.5,
+        time_stop_extended_bars=32,
+    )
+    assert close.event == "time"
+
+
+def test_conditional_time_stop_does_not_override_sl_or_tp() -> None:
+    pos = SimPosition(
+        direction="long",
+        lots=1.0,
+        entry=2000.0,
+        sl=1997.0,
+        tp=2006.0,
+        entry_atr=2.0,
+        risk_distance=3.0,
+        excursion=2000.0,
+        bars_held=15,
+    )
+    hit_stop = roll_sim_position(
+        pos,
+        _bar(WED_12H + 900, 2000.0, 2001.0, 1996.0, 1998.0),
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=16,
+        time_stop_hold_min_r=0.5,
+        time_stop_extended_bars=32,
+    )
+    assert hit_stop.event == "sl"
+    hit_tp = roll_sim_position(
+        pos,
+        _bar(WED_12H + 900, 2000.0, 2006.5, 1999.0, 2005.0),
+        trailing_enabled=False,
+        atr_trail_multiplier=2.0,
+        break_even_buffer_points=10.0,
+        point=0.01,
+        time_stop_bars=16,
+        time_stop_hold_min_r=0.5,
+        time_stop_extended_bars=32,
+    )
+    assert hit_tp.event == "tp"
 
 
 def test_time_stop_does_not_override_sl_or_tp() -> None:
@@ -374,7 +551,13 @@ def test_runner_replay_partial_and_time_stop_same_bar() -> None:
     trades, _ = _simulate(
         [open_decision, decision],
         path,
-        StrategyParams(partial_tp_fraction=0.5, partial_tp_at_r=1.0, time_stop_bars=1),
+        StrategyParams(
+            partial_tp_fraction=0.5,
+            partial_tp_at_r=1.0,
+            time_stop_bars=1,
+            time_stop_hold_min_r=None,
+            time_stop_extended_bars=None,
+        ),
         _cfg(),
         CostConfig(),
         EQUITY,

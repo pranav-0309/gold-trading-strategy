@@ -98,6 +98,12 @@ class StrategyParams:
     #: versus no time stop. ``None`` disables it. Live mirrors this through
     #: ``LifecycleConfig.time_stop_bars`` so both sides stay in parity.
     time_stop_bars: int | None = 16
+    #: Conditional time stop (P2-1): at the base deadline, hold only if the
+    #: current R is at least ``time_stop_hold_min_r``; otherwise close. A held
+    #: trade gets one extended deadline at ``time_stop_extended_bars``.
+    #: Both ``None`` reproduces the unconditional ts16 behaviour exactly.
+    time_stop_hold_min_r: float | None = 0.5
+    time_stop_extended_bars: int | None = 32
     #: Exhaustion / reversal filters (post-mortem RC-1, remediation F6 / F8).
     #: Every knob defaults to its "off" value (``None`` / ``False``), so the
     #: detector output is byte-identical to the pre-F6 behaviour unless a sweep
@@ -245,6 +251,23 @@ class StrategyParams:
                 )
         if self.time_stop_bars is not None and self.time_stop_bars < 1:
             raise ValueError(f"time_stop_bars must be >= 1 when set, got {self.time_stop_bars}")
+        if self.time_stop_hold_min_r is not None and self.time_stop_hold_min_r < 0.0:
+            raise ValueError(
+                f"time_stop_hold_min_r must be >= 0 when set, got {self.time_stop_hold_min_r}"
+            )
+        if (self.time_stop_hold_min_r is None) != (self.time_stop_extended_bars is None):
+            raise ValueError(
+                "time_stop_hold_min_r and time_stop_extended_bars must be set together"
+            )
+        if (
+            self.time_stop_bars is not None
+            and self.time_stop_extended_bars is not None
+            and self.time_stop_extended_bars <= self.time_stop_bars
+        ):
+            raise ValueError(
+                "time_stop_extended_bars must exceed time_stop_bars, got "
+                f"{self.time_stop_extended_bars} <= {self.time_stop_bars}"
+            )
         for name in (
             "require_new_low_bars",
             "require_new_high_bars",

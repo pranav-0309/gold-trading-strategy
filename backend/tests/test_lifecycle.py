@@ -1186,6 +1186,126 @@ async def test_time_stop_counts_actual_bars_across_daily_gap() -> None:
     assert calls[:2] == [(opened, NOW), (opened, NOW + 4 * M15_MS)]
 
 
+async def _open_at(opened: int) -> tuple[InMemoryTradeStore, FakeBroker]:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await store.record_open(
+        "101",
+        symbol=GOLD,
+        direction="long",
+        lots=1.0,
+        entry=ENTRY,
+        sl=LONG_SL,
+        tp=LONG_TP,
+        opened_at_ms=opened,
+        session="london",
+    )
+    broker.open_positions = [_position(101)]
+    return store, broker
+
+
+def _flat_bars(opened: int, count: int) -> list[Bar]:
+    return [
+        Bar(
+            time=(opened + index * M15_MS) // 1000,
+            open=ENTRY,
+            high=ENTRY + 1.0,
+            low=ENTRY - 1.0,
+            close=ENTRY,
+            volume=1,
+        )
+        for index in range(count)
+    ]
+
+
+async def test_live_conditional_time_stop_extends_then_closes_at_32() -> None:
+    opened = NOW - 16 * M15_MS
+    store, broker = await _open_at(opened)
+    bars = _flat_bars(opened, 16)
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return bars
+
+    manager = _manager_with_bars(
+        store,
+        broker,
+        bars_fn,
+        time_stop_bars=16,
+        time_stop_hold_min_r=0.5,
+        time_stop_extended_bars=32,
+        trailing_enabled=False,
+    )
+
+    first = await manager.run_cycle(
+        prices=_prices(ENTRY + 1.8), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+    assert first.time_closed == ()
+    assert first.held == ("101",)
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    notes = [
+        event
+        for event in leg["lifecycle"]
+        if event["kind"] == "note" and "time-stop extended" in str(event["reason"])
+    ]
+    assert len(notes) == 1
+
+    bars.extend(_flat_bars(opened, 32)[16:])
+    second = await manager.run_cycle(
+        prices=_prices(ENTRY + 1.8),
+        now_ms=NOW + 16 * M15_MS,
+        now_utc=_wednesday_noon(),
+    )
+    assert second.time_closed == ("101",)
+
+
+async def test_live_conditional_time_stop_closes_a_stall() -> None:
+    opened = NOW - 16 * M15_MS
+    store, broker = await _open_at(opened)
+    bars = _flat_bars(opened, 16)
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return bars
+
+    manager = _manager_with_bars(
+        store,
+        broker,
+        bars_fn,
+        time_stop_bars=16,
+        time_stop_hold_min_r=0.5,
+        time_stop_extended_bars=32,
+        trailing_enabled=False,
+    )
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 1.2),  # +0.4R < 0.5R
+        now_ms=NOW,
+        now_utc=_wednesday_noon(),
+    )
+    assert result.time_closed == ("101",)
+
+
+async def test_live_unconditional_time_stop_off_keeps_ts16() -> None:
+    opened = NOW - 16 * M15_MS
+    store, broker = await _open_at(opened)
+    bars = _flat_bars(opened, 16)
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return bars
+
+    manager = _manager_with_bars(
+        store,
+        broker,
+        bars_fn,
+        time_stop_bars=16,
+        trailing_enabled=False,
+    )
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 1.8), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+    assert result.time_closed == ("101",)
+
+
 async def test_time_stop_actual_bars_matches_wall_clock_without_gap() -> None:
     store, broker = InMemoryTradeStore(), FakeBroker()
     opened = NOW - 16 * M15_MS
