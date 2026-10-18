@@ -587,6 +587,18 @@ break-even before costs.
 **Success metric:** expectancy, profit factor, net PnL, max DD — not win rate alone. A 45–50%
 win rate with PF > 1.3 is a good trend-following result.
 
+**Result (2026-10-18) — no variant cleared the gate, keep rr=2.0:**
+- 6-month payoff sweep (ts16): rr=0.5 70.4% win / −$3,493; rr=0.75 61.7% / −$3,460;
+  rr=1.0 55.5% / +$21,228; rr=1.5 50.3% / +$53,485; **rr=2.0 46.9% / +$73,725**.
+- Partial TP (50% at 1R): full-history DSR 0.438 vs the baseline; smoother equity but not a
+  higher-expectancy default, so it stays a lab variant.
+- High-conviction filters (failed-low/high, structure, distance-from-extreme, tested levels,
+  regime): validated negative at scale — the 1.0 ATR distance filter cuts 6-month net from
+  $73.7k to $34.8k, and the others collapse the sample. H4/H1 alignment is already the
+  detector's bias/level gate.
+- **Decision:** keep `riskReward=2.0`, no partial TP, no new entry filter. The 70–75% win-rate
+  target requires a different archetype; do not ship a lower-expectancy variant to hit it.
+
 ---
 
 ## 11. Self-improving system — why it is off, how to activate
