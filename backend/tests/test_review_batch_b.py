@@ -71,8 +71,10 @@ def _cfg(**over: object) -> dict[str, object]:
 
 
 def test_weekend_closed_friday_cutoff_boundaries() -> None:
-    assert is_weekend_closed(_utc(*FRI, 21, 29)) is False
-    assert is_weekend_closed(_utc(*FRI, 21, 31)) is True
+    # The shipped cutoff moved to 20:00 so the Friday entry cannot outlive the
+    # broker's 20:45 last bar; the boundary is still inclusive.
+    assert is_weekend_closed(_utc(*FRI, 19, 59)) is False
+    assert is_weekend_closed(_utc(*FRI, 20, 1)) is True
 
 
 def test_weekend_closed_sunday_reopen_boundaries() -> None:

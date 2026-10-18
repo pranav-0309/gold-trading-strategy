@@ -354,7 +354,7 @@ def _fallback_holdout_boundary(start_s: int, date_to_s: int) -> int:
 
 
 def _flat_hhmm(value: Any) -> str:
-    """Extract ``HH:MM`` from ``weekendFlatTimeGMT`` (``"21:45"`` or ``"21:45 Friday"``)."""
+    """Extract ``HH:MM`` from ``weekendFlatTimeGMT`` (``"20:30"`` or ``"20:30 Friday"``)."""
     token = str(value).split()[0] if str(value).split() else ""
     try:
         hours, minutes = token.split(":")
@@ -409,7 +409,7 @@ class _RunRequest:
     strategy_params: StrategyParams
     risk_config: dict[str, Any]
     blocked: tuple[BlockedWindow, ...] = ()
-    flat_time: str = "21:45"
+    flat_time: str = "20:30"
     bar_delay_s: float = 0.0
     method: str = "multi_agent"
     #: Canonical input hash + the run's date window and duplicate pointer, set
@@ -988,7 +988,7 @@ class BacktestRunner:
         )
         if risk_overrides:
             risk_config.update(risk_overrides)
-        flat_time = _flat_hhmm(risk_config.get("weekendFlatTimeGMT", "21:45"))
+        flat_time = _flat_hhmm(risk_config.get("weekendFlatTimeGMT", "20:30"))
         blocked_inputs = blocked_windows or []
         blocked: list[BlockedWindow] = []
         persisted_windows: list[dict[str, Any]] = []

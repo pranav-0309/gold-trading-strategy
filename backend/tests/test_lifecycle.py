@@ -12,7 +12,7 @@ from typing import Literal
 
 import pytest
 
-from app.broker.base import Bar, DealData, OrderRejected, PositionData
+from app.broker.base import Bar, DealData, MarketClosed, OrderRejected, PositionData
 from app.broker.fake import FakeBroker
 from app.live.lifecycle import BarsReader, InMemoryTradeStore, LifecycleConfig, LifecycleManager
 from app.risk.trailing import compute_trailing_stop
@@ -109,6 +109,18 @@ def _manager(
 ) -> LifecycleManager:
     config = LifecycleConfig(**overrides)  # type: ignore[arg-type]
     return LifecycleManager(store, broker, config=config)
+
+
+class CountingCloseBroker(FakeBroker):
+    """FakeBroker that counts close attempts (including failed ones)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_calls = 0
+
+    async def close_position(self, ticket: int) -> bool:
+        self.close_calls += 1
+        return await super().close_position(ticket)
 
 
 GOLD_CONTRACT_SIZE = 100.0
@@ -383,7 +395,7 @@ async def test_before_flat_time_no_weekend_close() -> None:
     manager = _manager(store, broker)
 
     result = await manager.run_cycle(
-        prices=_prices(ENTRY + 1.0), now_ms=NOW, now_utc=_friday(21, 44)
+        prices=_prices(ENTRY + 1.0), now_ms=NOW, now_utc=_friday(20, 29)
     )
 
     assert result.weekend_closed == ()
@@ -896,6 +908,82 @@ async def test_time_stop_precedes_trailing() -> None:
     assert result.time_closed == ("101",)
     assert result.modified == ()
     assert broker.modifies == []
+
+
+def test_lifecycle_default_weekend_time_is_pre_close() -> None:
+    assert LifecycleConfig().weekend_flat_time == "20:30"
+
+
+async def test_weekend_flatten_failure_notes_once_per_backoff() -> None:
+    """A closed market must not append a note every 5s (the 176-note bug)."""
+    store, broker = InMemoryTradeStore(), CountingCloseBroker()
+    await _seed_open(store, "201")
+    broker.open_positions = [_position(201)]
+    broker.fail_with["close_position"] = MarketClosed("Market closed")
+    manager = _manager(store, broker, flatten_retry_backoff_ms=900_000)
+
+    await manager.run_cycle(prices=_prices(ENTRY + 1.0), now_ms=NOW, now_utc=_friday(20, 31))
+    leg = await store.get_by_ticket("201")
+    assert leg is not None
+    notes = [event for event in leg["lifecycle"] if event["kind"] == "note"]
+    assert len(notes) == 1
+    assert "Market closed" in str(notes[0]["reason"])
+    assert broker.close_calls == 1
+
+    # Inside the backoff: no close attempt and no second note.
+    await manager.run_cycle(
+        prices=_prices(ENTRY + 1.0), now_ms=NOW + 5_000, now_utc=_friday(20, 32)
+    )
+    leg = await store.get_by_ticket("201")
+    assert leg is not None
+    assert len([event for event in leg["lifecycle"] if event["kind"] == "note"]) == 1
+    assert broker.close_calls == 1
+    assert broker.open_positions != []
+
+    # Past the backoff and still failing: exactly one more attempt + note.
+    await manager.run_cycle(
+        prices=_prices(ENTRY + 1.0), now_ms=NOW + 900_000, now_utc=_friday(20, 46)
+    )
+    leg = await store.get_by_ticket("201")
+    assert leg is not None
+    assert len([event for event in leg["lifecycle"] if event["kind"] == "note"]) == 2
+    assert broker.close_calls == 2
+
+    # The broker opens: the close succeeds and the retry latch is cleared.
+    broker.fail_with.pop("close_position", None)
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 1.0), now_ms=NOW + 1_800_000, now_utc=_friday(21, 1)
+    )
+    assert result.weekend_closed == ("201",)
+    assert broker.close_calls == 3
+    assert broker.open_positions == []
+
+
+async def test_kill_switch_flatten_retries_immediately_after_failure() -> None:
+    """The 15-minute latch is weekend-only; kill-switch keeps 5s retries."""
+    store, broker = InMemoryTradeStore(), CountingCloseBroker()
+    await _seed_open(store, "201")
+    broker.open_positions = [_position(201)]
+    broker.fail_with["close_position"] = MarketClosed("Market closed")
+    manager = _manager(store, broker, flatten_retry_backoff_ms=900_000)
+
+    first = await manager.run_cycle(
+        prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon(), paused=True
+    )
+    assert first.kill_closed == ()
+    assert broker.close_calls == 1
+
+    second = await manager.run_cycle(
+        prices=_prices(ENTRY), now_ms=NOW + 5_000, now_utc=_wednesday_noon(), paused=True
+    )
+    assert second.kill_closed == ()
+    assert broker.close_calls == 2  # immediate retry, not a 15-minute wait
+
+    broker.fail_with.pop("close_position", None)
+    third = await manager.run_cycle(
+        prices=_prices(ENTRY), now_ms=NOW + 10_000, now_utc=_wednesday_noon(), paused=True
+    )
+    assert third.kill_closed == ("201",)
 
 
 async def test_time_stop_boundary_is_n_closed_bars() -> None:

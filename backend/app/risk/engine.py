@@ -433,7 +433,7 @@ def evaluate(
             ),
         )
     # Gate 5 — session filter (Friday cutoff + Sunday reopen from config).
-    friday_cutoff = str(_cfg(config, "fridayEntryCutoffGMT", "21:30")).split()[0]
+    friday_cutoff = str(_cfg(config, "fridayEntryCutoffGMT", "20:00")).split()[0]
     sunday_reopen = str(_cfg(config, "sundayReopenGMT", "22:05")).split()[0]
     allowed, reason = entry_allowed(
         now,

@@ -368,7 +368,7 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
         ("spec", None),
         ("equity", 100000.0),
         ("blocked_windows", ()),
-        ("flat_time", "21:45"),
+        ("flat_time", "20:30"),
         ("trailing_enabled", False),
         ("atr_trail_multiplier", 2.0),
         ("break_even_buffer_points", 10.0),

@@ -145,7 +145,7 @@ def run_cerebro(
     spec: SymbolSpec,
     equity: float,
     blocked_windows: tuple[BlockedWindow, ...] = (),
-    flat_time: str = "21:45",
+    flat_time: str = "20:30",
     trailing_enabled: bool = False,
     atr_trail_multiplier: float = 2.0,
     break_even_buffer_points: float = 10.0,

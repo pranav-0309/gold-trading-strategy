@@ -4,9 +4,10 @@ Rules (all times GMT/UTC):
 
 * Daily rollover 21:00–22:00 GMT hard-blocked, boundaries inclusive,
   non-configurable in v1.
-* Weekend: no new entries after Friday 21:30 GMT until Sunday 22:05 GMT.
+* Weekend: no new entries after Friday 20:00 GMT until Sunday 22:05 GMT
+  (the broker's last Friday M15 bar is 20:45 UTC; closed by 21:00).
 * Weekend flatten is a first-class signal: :func:`should_flatten` reports
-  whether ``weekendFlatTimeGMT`` (default ``"21:45"`` Friday) has passed.
+  whether ``weekendFlatTimeGMT`` (default ``"20:30"`` Friday) has passed.
 * News seam: an explicit blocked-window list (start/end UTC + reason) that
   defaults to empty; Phase 4 will feed it from the calendar.
 
@@ -72,7 +73,7 @@ def session_for_timestamp(epoch_ms: int) -> TradingSession:
 def is_weekend_closed(
     ts: datetime,
     *,
-    friday_cutoff: str = "21:30",
+    friday_cutoff: str = "20:00",
     sunday_reopen: str = "22:05",
 ) -> bool:
     """True when weekend rules forbid new entries at ``ts``."""
@@ -90,7 +91,7 @@ def entry_allowed(
     ts: datetime,
     blocked_windows: tuple[BlockedWindow, ...] | list[BlockedWindow] = (),
     *,
-    friday_cutoff: str = "21:30",
+    friday_cutoff: str = "20:00",
     sunday_reopen: str = "22:05",
 ) -> tuple[bool, str | None]:
     """Return ``(allowed, reason)``; ``reason`` is None when allowed."""
@@ -105,7 +106,7 @@ def entry_allowed(
     return True, None
 
 
-def should_flatten(ts: datetime, *, flat_time: str = "21:45") -> bool:
+def should_flatten(ts: datetime, *, flat_time: str = "20:30") -> bool:
     """True once the Friday weekend-flatten time has passed (configurable)."""
     t = _as_utc(ts)
     if t.weekday() != 4:

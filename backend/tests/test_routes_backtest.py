@@ -398,8 +398,8 @@ def test_old_stored_config_loads_with_new_defaults() -> None:
     ):
         phase2.pop(key)
     loaded = RiskConfig.model_validate(phase2)
-    assert loaded.weekendFlatTimeGMT == "21:45 Friday"
-    assert loaded.fridayEntryCutoffGMT == "21:30"
+    assert loaded.weekendFlatTimeGMT == "20:30 Friday"
+    assert loaded.fridayEntryCutoffGMT == "20:00"
     assert loaded.atrSlMultiplier == 1.5
     assert loaded.riskReward == 2.0
     assert loaded.atrTrailMultiplier == 2.0

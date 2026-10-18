@@ -323,7 +323,7 @@ class SchedulerConfig:
     refuse_same_direction: bool = True
     symbol: str = "XAUUSD-VIP"
     session: str = "live"
-    friday_cutoff: str = "21:30"
+    friday_cutoff: str = "20:00"
     sunday_reopen: str = "22:05"
 
     def __post_init__(self) -> None:

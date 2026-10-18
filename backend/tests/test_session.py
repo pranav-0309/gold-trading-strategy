@@ -39,9 +39,13 @@ def test_entry_blocked_during_rollover() -> None:
 
 
 def test_friday_entry_cutoff() -> None:
-    # Friday 21:00-22:00 is rollover-blocked anyway; cutoff bites after 22:00.
-    allowed, _ = entry_allowed(_utc(*FRI, 20, 59, 59))
+    # The broker's last Friday M15 bar is 20:45 UTC; the new cutoff is 20:00
+    # so no entry is left holding into the 21:00 close.
+    allowed, _ = entry_allowed(_utc(*FRI, 19, 59, 59))
     assert allowed is True
+    allowed, reason = entry_allowed(_utc(*FRI, 20, 0))
+    assert allowed is False
+    assert reason is not None
     allowed, reason = entry_allowed(_utc(*FRI, 21, 29, 59))
     assert allowed is False
     assert reason is not None
@@ -82,9 +86,9 @@ def test_empty_blocked_list_default() -> None:
     assert allowed is True
 
 
-def test_should_flatten_friday_2145() -> None:
-    assert should_flatten(_utc(*FRI, 21, 44, 59)) is False
-    assert should_flatten(_utc(*FRI, 21, 45)) is True
+def test_should_flatten_friday_2030_default() -> None:
+    assert should_flatten(_utc(*FRI, 20, 29, 59)) is False
+    assert should_flatten(_utc(*FRI, 20, 30)) is True
     assert should_flatten(_utc(*FRI, 22, 30)) is True
 
 

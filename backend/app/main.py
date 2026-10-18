@@ -188,7 +188,7 @@ GATE_PROBE_REFRESH_S = 30.0
 def _hhmm_token(value: str) -> str:
     """Return the ``HH:MM`` head of a RiskConfig time field.
 
-    Phase 3 fields may carry a trailing label (``"21:45 Friday"``); the
+    Phase 3 fields may carry a trailing label (``"20:30 Friday"``); the
     scheduler/lifecycle seams want bare ``HH:MM``.
     """
     token = value.split()

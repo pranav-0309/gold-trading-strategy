@@ -147,8 +147,11 @@ class RiskConfig(ContractModel):
     kellyFraction: float = Field(ge=0, le=1)
     coolingOffHours: int = Field(ge=0)
     trailingStopEnabled: bool
-    weekendFlatTimeGMT: str = "21:45 Friday"
-    fridayEntryCutoffGMT: str = "21:30"
+    #: Broker's last Friday M15 bar is 20:45 UTC and the market is closed by
+    #: 21:00, so the flatten must fire *before* 21:00. 20:30 leaves one closed
+    #: bar (20:30) and a 30-minute buffer; the Friday entry cutoff is 20:00.
+    weekendFlatTimeGMT: str = "20:30 Friday"
+    fridayEntryCutoffGMT: str = "20:00"
     sundayReopenGMT: str = "22:05"
     atrSlMultiplier: float = Field(default=1.5, gt=0)
     riskReward: float = Field(default=2.0, gt=0)
@@ -210,7 +213,7 @@ class RiskConfig(ContractModel):
     @field_validator("weekendFlatTimeGMT", "fridayEntryCutoffGMT", "sundayReopenGMT")
     @classmethod
     def _hhmm_must_be_valid(cls, value: str) -> str:
-        """Accept ``"HH:MM"`` with an optional trailing label (e.g. ``"21:45 Friday"``)."""
+        """Accept ``"HH:MM"`` with an optional trailing label (e.g. ``"20:30 Friday"``)."""
         token = value.split()[0] if value.split() else ""
         parts = token.split(":")
         try:

@@ -120,6 +120,10 @@ def _cfg() -> dict[str, object]:
         "atrPeriod": 14,
         "coolingOffHours": 24,
         "trailingStopEnabled": False,
+        # This parity fixture pins the 21:45 flatten/21:30 cutoff mechanism;
+        # the shipped defaults moved earlier in the P0-1 weekend fix.
+        "fridayEntryCutoffGMT": "21:30",
+        "weekendFlatTimeGMT": "21:45 Friday",
     }
 
 

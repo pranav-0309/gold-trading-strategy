@@ -369,13 +369,22 @@ class LifecycleConfig:
     atr_trail_multiplier: float = 2.0
     break_even_buffer_points: float = 10.0
     point: float = 0.01
-    weekend_flat_time: str = "21:45"
+    weekend_flat_time: str = "20:30"
     deals_lookback_ms: int = 7 * 24 * 3600 * 1000
+    #: Per-ticket retry backoff after a flatten close failure (broker closed /
+    #: IPC fault). One note per window instead of one per 5s poll.
+    flatten_retry_backoff_ms: int = 15 * 60 * 1000
     #: Roadmap 3.3 time stop: market-close a managed position once it has been
     #: open for this many **closed M15 bars** (the backtest's ``bars_held``
     #: counter). ``None`` disables it (pre-3.3 behaviour). Wired from
     #: ``StrategyParams.time_stop_bars`` so live matches the backtest default.
     time_stop_bars: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.flatten_retry_backoff_ms < 0:
+            raise ValueError(
+                f"flatten_retry_backoff_ms must be >= 0, got {self.flatten_retry_backoff_ms}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,6 +493,9 @@ class LifecycleManager:
         self._bars_fn = bars_fn
         self._contract_size = contract_size
         self._excursion: dict[str, float] = {}
+        #: ticket -> earliest next flatten retry (Unix ms). Prevents the 5s
+        #: loop from appending a "Market closed" note on every poll.
+        self._flatten_retry_at: dict[str, int] = {}
 
     @property
     def config(self) -> LifecycleConfig:
@@ -678,7 +690,7 @@ class LifecycleManager:
     def _flat_time(self) -> str:
         """Return the ``HH:MM`` flatten time (RiskConfig may append a label)."""
         token = self._config.weekend_flat_time.split()
-        return token[0] if token else "21:45"
+        return token[0] if token else "20:30"
 
     def _time_stop_due(self, leg: Mapping[str, Any], now_ms: int) -> bool:
         """True when a leg has been open ``time_stop_bars`` closed M15 bars.
@@ -807,6 +819,7 @@ class LifecycleManager:
                 price=float(deal.price),
             )
             self._excursion.pop(ticket, None)
+            self._flatten_retry_at.pop(ticket, None)
             logger.info(reason, extra=log_extra(ticket=ticket))
             return "deal"
         entry_raw = leg.get("entry", 0.0)
@@ -848,6 +861,7 @@ class LifecycleManager:
             price=entry,
         )
         self._excursion.pop(ticket, None)
+        self._flatten_retry_at.pop(ticket, None)
         logger.warning(reason, extra=log_extra(ticket=ticket))
         return "unknown"
 
@@ -862,8 +876,15 @@ class LifecycleManager:
         legs: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> list[str]:
         closed: list[str] = []
+        weekend = actor == "weekend"
         for position in managed:
             ticket = str(position.ticket)
+            # One note per backoff window, not one per 5s poll. A failed close
+            # is expected while the broker is between its last Friday bar and
+            # the weekend reopen; retrying 176 times spams the lifecycle.
+            # Kill-switch/time-stop flattens keep the old immediate retry.
+            if weekend and now_ms < self._flatten_retry_at.get(ticket, 0):
+                continue
             leg = (legs or {}).get(ticket)
             current = self._current_price(position, prices)
             exit_price = current if current is not None else position.price_open
@@ -872,6 +893,10 @@ class LifecycleManager:
             try:
                 done = await self._broker.close_position(position.ticket)
             except BrokerError as exc:
+                if weekend:
+                    self._flatten_retry_at[ticket] = (
+                        now_ms + self._config.flatten_retry_backoff_ms
+                    )
                 logger.warning(
                     "Flatten close failed; position stays managed for retry",
                     extra=log_extra(ticket=ticket, error=str(exc)),
@@ -886,11 +911,13 @@ class LifecycleManager:
                 )
                 continue
             if not done:
+                self._flatten_retry_at.pop(ticket, None)
                 logger.warning(
                     "Flatten raced a broker close; next cycle resolves it",
                     extra=log_extra(ticket=ticket),
                 )
                 continue
+            self._flatten_retry_at.pop(ticket, None)
             mfe, mae = await self._excursions(
                 symbol=position.symbol,
                 ticket=ticket,
