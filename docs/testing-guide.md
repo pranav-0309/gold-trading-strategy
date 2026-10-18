@@ -166,7 +166,7 @@ Copy-Item frontend\.env.example frontend\.env -Force
 | `RAW_TICK_TTL_DAYS` | No | `90` | `ticks_raw` retention. |
 | `LOG_LEVEL` | No | `INFO` | `DEBUG` for verbose QA. |
 | `LOOP_POLL_INTERVAL_S` / `LOOP_ENABLED` | No | `5` / `true` | Live-loop cadence + master switch. `false` = API runs loop-free (good for UI-only QA). |
-| `MAX_ENTRY_SLIPPAGE_POINTS` | No | `50` | Stale-entry rejection budget. |
+| `MAX_ENTRY_SLIPPAGE_POINTS` | No | `20` | Adverse-only entry-slippage budget in points; favorable moves are allowed. |
 | `LOOP_STALL_MS` / `BROKER_UNAVAILABLE_HALT_CYCLES` / `PARITY_MISMATCH_HALT_COUNT` | No | `30000` / `3` / `3` | Watchdog halt thresholds. |
 | `EQUITY_PERSIST_INTERVAL_S` / `EQUITY_RECONCILE_INTERVAL_S` / `EQUITY_DRIFT_WARN_PCT` | No | `5` / `60` / `1.0` | Equity engine persistence + broker reconcile + drift warning. |
 | `EXA_API_KEY` | For macro search | — | exa.ai → API keys. Blank = degraded macro path (still boots). |

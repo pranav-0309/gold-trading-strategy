@@ -21,11 +21,13 @@ from app.broker.base import MarketClosed, PositionData, TransientIpcError
 from app.broker.fake import FakeBroker, make_spec
 from app.db.models import DEFAULT_RISK_CONFIG
 from app.live.orders import (
+    DEFAULT_MAX_ENTRY_SLIPPAGE_POINTS,
     GateSnapshot,
     InMemoryOrderAudit,
     OrderProposal,
     _new_fill_since,
     _record_fill,
+    adverse_drift_points,
     build_order_comment,
     entry_drift_points,
     place_order,
@@ -226,6 +228,21 @@ def test_entry_drift_points_scales_by_point() -> None:
     assert entry_drift_points(ENTRY, ENTRY, 0.01) == 0.0
 
 
+def test_default_entry_slippage_is_twenty_points() -> None:
+    assert DEFAULT_MAX_ENTRY_SLIPPAGE_POINTS == 20.0
+
+
+def test_adverse_drift_points_is_directional() -> None:
+    # Long: higher is adverse, lower is favorable.
+    assert adverse_drift_points(ENTRY, ENTRY + 0.20, 0.01, "long") == pytest.approx(20.0)
+    assert adverse_drift_points(ENTRY, ENTRY - 0.20, 0.01, "long") == 0.0
+    # Short: lower is adverse, higher is favorable.
+    assert adverse_drift_points(ENTRY, ENTRY - 0.20, 0.01, "short") == pytest.approx(20.0)
+    assert adverse_drift_points(ENTRY, ENTRY + 0.20, 0.01, "short") == 0.0
+    # Raw price distance when the point size is unknown.
+    assert adverse_drift_points(ENTRY, ENTRY + 0.25, 0.0, "long") == pytest.approx(0.25)
+
+
 def test_revalidate_passes_on_healthy_snapshot() -> None:
     assert revalidate(_proposal(), _gates(), price=ENTRY).veto is None
 
@@ -324,6 +341,114 @@ async def test_stale_price_skips_without_chase() -> None:
     assert outcome.attempts == 0
     assert broker.orders_sent == []
     assert audit.outcomes == [outcome]
+
+
+async def test_default_budget_allows_favorable_long_move() -> None:
+    broker = FakeBroker()
+    broker.order_rejection = None
+
+    outcome = await place_order(
+        _proposal(),
+        broker=broker,
+        current_price=ENTRY - 0.50,  # cheaper long entry: favorable
+        gates=_gates(),
+        sleep=_no_sleep,
+    )
+
+    assert outcome.status == "filled"
+
+
+async def test_replay_01_15_trade_rejects_50_point_adverse_fill() -> None:
+    """The 01:15 live trade filled $0.50 worse; the default 20-point gate skips it."""
+    broker = FakeBroker()
+    broker.order_rejection = None
+
+    outcome = await place_order(
+        _proposal(),
+        broker=broker,
+        current_price=ENTRY + 0.50,  # exactly the live 01:15 adverse fill
+        gates=_gates(),
+        sleep=_no_sleep,
+    )
+
+    assert outcome.status == "entry-stale"
+    assert broker.orders_sent == []
+
+
+async def test_invalid_quote_is_rejected_not_treated_as_favorable() -> None:
+    broker = FakeBroker()
+    broker.order_rejection = None
+
+    for price in (0.0, -1.0, float("nan")):
+        outcome = await place_order(
+            _proposal(),
+            broker=broker,
+            current_price=price,
+            gates=_gates(),
+            sleep=_no_sleep,
+        )
+        assert outcome.status == "entry-stale"
+        assert outcome.reason == "invalid-price"
+
+    assert broker.orders_sent == []
+
+
+async def test_default_budget_rejects_adverse_long_move() -> None:
+    broker = FakeBroker()
+    broker.order_rejection = None
+
+    outcome = await place_order(
+        _proposal(),
+        broker=broker,
+        current_price=ENTRY + 0.21,  # 21 points worse for a long
+        gates=_gates(),
+        sleep=_no_sleep,
+    )
+
+    assert outcome.status == "entry-stale"
+    assert broker.orders_sent == []
+
+
+async def test_default_budget_boundary_is_inclusive() -> None:
+    broker = FakeBroker()
+    broker.order_rejection = None
+
+    outcome = await place_order(
+        _proposal(),
+        broker=broker,
+        current_price=ENTRY + 0.20,  # exactly 20 points adverse
+        gates=_gates(),
+        sleep=_no_sleep,
+    )
+
+    assert outcome.status == "filled"
+
+
+async def test_short_adverse_move_is_rejected_and_favorable_allowed() -> None:
+    broker = FakeBroker()
+    broker.order_rejection = None
+    short = _proposal(direction="short", sl=ENTRY + 5.0, tp=ENTRY - 10.0)
+
+    favorable = await place_order(
+        short,
+        broker=broker,
+        current_price=ENTRY + 0.50,  # higher short entry: favorable
+        gates=_gates(),
+        sleep=_no_sleep,
+    )
+    assert favorable.status == "filled"
+
+    broker2 = FakeBroker()
+    broker2.order_rejection = None
+    adverse = await place_order(
+        short,
+        broker=broker2,
+        current_price=ENTRY - 0.21,  # 21 points worse for a short
+        gates=_gates(),
+        sleep=_no_sleep,
+    )
+    assert adverse.status == "entry-stale"
+    assert broker2.orders_sent == []
 
 
 async def test_staleness_boundary_is_inclusive() -> None:

@@ -23,6 +23,7 @@ def test_defaults_load_without_an_env_file() -> None:
     assert settings.log_level == "INFO"
     assert settings.mt5_terminal_path == r"C:\Program Files\MetaTrader 5\terminal64.exe"
     assert settings.mt5_login is None
+    assert settings.max_entry_slippage_points == 20.0
 
 
 def test_env_file_is_resolved_next_to_the_backend_package() -> None:

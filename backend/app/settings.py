@@ -289,9 +289,9 @@ class Settings(BaseSettings):
         description="False keeps the loop task installed but idle, so the API runs loop-free.",
     )
     max_entry_slippage_points: float = Field(
-        default=50.0,
+        default=20.0,
         ge=0,
-        description="Stale-entry budget in points: reject when current drifts past this.",
+        description="Adverse entry-slippage budget in points; favorable moves are allowed.",
     )
     loop_stall_ms: int = Field(
         default=30_000,

@@ -9,9 +9,10 @@ the proposal instead of blindly executing it:
    account snapshot + current price. Daily-loss, drawdown, open-risk, session,
    and calendar gates can all have tripped mid-run; any trip is a ``gate-veto``
    outcome and nothing is sent.
-2. **Price-staleness check** — when ``|current − proposal.entry|`` exceeds
-   ``max_entry_slippage_points`` the entry is stale: a logged ``entry-stale``
-   skip, never a chase.
+2. **Price-staleness check** — the *adverse* move (long: current above entry;
+   short: current below entry) is measured in points. Favorable moves are
+   allowed; only an adverse move above ``max_entry_slippage_points`` is a
+   logged ``entry-stale`` skip, never a chase.
 3. **Idempotent send** — every send carries the setup id as the order comment
    (:func:`build_order_comment`, built before the first send so crash recovery
    can match intent to fills). After an ambiguous failure (a retryable IPC
@@ -85,8 +86,10 @@ OrderActor = Literal["loop", "broker", "operator", "weekend", "kill-switch"]
 #: MT5 order comments are capped at 31 characters.
 MAX_ORDER_COMMENT_LEN = 31
 
-#: Default staleness budget in points (price distance ÷ ``spec.point``).
-DEFAULT_MAX_ENTRY_SLIPPAGE_POINTS = 50.0
+#: Default staleness budget in points (adverse price distance ÷ ``spec.point``).
+#: 20 points = $0.20 on gold, ~2x the modeled 0.10/side slippage. The old 50
+#: allowed a 5x adverse fill and rejected favorable moves.
+DEFAULT_MAX_ENTRY_SLIPPAGE_POINTS = 20.0
 
 #: Default bounded-retry budget for retryable IPC faults (retries after the first send).
 DEFAULT_MAX_RETRIES = 2
@@ -223,10 +226,27 @@ def build_order_comment(setup_id: str) -> str:
 
 
 def entry_drift_points(entry: float, current: float, point: float) -> float:
-    """Return ``|current − entry|`` in points (raw distance when ``point`` ≤ 0)."""
+    """Return absolute distance in points (diagnostics only; not the entry gate).
+
+    The entry gate is :func:`adverse_drift_points`; this absolute helper is
+    kept for reporting/tests and must not be used to accept or reject a fill.
+    """
     if point <= 0:
         return abs(current - entry)
     return abs(current - entry) / point
+
+
+def adverse_drift_points(entry: float, current: float, point: float, direction: OrderSide) -> float:
+    """Return the *adverse* move in points; favorable moves return 0.
+
+    A long is hurt when the current price is above the proposal entry (buying
+    higher); a short is hurt when it is below (selling lower). This is the
+    entry-staleness budget, so a favorable move must never be rejected.
+    """
+    adverse = current - entry if direction == "long" else entry - current
+    if adverse <= 0:
+        return 0.0
+    return adverse if point <= 0 else adverse / point
 
 
 def revalidate(proposal: OrderProposal, gates: GateSnapshot, *, price: float) -> SizingResult:
@@ -396,6 +416,25 @@ async def place_order(
             audit.record(outcome)
         return outcome
 
+    # A zero/negative/NaN quote is corrupt, not a favorable move: never send it.
+    if not (current_price > 0):
+        logger.warning(
+            "Invalid current price; skipping entry",
+            extra=log_extra(symbol=proposal.symbol, price=current_price),
+        )
+        return _finish(
+            OrderOutcome(
+                status="entry-stale",
+                setup_id=proposal.setup_id,
+                run_id=proposal.run_id,
+                ticket=None,
+                reason="invalid-price",
+                gate=None,
+                attempts=0,
+                comment=comment,
+            )
+        )
+
     # Step 1 — fresh-gate revalidation against the current snapshot + price.
     sizing = revalidate(proposal, gates, price=current_price)
     if sizing.veto is not None:
@@ -425,12 +464,19 @@ async def place_order(
             )
         )
 
-    # Step 2 — staleness: a moved market is a skip, never a chase.
-    drift = entry_drift_points(proposal.entry, current_price, gates.spec.point)
-    if drift > max_entry_slippage_points:
+    # Step 2 — adverse-only staleness: a moved market is a skip, never a chase.
+    drift = adverse_drift_points(
+        proposal.entry, current_price, gates.spec.point, proposal.direction
+    )
+    # 1e-9 keeps an exactly-at-budget fill from being rejected by float noise.
+    if drift > max_entry_slippage_points + 1e-9:
         logger.warning(
             "Stale entry skipped",
-            extra=log_extra(symbol=proposal.symbol, drift_points=drift),
+            extra=log_extra(
+                symbol=proposal.symbol,
+                direction=proposal.direction,
+                drift_points=drift,
+            ),
         )
         return _finish(
             OrderOutcome(
@@ -578,6 +624,7 @@ __all__ = [
     "OrderOutcome",
     "OrderProposal",
     "OrderStatus",
+    "adverse_drift_points",
     "build_order_comment",
     "entry_drift_points",
     "place_order",
