@@ -25,7 +25,7 @@ from app.db.repositories import (
 )
 from app.services.account import AccountService
 from app.services.broadcaster import Broadcaster, StreamEventEnvelope
-from app.services.config_service import ConfigService
+from app.services.config_service import ConfigService, risk_size_is_notional_capped
 from app.services.runtime_state import RuntimeStateService
 from app.timeutil import now_utc
 
@@ -246,13 +246,39 @@ async def test_save_persists_and_appends_version(test_db: MongoDatabase) -> None
     assert len(version.diffs) == 1
     diff = version.diffs[0]
     assert diff.param == "riskPerTradePct"
-    assert diff.from_ == 1
+    assert diff.from_ == "0.5"
     assert diff.to == "2.5"
 
     reloaded = make_config_service(test_db)
     assert (await reloaded.get()).riskPerTradePct == 2.5
     versions = await ConfigVersionRepository(test_db).list_recent()
     assert len(versions) == 1
+
+
+def test_risk_size_notional_cap_predicate() -> None:
+    assert risk_size_is_notional_capped(
+        make_config(maxPositionPct=10.0, riskPerTradePct=1.0)
+    )
+    assert not risk_size_is_notional_capped(
+        make_config(maxPositionPct=150.0, riskPerTradePct=1.0)
+    )
+    assert not risk_size_is_notional_capped(
+        make_config(maxPositionPct=10.0, riskPerTradePct=0.0)
+    )
+
+
+async def test_capped_notional_warns_once(
+    test_db: MongoDatabase, caplog: pytest.LogCaptureFixture
+) -> None:
+    service = make_config_service(test_db)
+    capped = make_config(maxPositionPct=10.0, riskPerTradePct=1.0)
+    await service.save(capped, "seed capped notional")
+
+    with caplog.at_level("WARNING"):
+        await service.get()
+        await service.get()
+
+    assert caplog.text.count("capped by notional") == 1
 
 
 async def test_noop_save_yields_empty_diffs(test_db: MongoDatabase) -> None:
@@ -271,7 +297,7 @@ async def test_compute_diffs_reports_each_changed_field() -> None:
 
     assert len(diffs) == 2
     assert diffs[0].param == "riskPerTradePct"
-    assert diffs[0].from_ == 1
+    assert diffs[0].from_ == "0.5"
     assert diffs[0].to == 2
     assert diffs[1].param == "coolingOffHours"
     assert diffs[1].from_ == 24

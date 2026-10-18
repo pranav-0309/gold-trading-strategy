@@ -226,7 +226,9 @@ class RiskConfig(ContractModel):
 
 
 DEFAULT_RISK_CONFIG = RiskConfig(
-    riskPerTradePct=1,
+    # Option A: 0.5% keeps the MC P95 drawdown near 31% once the 150% notional
+    # ceiling is released. Stored configs are migrated separately.
+    riskPerTradePct=0.5,
     dailyLossCapPct=4,
     drawdownGatePct=5,
     coolingOffHours=24,

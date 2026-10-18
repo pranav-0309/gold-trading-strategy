@@ -174,6 +174,33 @@ def test_sl_less_idea_vetoed() -> None:
     assert res.veto is not None
 
 
+def test_option_a_sizing_releases_the_old_notional_ceiling() -> None:
+    """P0-3: 10% notional capped gold at ~0.02 lots; 150% + 0.5% risk sizes it."""
+    idea = TradeIdea(sl_distance=8.46, price=4160.0)
+    old = evaluate(
+        idea,
+        equity=100_000.0,
+        config=_cfg(maxPositionPct=10.0, riskPerTradePct=1.0),
+        spec=_spec(),
+        now=WED_15H,
+    )
+    assert old.veto is None
+    assert old.lots == 0.02
+
+    for risk_pct in (0.5, 1.0):
+        new = evaluate(
+            idea,
+            equity=100_000.0,
+            config=_cfg(maxPositionPct=150.0, riskPerTradePct=risk_pct),
+            spec=_spec(),
+            now=WED_15H,
+        )
+        assert new.veto is None
+        assert new.lots == 0.36
+        assert new.risk_usd == pytest.approx(0.36 * 8.46 * 100.0)
+        assert new.risk_usd < 100_000.0 * risk_pct / 100.0
+
+
 def test_max_position_ceiling_caps_lots() -> None:
     # maxPositionPct=3 → notional ≤ 3000 → lots ≤ 3000/265000 ≈ 0.0113 → 0.01
     res = evaluate(

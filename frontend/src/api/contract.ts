@@ -340,7 +340,7 @@ export interface RiskConfig {
 }
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
-  riskPerTradePct: 1,
+  riskPerTradePct: 0.5,
   dailyLossCapPct: 4,
   drawdownGatePct: 5,
   coolingOffHours: 24,

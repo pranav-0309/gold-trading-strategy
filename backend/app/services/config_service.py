@@ -52,6 +52,17 @@ def _diff_value(value: object) -> str | int | bool:
 STRATEGY_PARAMS_ID = "strategy_params"
 
 
+def risk_size_is_notional_capped(cfg: RiskConfig) -> bool:
+    """True when the legacy 10% notional ceiling is starving risk-based sizing.
+
+    The old default ``maxPositionPct=10`` was a catastrophe guard misused as a
+    sizing lever: on gold it caps ordinary trades at ~0.02 lots, so
+    ``riskPerTradePct`` never binds. This predicate only drives a startup
+    warning; the migration script performs the actual fix.
+    """
+    return cfg.riskPerTradePct > 0 and cfg.maxPositionPct <= 10
+
+
 def _strategy_params_from_doc(doc: dict[str, Any]) -> StrategyParams:
     """Build ``StrategyParams`` from a stored document, dropping unknown keys.
 
@@ -114,11 +125,22 @@ class ConfigService:
         #: after Phase 0 0.2 removed ``RiskConfig.atrPeriod``. Optional: when
         #: the caller does not wire one, params resolve to defaults.
         self._strategy_params_repo = strategy_params_repo
+        #: One warning per process, not one per per-trade config read.
+        self._size_cap_warned = False
 
     async def get(self) -> RiskConfig:
         """Return the stored config, seeding and persisting defaults on first run."""
         stored = await self._config_repo.get_current()
         if stored is not None:
+            if not self._size_cap_warned and risk_size_is_notional_capped(stored):
+                logger.warning(
+                    "Risk sizing is capped by notional; effective risk is far below target",
+                    extra=log_extra(
+                        max_position_pct=stored.maxPositionPct,
+                        risk_per_trade_pct=stored.riskPerTradePct,
+                    ),
+                )
+                self._size_cap_warned = True
             return stored
         await self._config_repo.save_current(DEFAULT_RISK_CONFIG)
         logger.info("Seeded default risk config")
@@ -199,4 +221,5 @@ __all__ = [
     "ConfigService",
     "StrategyParamsRepository",
     "_strategy_params_from_doc",
+    "risk_size_is_notional_capped",
 ]
