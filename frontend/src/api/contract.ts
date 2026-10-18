@@ -321,6 +321,8 @@ export interface RiskConfig {
   dailyLossCapPct: number;
   drawdownGatePct: number;
   coolingOffHours: number;
+  /** Minutes to block same-direction entries after a losing trade; 0 disables. */
+  sameDirectionLossCooldownMinutes: number;
   openRiskCapPct: number;
   kellyFraction: number;
   trailingStopEnabled: boolean;
@@ -344,6 +346,7 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   dailyLossCapPct: 4,
   drawdownGatePct: 5,
   coolingOffHours: 24,
+  sameDirectionLossCooldownMinutes: 20,
   openRiskCapPct: 3,
   kellyFraction: 0.25,
   trailingStopEnabled: false,

@@ -426,6 +426,10 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
         self._allowed_sessions: tuple[str, ...] | None = (
             tuple(allowed) if allowed is not None else None
         )
+        self._cooldown_minutes = int(
+            _rcfg(self._risk_config, "sameDirectionLossCooldownMinutes", 20)
+        )
+        self._last_loss: tuple[str, int] | None = None
         self._costs = CostConfig(
             spread_usd=float(_rcfg(self._risk_config, "costSpreadUsd", DEFAULT_SPREAD_USD)),
             slippage_usd_per_side=float(
@@ -679,6 +683,8 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
                     self._spec,
                 )
                 self._realized += pnl
+                if pnl + banked < 0:
+                    self._last_loss = (closed.direction, bar.time * 1000)
                 self._closed.append(KellyTrade(pnl=pnl + banked, closed_at_ms=bar.time * 1000))
                 self._next_ticket += 1
             elif event == "partial" and rolled.position is not None:
@@ -698,6 +704,8 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
                 self._spec,
             )
             self._realized += pnl
+            if pnl + closed.realized_partial_pnl < 0:
+                self._last_loss = (closed.direction, bar.time * 1000)
             self._closed.append(
                 KellyTrade(
                     pnl=pnl + closed.realized_partial_pnl,
@@ -707,6 +715,18 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
             self._next_ticket += 1
             self._sim = None
             event = "flatten-close"
+        cooldown_blocked = False
+        if (
+            direction is not None
+            and self._last_loss is not None
+            and self._last_loss[0] == direction
+            and self._cooldown_minutes > 0
+        ):
+            elapsed_ms = bar.time * 1000 - self._last_loss[1]
+            if 0 <= elapsed_ms < self._cooldown_minutes * 60_000:
+                cooldown_blocked = True
+                if veto_gate is None:
+                    veto_gate = "post-loss-cooldown"
         if (
             self._sim is None
             and event is None
@@ -716,6 +736,7 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
             and direction is not None
             and atr_value is not None
             and veto_gate is None
+            and not cooldown_blocked
             and lots > 0.0
         ):
             tp_dist = engine.tp_distance(sl_dist, self._risk_config)

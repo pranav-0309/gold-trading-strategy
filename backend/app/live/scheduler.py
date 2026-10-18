@@ -90,6 +90,8 @@ from app.broker.base import (
 )
 from app.forecast.interface import ForecastResult
 from app.live.bars import BarTracker
+from app.live.cooldown import LossCooldown
+from app.live.decisions import DecisionLog
 from app.live.events import EventPublisher, emit_pipeline_result
 from app.live.lifecycle import CycleResult
 from app.live.orders import (
@@ -102,7 +104,7 @@ from app.live.orders import (
 from app.live.parity import ParityResult, ParityTracker, compare_bars
 from app.logging_setup import log_extra
 from app.risk.engine import sl_distance_from_atr, tp_distance
-from app.risk.session import BlockedWindow, entry_allowed
+from app.risk.session import BlockedWindow, entry_allowed, session_for_timestamp
 from app.risk.types import BarSeries
 from app.strategy.detector import DetectorResult, Setup, evaluate
 from app.strategy.params import StrategyParams
@@ -156,6 +158,7 @@ SKIP_REASONS: frozenset[str] = frozenset(
         "setup-duplicate",
         "tickets-unavailable",
         "same-direction",
+        "post-loss-cooldown",
     }
 )
 
@@ -671,6 +674,8 @@ class LiveScheduler:
         risk_config_fn: Callable[[], Any] | None = None,
         forecast_fn: ForecasterFn | None = None,
         forecast_threshold_pct: float = DEFAULT_FORECASTER_ONLY_THRESHOLD_PCT,
+        decision_log: DecisionLog | None = None,
+        cooldown: LossCooldown | None = None,
     ) -> None:
         self._broker = broker
         self._marker = marker
@@ -705,6 +710,10 @@ class LiveScheduler:
         self._risk_config_fn = risk_config_fn
         self._forecast_fn = forecast_fn
         self._forecast_threshold_pct = forecast_threshold_pct
+        self._decision_log = decision_log
+        self._cooldown = cooldown
+        #: Context for the current scan, merged into the persisted decision row.
+        self._scan_context: dict[str, Any] = {}
         self._parity_mismatches = 0
         self._bars = BarTracker()
         self._windows: dict[Timeframe, list[Bar]] = {tf: [] for tf in POLL_ORDER}
@@ -955,6 +964,7 @@ class LiveScheduler:
         detector_ran = False
         if m15_newly and not idle:
             detector_ran = True
+            self._scan_context = {"symbol": self._config.symbol, "timeframe": "M15"}
             latest = m15_newly[-1]
             latest_ms = latest.time * 1000
             for skipped in m15_newly[:-1]:
@@ -1072,6 +1082,11 @@ class LiveScheduler:
         """
         trigger_ms = trigger_bar.time * 1000
         setup_id = f"M15@{trigger_ms}"
+        self._scan_context = {
+            "symbol": self._config.symbol,
+            "timeframe": "M15",
+            "trigger_ms": trigger_ms,
+        }
 
         # Step 4 — detector FIRST on the newly-closed bar (plan §5.1 order); a
         # raising detector is a per-cycle input fault, recorded fail-closed so
@@ -1102,6 +1117,7 @@ class LiveScheduler:
                 reason="detector-failed",
                 detail=f"detector raised: {exc}",
             )
+        self._scan_context.update({"bias": result.bias, "atr": result.atr})
         if result.setup is None:
             return await self._record(
                 cycle=cycle,
@@ -1116,6 +1132,14 @@ class LiveScheduler:
         # setup id since the detector already identified the setup. The
         # setup's direction feeds the same-direction refusal (Phase 0 0.1).
         setup = result.setup
+        self._scan_context.update(
+            {
+                "direction": setup.direction,
+                "trigger_price": setup.trigger_price,
+                "atr": setup.atr_at_trigger,
+                "session": session_for_timestamp(trigger_ms),
+            }
+        )
         precheck = self._precheck(
             now=now,
             paused=paused,
@@ -1326,6 +1350,19 @@ class LiveScheduler:
                 detail="no tick and no M15 close to price the entry",
                 cost_usd=_result_cost(pipeline_result),
             )
+        cooldown_detail = self._cooldown_detail(
+            proposal.direction, utc_to_epoch_ms(self._now_fn())
+        )
+        if cooldown_detail is not None:
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="post-loss-cooldown",
+                gate="post-loss-cooldown",
+                detail=cooldown_detail,
+                cost_usd=_result_cost(pipeline_result),
+            )
         order_outcome = await self._trade_fn(proposal, price)
         return await self._record_trade(
             cycle=cycle,
@@ -1408,6 +1445,19 @@ class LiveScheduler:
                 setup_id=setup_id,
                 reason="trade-no-price",
                 detail="no tick and no M15 close to price the entry",
+            )
+        cooldown_detail = self._cooldown_detail(
+            proposal.direction, utc_to_epoch_ms(self._now_fn())
+        )
+        if cooldown_detail is not None:
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="post-loss-cooldown",
+                gate="post-loss-cooldown",
+                detail=cooldown_detail,
+                cost_usd=0.0,
             )
         order_outcome = await self._trade_fn(proposal, price)
         return await self._record_trade(
@@ -1524,6 +1574,19 @@ class LiveScheduler:
                 reason="trade-no-price",
                 detail="no tick and no M15 close to price the entry",
             )
+        cooldown_detail = self._cooldown_detail(
+            proposal.direction, utc_to_epoch_ms(self._now_fn())
+        )
+        if cooldown_detail is not None:
+            return await self._record(
+                cycle=cycle,
+                stamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason="post-loss-cooldown",
+                gate="post-loss-cooldown",
+                detail=cooldown_detail,
+                cost_usd=0.0,
+            )
         order_outcome = await self._trade_fn(proposal, price)
         return await self._record_trade(
             cycle=cycle,
@@ -1532,6 +1595,20 @@ class LiveScheduler:
             order_outcome=order_outcome,
             cost_usd=0.0,
         )
+
+    def _cooldown_detail(self, direction: str, now_ms: int) -> str | None:
+        """Return the post-loss-cooldown skip detail, or None when allowed."""
+        if self._cooldown is None:
+            return None
+        cfg = self._resolve_risk_config()
+        minutes = (
+            int(getattr(cfg, "sameDirectionLossCooldownMinutes", 20))
+            if cfg is not None
+            else 20
+        )
+        if not self._cooldown.blocked(direction, now_ms, minutes):
+            return None
+        return f"same-direction {direction} blocked for {minutes}m after a loss"
 
     def _precheck(
         self,
@@ -1590,6 +1667,10 @@ class LiveScheduler:
         cap = self._config.max_open_positions
         if len(active_tickets) >= cap:
             return ("position-cap", "position-cap", f"{len(active_tickets)} open >= cap {cap}")
+        if self._cooldown is not None and direction is not None:
+            detail = self._cooldown_detail(direction, utc_to_epoch_ms(now))
+            if detail is not None:
+                return ("post-loss-cooldown", "post-loss-cooldown", detail)
         allowed, session_reason = entry_allowed(
             now,
             (),
@@ -1636,6 +1717,16 @@ class LiveScheduler:
         if len(self._records) > MAX_RECORDS:
             del self._records[: len(self._records) - MAX_RECORDS]
         self._counts[reason] = self._counts.get(reason, 0) + 1
+        if self._decision_log is not None:
+            await self._decision_log.record(
+                cycle=cycle,
+                timestamp_ms=stamp_ms,
+                setup_id=setup_id,
+                reason=reason,
+                gate=gate,
+                detail=detail,
+                context=self._scan_context,
+            )
         if reason in SKIP_REASONS:
             await self._marker.record_skip()
             logger.info(
@@ -1668,6 +1759,9 @@ class LiveScheduler:
             # Persist the dedup marker only on a real fill: a rejected/failed
             # order leaves the setup viable for a later retry.
             await self._marker.record_traded_setup(setup_id, stamp_ms)
+            self._scan_context.update(
+                {"traded": True, "trade_id": str(order_outcome.ticket)}
+            )
             detail = f"ticket={order_outcome.ticket}"
             if order_outcome.fill_estimated:
                 detail += " fill-estimated"

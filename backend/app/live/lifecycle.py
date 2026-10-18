@@ -52,6 +52,7 @@ from datetime import datetime
 from typing import Any, Literal, Protocol
 
 from app.broker.base import Bar, BrokerClient, BrokerError, PositionData
+from app.live.cooldown import LossCooldown
 from app.live.events import EventPublisher, emit_position_update, leg_to_contract_position
 from app.logging_setup import log_extra
 from app.risk.session import session_for_timestamp, should_flatten
@@ -485,6 +486,8 @@ class LifecycleManager:
         broadcaster: EventPublisher | None = None,
         bars_fn: BarsReader | None = None,
         contract_size: float | None = None,
+        decision_log: Any | None = None,
+        cooldown: LossCooldown | None = None,
     ) -> None:
         self._store = store
         self._broker = broker
@@ -492,6 +495,8 @@ class LifecycleManager:
         self._broadcaster = broadcaster
         self._bars_fn = bars_fn
         self._contract_size = contract_size
+        self._decision_log = decision_log
+        self._cooldown = cooldown
         self._excursion: dict[str, float] = {}
         #: ticket -> earliest next flatten retry (Unix ms). Prevents the 5s
         #: loop from appending a "Market closed" note on every poll.
@@ -578,6 +583,7 @@ class LifecycleManager:
                 now_ms=now_ms,
                 actor="weekend",
                 close_reason="weekend-flatten",
+                legs=legs_by_ticket,
             )
             result = CycleResult(
                 adopted=tuple(adopted),
@@ -853,6 +859,9 @@ class LifecycleManager:
                 from_ms=opened_at_ms,
                 to_ms=closed_at_ms,
             )
+            r_multiple = self._r_multiple(
+                entry=entry, sl=_entry_sl(leg), lots=_number(leg.get("lots")), pnl=pnl
+            )
             await self._store.record_close(
                 ticket,
                 exit_price=float(deal.price),
@@ -860,15 +869,26 @@ class LifecycleManager:
                 pnl=pnl,
                 outcome=_outcome(pnl),
                 close_reason="broker-close",
-                r_multiple=self._r_multiple(
-                    entry=entry, sl=_entry_sl(leg), lots=_number(leg.get("lots")), pnl=pnl
-                ),
+                r_multiple=r_multiple,
                 mfe=mfe,
                 mae=mae,
                 actor="broker",
                 reason=reason,
                 price=float(deal.price),
             )
+            await self._link_decision(
+                leg,
+                ticket=ticket,
+                outcome=_outcome(pnl),
+                r_multiple=r_multiple,
+                mfe=mfe,
+                mae=mae,
+                close_reason="broker-close",
+            )
+            if self._cooldown is not None:
+                self._cooldown.record_close(
+                    _direction(leg), closed_at_ms, pnl
+                )
             self._excursion.pop(ticket, None)
             self._flatten_retry_at.pop(ticket, None)
             self._time_stop_fallback_warned.discard(ticket)
@@ -911,6 +931,15 @@ class LifecycleManager:
             actor="broker",
             reason=reason,
             price=entry,
+        )
+        await self._link_decision(
+            leg,
+            ticket=ticket,
+            outcome="breakeven",
+            r_multiple=0.0,
+            mfe=mfe,
+            mae=mae,
+            close_reason="unknown-exit",
         )
         self._excursion.pop(ticket, None)
         self._flatten_retry_at.pop(ticket, None)
@@ -981,6 +1010,12 @@ class LifecycleManager:
                 from_ms=position.time_ms,
                 to_ms=now_ms,
             )
+            r_multiple = self._r_multiple(
+                entry=position.price_open,
+                sl=(_entry_sl(leg) if leg is not None else position.sl),
+                lots=position.volume,
+                pnl=pnl,
+            )
             await self._store.record_close(
                 ticket,
                 exit_price=exit_price,
@@ -988,23 +1023,67 @@ class LifecycleManager:
                 pnl=pnl,
                 outcome=_outcome(pnl),
                 close_reason=close_reason,
-                r_multiple=self._r_multiple(
-                    entry=position.price_open,
-                    sl=(_entry_sl(leg) if leg is not None else position.sl),
-                    lots=position.volume,
-                    pnl=pnl,
-                ),
+                r_multiple=r_multiple,
                 mfe=mfe,
                 mae=mae,
                 actor=actor,
                 reason=reason,
                 price=exit_price,
             )
+            await self._link_decision(
+                leg,
+                ticket=ticket,
+                outcome=_outcome(pnl),
+                r_multiple=r_multiple,
+                mfe=mfe,
+                mae=mae,
+                close_reason=close_reason,
+            )
+            if self._cooldown is not None:
+                self._cooldown.record_close(position.side, now_ms, pnl)
             self._excursion.pop(ticket, None)
             self._time_stop_fallback_warned.discard(ticket)
             logger.info(reason, extra=log_extra(ticket=ticket))
             closed.append(ticket)
         return closed
+
+    async def _link_decision(
+        self,
+        leg: Mapping[str, Any] | None,
+        *,
+        ticket: str,
+        outcome: str,
+        r_multiple: float,
+        mfe: float,
+        mae: float,
+        close_reason: str,
+    ) -> None:
+        """Attach the close outcome to the setup's decision row; fail-open."""
+        if self._decision_log is None or leg is None:
+            return
+        setup_id = leg.get("setupId")
+        if not isinstance(setup_id, str) or not setup_id:
+            return
+        try:
+            await self._decision_log.link_outcome(
+                setup_id,
+                trade_id=ticket,
+                outcome=outcome,
+                r_multiple=r_multiple,
+                mfe=mfe,
+                mae=mae,
+                close_reason=close_reason,
+                time_stop_bars=(
+                    self._config.time_stop_bars if close_reason == "time-stop" else None
+                ),
+                time_stop_r=r_multiple if close_reason == "time-stop" else None,
+            )
+        except Exception:
+            logger.warning(
+                "Decision outcome link failed; continuing",
+                extra=log_extra(ticket=ticket, setup_id=setup_id),
+                exc_info=True,
+            )
 
     async def _trail_one(
         self,

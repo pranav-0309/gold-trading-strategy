@@ -391,6 +391,35 @@ def test_runner_replay_partial_and_time_stop_same_bar() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 1b. Same-direction post-loss cooldown (P1-3)
+# ---------------------------------------------------------------------------
+
+
+def test_backtest_blocks_same_direction_reentry_after_a_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_long_from(monkeypatch, WED_12H)
+    path = _lead_in(WED_12H) + [
+        _bar(WED_12H, 2000.0, 2000.5, 1999.5, 2000.0),  # open long (SL 1997)
+        _bar(WED_12H + 900, 2000.0, 2000.5, 1996.0, 1997.0),  # -1R stop
+        _bar(WED_12H + 1800, 1997.0, 1998.0, 1996.5, 1997.5),  # 15m: blocked
+        _bar(WED_12H + 2700, 1997.5, 1998.5, 1997.0, 1998.0),  # 30m: allowed
+    ]
+    decisions = _run_strategy(
+        path, _cfg(sameDirectionLossCooldownMinutes=20), sparams=StrategyParams()
+    )
+    by_time = _by_time(decisions)
+
+    blocked = by_time[WED_12H + 1800]
+    assert blocked.veto_gate == "post-loss-cooldown"
+    assert blocked.sim_open is False
+
+    allowed = by_time[WED_12H + 2700]
+    assert allowed.veto_gate is None
+    assert allowed.sim_event == "opened"
+
+
+# ---------------------------------------------------------------------------
 # 2. Default invariance: the all-``None`` book is the historical book
 # ---------------------------------------------------------------------------
 

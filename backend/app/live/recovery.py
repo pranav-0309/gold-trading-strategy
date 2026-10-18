@@ -138,6 +138,8 @@ async def recover(
     lifecycle_config: LifecycleConfig | None = None,
     config: RecoveryConfig | None = None,
     broadcaster: EventPublisher | None = None,
+    decision_log: Any | None = None,
+    cooldown: Any | None = None,
 ) -> RecoveryResult:
     """Reconcile broker truth against the ``trades`` mirror before scheduling.
 
@@ -202,7 +204,13 @@ async def recover(
     broker_tickets = {str(position.ticket) for position in broker_positions}
     open_before = {str(leg.get("ticket")) for leg in await store.list_open()}
 
-    manager = LifecycleManager(store, broker, config=lifecycle_config or LifecycleConfig())
+    manager = LifecycleManager(
+        store,
+        broker,
+        config=lifecycle_config or LifecycleConfig(),
+        decision_log=decision_log,
+        cooldown=cooldown,
+    )
     try:
         cycle = await manager.run_cycle(
             prices=prices or {},

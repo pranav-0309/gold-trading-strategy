@@ -146,6 +146,11 @@ class RiskConfig(ContractModel):
     maxPositionPct: float = Field(ge=0, le=200)
     kellyFraction: float = Field(ge=0, le=1)
     coolingOffHours: int = Field(ge=0)
+    #: User-requested tactical rule: after a losing close, refuse a new entry in
+    #: the same direction for this many minutes. 0 disables it. Opposite-
+    #: direction entries are always allowed. Additive-with-default so stored
+    #: configs validate unchanged.
+    sameDirectionLossCooldownMinutes: int = Field(default=20, ge=0, le=120)
     trailingStopEnabled: bool
     #: Broker's last Friday M15 bar is 20:45 UTC and the market is closed by
     #: 21:00, so the flatten must fire *before* 21:00. 20:30 leaves one closed
@@ -369,6 +374,44 @@ class TradeDoc(ContractModel):
     method: str | None = None
 
 
+class DecisionDoc(ContractModel):
+    """One detector-only scan decision in ``setup_decisions``.
+
+    ``setupId`` is the detector setup id, or ``scan@<timestamp>`` for a scan
+    that produced no setup. ``ts`` is an aware-UTC copy of ``triggeredAt`` and
+    is the TTL field (180 days). Outcome fields are filled when the trade
+    closes; all are nullable so an in-flight decision is a valid document.
+    """
+
+    setupId: str
+    triggeredAt: int
+    ts: datetime
+    symbol: str = ""
+    timeframe: str = "M15"
+    cycle: int = 0
+    reason: str
+    gate: str | None = None
+    detail: str | None = None
+    bias: str | None = None
+    direction: str | None = None
+    triggerPrice: float | None = None
+    atr: float | None = None
+    session: str | None = None
+    regime: str | None = None
+    distanceFromExtremeAtr: float | None = None
+    rsi: float | None = None
+    traded: bool = False
+    tradeId: str | None = None
+    outcome: str | None = None
+    rMultiple: float | None = None
+    mfe: float | None = None
+    mae: float | None = None
+    timeStopBars: int | None = None
+    timeStopR: float | None = None
+    jevHoldProbability: float | None = None
+    closeReason: str | None = None
+
+
 class EquityPointDoc(ContractModel):
     """One equity-curve sample in ``equity_curve``.
 
@@ -511,6 +554,7 @@ __all__ = [
     "ConfigVersion",
     "ConfigVersionDoc",
     "ContractModel",
+    "DecisionDoc",
     "EquityPointDoc",
     "LlmUsageDoc",
     "LoopStateDoc",

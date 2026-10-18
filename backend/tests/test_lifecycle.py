@@ -117,6 +117,16 @@ def _manager(
     return LifecycleManager(store, broker, config=config)
 
 
+class RecordingOutcomeLog:
+    """DecisionLog double: records outcome links."""
+
+    def __init__(self) -> None:
+        self.links: list[tuple[str, dict[str, object]]] = []
+
+    async def link_outcome(self, setup_id: str, **kwargs: object) -> None:
+        self.links.append((setup_id, kwargs))
+
+
 class CountingCloseBroker(FakeBroker):
     """FakeBroker that counts close attempts (including failed ones)."""
 
@@ -394,6 +404,46 @@ async def test_weekend_flatten_closes_all() -> None:
     assert (await store.get_by_ticket("201"))["pnl"] == 100.0
 
 
+async def test_weekend_flatten_links_the_decision_outcome() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "201")
+    broker.open_positions = [_position(201, profit=100.0)]
+    log = RecordingOutcomeLog()
+    manager = LifecycleManager(
+        store, broker, config=LifecycleConfig(), contract_size=100.0, decision_log=log
+    )
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 2.0), now_ms=NOW, now_utc=_friday(20, 31)
+    )
+
+    assert result.weekend_closed == ("201",)
+    setup_id, kwargs = log.links[0]
+    assert setup_id == "setup-1"
+    assert kwargs["trade_id"] == "201"
+    assert kwargs["outcome"] == "win"
+    assert kwargs["close_reason"] == "weekend-flatten"
+
+
+async def test_weekend_flatten_stamps_a_loss() -> None:
+    from app.live.cooldown import LossCooldown
+
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "201")
+    broker.open_positions = [_position(201, profit=-100.0)]
+    cooldown = LossCooldown()
+    manager = LifecycleManager(
+        store, broker, config=LifecycleConfig(), contract_size=100.0, cooldown=cooldown
+    )
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 2.0), now_ms=NOW, now_utc=_friday(20, 31)
+    )
+
+    assert result.weekend_closed == ("201",)
+    assert cooldown.last_loss_ms("long") == NOW
+
+
 async def test_before_flat_time_no_weekend_close() -> None:
     store, broker = InMemoryTradeStore(), FakeBroker()
     await _seed_open(store, "201")
@@ -584,6 +634,53 @@ async def test_memory_store_round_trips_excursion() -> None:
     assert [event["kind"] for event in leg["lifecycle"]] == ["open", "modify"]
 
     assert await store.save_excursion("no-such-ticket", 1.0) is False
+
+
+async def test_close_links_the_decision_outcome() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+    broker.open_positions = []
+    broker.deals = [_deal(101, price=ENTRY + 6.0, profit=600.0)]
+    log = RecordingOutcomeLog()
+    manager = LifecycleManager(
+        store, broker, config=LifecycleConfig(), contract_size=100.0, decision_log=log
+    )
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY + 6.0), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+
+    assert result.broker_closed == ("101",)
+    setup_id, kwargs = log.links[0]
+    assert setup_id == "setup-1"
+    assert kwargs["trade_id"] == "101"
+    assert kwargs["outcome"] == "win"
+    assert kwargs["r_multiple"] == pytest.approx(2.0)
+    assert kwargs["mfe"] == 0.0
+    assert kwargs["mae"] == 0.0
+    assert kwargs["close_reason"] == "broker-close"
+
+
+async def test_losing_close_stamps_the_cooldown() -> None:
+    from app.live.cooldown import LossCooldown
+
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+    broker.open_positions = []
+    broker.deals = [_deal(101, price=ENTRY - 6.0, profit=-100.0)]
+    cooldown = LossCooldown()
+    manager = LifecycleManager(
+        store, broker, config=LifecycleConfig(), contract_size=100.0, cooldown=cooldown
+    )
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY - 6.0), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+
+    assert result.broker_closed == ("101",)
+    assert cooldown.last_loss_ms("long") == NOW
+    assert cooldown.blocked("long", NOW + 60_000, 20) is True
+    assert cooldown.blocked("short", NOW + 60_000, 20) is False
 
 
 async def test_deal_close_records_deal_profit_without_swap() -> None:

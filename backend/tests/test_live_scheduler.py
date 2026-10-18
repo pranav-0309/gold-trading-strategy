@@ -127,6 +127,19 @@ class PipelineBusyError(Exception):
         self.setup_id = setup_id
 
 
+class RecordingDecisionLog:
+    """DecisionLog double: records every scheduler scan row."""
+
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+
+    async def record(self, **kwargs: Any) -> None:
+        self.records.append(kwargs)
+
+    async def link_outcome(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
 class StubLifecycle:
     """Lifecycle double: logs calls, returns an empty pass."""
 
@@ -247,6 +260,8 @@ def _make(
     on_parity_mismatch: Callable[[ParityResult], Awaitable[None]] | None = None,
     method_fn: Callable[[], str] | None = _legacy_method,
     forecast_fn: Callable[..., Awaitable[ForecastResult]] | None = None,
+    decision_log: Any | None = None,
+    cooldown: Any | None = None,
 ) -> tuple[LiveScheduler, InMemoryLoopMarker, StubLifecycle]:
     marker = InMemoryLoopMarker()
     lifecycle = StubLifecycle(events)
@@ -272,6 +287,8 @@ def _make(
         on_parity_mismatch=on_parity_mismatch,
         method_fn=method_fn,
         forecast_fn=forecast_fn,
+        decision_log=decision_log,
+        cooldown=cooldown,
     )
     return scheduler, marker, lifecycle
 
@@ -605,6 +622,90 @@ async def test_trade_flows_to_orders_with_setup_comment() -> None:
     assert record.reason == "trade-filled"
     assert "ticket=" in (record.detail or "")
     assert marker.skip_count == 1  # the fill is not a skip; the supersede is
+
+
+async def test_trade_rechecks_cooldown_after_the_pipeline() -> None:
+    from app.live.cooldown import LossCooldown
+
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    cooldown = LossCooldown()
+    now_ms = int(NOW.timestamp() * 1000)
+
+    async def _pipeline(*args: Any, **kwargs: Any) -> StubSummary:
+        # A loss lands while the pipeline is running.
+        cooldown.record_close("long", now_ms, -1.0)
+        return _trade_proposal_summary()
+
+    scheduler = LiveScheduler(
+        broker=broker,
+        marker=InMemoryLoopMarker(),
+        lifecycle=StubLifecycle(events),
+        run_pipeline=_pipeline,
+        trade_fn=_trade_stub(events, _fill_outcome()),
+        config=SchedulerConfig(stagger_s=0),
+        detector=_detector_stub(events, _setup_result()),
+        paused_fn=lambda: False,
+        now_fn=lambda: NOW,
+        calendar_fn=lambda: (),
+        gate_probe_fn=lambda: (False, None),
+        tick_fn=lambda: (ENTRY, ENTRY),
+        sleep=_no_sleep,
+        method_fn=lambda: "multi_agent",
+        cooldown=cooldown,
+    )
+
+    report = await scheduler.run_cycle()
+
+    assert "trade" not in events
+    assert report.decisions[-1].reason == "post-loss-cooldown"
+    assert report.decisions[-1].gate == "post-loss-cooldown"
+
+
+async def test_decision_log_records_scan_and_fill() -> None:
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    log = RecordingDecisionLog()
+    scheduler, _, _ = _make(
+        broker,
+        events,
+        detector_result=_setup_result(),
+        pipeline_result=_trade_proposal_summary(),
+        trade_outcome=_fill_outcome(),
+        decision_log=log,
+    )
+
+    await scheduler.run_cycle()
+
+    filled = [row for row in log.records if row["reason"] == "trade-filled"]
+    assert len(filled) == 1
+    row = filled[0]
+    assert row["setup_id"] is not None and row["setup_id"].startswith("M15@")
+    assert row["context"]["direction"] == "long"
+    assert row["context"]["traded"] is True
+    assert row["context"]["trade_id"] == "777"
+
+
+async def test_decision_log_records_a_no_setup_scan() -> None:
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    log = RecordingDecisionLog()
+    scheduler, _, _ = _make(
+        broker,
+        events,
+        detector_result=_no_setup_result("no-level-touch"),
+        decision_log=log,
+    )
+
+    await scheduler.run_cycle()
+
+    no_setup = [row for row in log.records if row["reason"] == "no-setup"]
+    assert len(no_setup) == 1
+    assert no_setup[0]["setup_id"] is None
+    assert no_setup[0]["context"]["symbol"] == GOLD
 
 
 async def test_equity_tick_fold_on_real_engine() -> None:
@@ -1308,6 +1409,27 @@ async def test_forecaster_only_named_failure_is_fail_closed() -> None:
     assert [record.reason for record in report.decisions] == ["superseded", "forecaster-failed"]
 
 
+
+
+def test_precheck_post_loss_cooldown_blocks_same_direction() -> None:
+    from app.live.cooldown import LossCooldown
+
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    cooldown = LossCooldown()
+    cooldown.record_close("long", int(NOW.timestamp() * 1000) - 60_000, -1.0)
+    scheduler, _, _ = _make(broker, events, cooldown=cooldown)
+
+    blocked = scheduler._precheck(
+        now=NOW, paused=False, windows=(), direction="long"
+    )
+    assert blocked is not None
+    assert blocked[0] == "post-loss-cooldown"
+    assert blocked[1] == "post-loss-cooldown"
+    assert scheduler._precheck(
+        now=NOW, paused=False, windows=(), direction="short"
+    ) is None
 
 
 def test_precheck_position_cap_blocks_at_cap_and_passes_below() -> None:

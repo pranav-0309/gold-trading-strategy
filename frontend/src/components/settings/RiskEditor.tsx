@@ -24,6 +24,7 @@ type NumericRiskKey =
   | 'dailyLossCapPct'
   | 'drawdownGatePct'
   | 'coolingOffHours'
+  | 'sameDirectionLossCooldownMinutes'
   | 'openRiskCapPct'
   | 'kellyFraction'
   | 'maxPositionPct'
@@ -64,6 +65,13 @@ const FIELDS: FieldSpec<NumericRiskKey>[] = [
     label: 'Cooling-off period',
     caption: 'Hours paused after the drawdown gate trips',
     suffix: 'h',
+  },
+  {
+    key: 'sameDirectionLossCooldownMinutes',
+    label: 'Post-loss cooldown',
+    caption: 'Block same-direction entries after a losing trade',
+    suffix: 'm',
+    max: 120,
   },
   {
     key: 'openRiskCapPct',

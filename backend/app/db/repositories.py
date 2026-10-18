@@ -35,11 +35,13 @@ from app.db.collections import (
     PRIMARY_WEIGHTS_ID,
     RUNTIME_STATE,
     RUNTIME_STATE_ID,
+    SETUP_DECISIONS,
     TICKS_OHLC,
     TICKS_RAW,
 )
 from app.db.models import (
     ConfigVersionDoc,
+    DecisionDoc,
     LlmUsageDoc,
     OhlcBarDoc,
     PrimaryWeightsDoc,
@@ -284,6 +286,105 @@ class ConfigVersionRepository:
         return [ConfigVersionDoc.model_validate(doc) for doc in documents]
 
 
+class DecisionRepository:
+    """One row per M15 scan in ``setup_decisions``, with the close outcome."""
+
+    def __init__(self, db: MongoDatabase) -> None:
+        self._collection = db[SETUP_DECISIONS]
+
+    #: Fields written only on insert, so a later duplicate scan cannot wipe a
+    #: linked fill/outcome. ``traded``/``tradeId`` are promoted to ``$set`` when
+    #: the incoming row is itself a fill.
+    _OUTCOME_FIELDS = (
+        "traded",
+        "tradeId",
+        "outcome",
+        "rMultiple",
+        "mfe",
+        "mae",
+        "timeStopBars",
+        "timeStopR",
+        "jevHoldProbability",
+        "closeReason",
+    )
+
+    async def upsert(self, doc: DecisionDoc) -> bool:
+        """Insert or update the row for ``doc.setupId`` without losing outcomes."""
+        payload = doc.model_dump(by_alias=True)
+        outcome = {key: payload[key] for key in self._OUTCOME_FIELDS}
+        decision = {key: value for key, value in payload.items() if key not in outcome}
+        set_on_insert = dict(outcome)
+        if doc.traded:
+            decision["traded"] = True
+            if doc.tradeId is not None:
+                decision["tradeId"] = doc.tradeId
+            set_on_insert.pop("traded", None)
+            set_on_insert.pop("tradeId", None)
+        result = await self._collection.update_one(
+            {"setupId": doc.setupId},
+            {"$set": decision, "$setOnInsert": set_on_insert},
+            upsert=True,
+        )
+        return result.upserted_id is not None or result.matched_count == 1
+
+    async def link_outcome(
+        self,
+        setup_id: str,
+        *,
+        trade_id: str,
+        outcome: str,
+        r_multiple: float,
+        mfe: float,
+        mae: float,
+        close_reason: str | None = None,
+        time_stop_bars: int | None = None,
+        time_stop_r: float | None = None,
+        jev_hold_probability: float | None = None,
+    ) -> bool:
+        """Attach the closed trade's outcome; False when no row matched."""
+        update: dict[str, Any] = {
+            "traded": True,
+            "tradeId": trade_id,
+            "outcome": outcome,
+            "rMultiple": r_multiple,
+            "mfe": mfe,
+            "mae": mae,
+        }
+        if close_reason is not None:
+            update["closeReason"] = close_reason
+        if time_stop_bars is not None:
+            update["timeStopBars"] = time_stop_bars
+        if time_stop_r is not None:
+            update["timeStopR"] = time_stop_r
+        if jev_hold_probability is not None:
+            update["jevHoldProbability"] = jev_hold_probability
+        result = await self._collection.update_one(
+            {"setupId": setup_id}, {"$set": update}
+        )
+        return result.matched_count == 1
+
+    async def list_recent(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return up to ``limit`` newest decisions, newest first."""
+        if limit <= 0:
+            return []
+        cursor = (
+            self._collection.find({})
+            .sort("triggeredAt", DESCENDING)
+            .limit(limit)
+        )
+        documents = await cursor.to_list(length=limit)
+        records: list[dict[str, Any]] = []
+        skipped = 0
+        for doc in documents:
+            try:
+                records.append(DecisionDoc.model_validate(doc).model_dump(by_alias=True))
+            except ValidationError:
+                skipped += 1
+        if skipped:
+            logger.warning("Skipped invalid decision rows", extra=log_extra(skipped=skipped))
+        return records
+
+
 class RuntimeStateRepository:
     """The ``runtime_state`` singleton holding operational state."""
 
@@ -474,6 +575,7 @@ __all__ = [
     "MAX_SUMMARY_GROUPS",
     "ConfigRepository",
     "ConfigVersionRepository",
+    "DecisionRepository",
     "LlmUsageRepository",
     "OhlcRepository",
     "PrimaryWeightsRepository",

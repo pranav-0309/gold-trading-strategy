@@ -56,11 +56,14 @@ from app.db.models import DEFAULT_RISK_CONFIG, RiskConfig
 from app.db.repositories import (
     ConfigRepository,
     ConfigVersionRepository,
+    DecisionRepository,
     OhlcRepository,
     RuntimeStateRepository,
     TickRepository,
 )
 from app.forecast.interface import ForecastResult
+from app.live.cooldown import LossCooldown
+from app.live.decisions import DecisionLog
 from app.live.equity import EquityEngine
 from app.live.lifecycle import LifecycleConfig, LifecycleManager
 from app.live.orders import (
@@ -677,6 +680,8 @@ async def _wire_live_loop(
     try:
         marker = LoopStateRepository(db)
         store = TradeLifecycleRepository(db)
+        decision_log = DecisionLog(DecisionRepository(db))
+        cooldown = LossCooldown()
         ohlc_repo = OhlcRepository(db)
         equity_writer = EquityCurveRepository(db)
         try:
@@ -710,6 +715,8 @@ async def _wire_live_loop(
             ),
             bars_fn=_lifecycle_bars,
             contract_size=gold_spec.contract_size if gold_spec is not None else None,
+            decision_log=decision_log,
+            cooldown=cooldown,
         )
 
         engine = EquityEngine(
@@ -937,6 +944,8 @@ async def _wire_live_loop(
             stored_bars_fn=parity_cache.read if settings.parity_check_enabled else None,
             on_parity_mismatch=_on_parity_mismatch,
             forecast_fn=_forecast_fn,
+            decision_log=decision_log,
+            cooldown=cooldown,
         )
         watchdog = Watchdog(
             config=WatchdogConfig(
@@ -1033,6 +1042,8 @@ async def _wire_live_loop(
                 now_ms=utc_to_epoch_ms(now),
                 now_utc=now,
                 broadcaster=broadcaster,
+                decision_log=decision_log,
+                cooldown=cooldown,
             )
             # Best-effort async-feed refresh (refreshers never raise; a
             # missing cache just means the seams skip/note until it fills).

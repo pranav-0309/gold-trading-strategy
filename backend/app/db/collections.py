@@ -24,6 +24,7 @@ BACKTEST_RUNS = "backtest_runs"
 LLM_USAGE = "llm_usage"
 LOOP_STATE = "loop_state"
 PRIMARY_WEIGHTS = "primary_weights"
+SETUP_DECISIONS = "setup_decisions"
 
 # Fixed ``_id`` values for the singleton documents.
 RUNTIME_STATE_ID = "runtime"
@@ -117,6 +118,15 @@ async def ensure_indexes(db: MongoDatabase, raw_tick_ttl_days: int) -> None:
     await db[LLM_USAGE].create_index([("agent", ASCENDING), ("timestamp", DESCENDING)])
     await db[LLM_USAGE].create_index([("model", ASCENDING), ("timestamp", DESCENDING)])
 
+    # setup_decisions: one row per M15 scan. The unique setupId makes a retried
+    # write idempotent; the TTL keeps 180 days of the ML/audit feed.
+    await db[SETUP_DECISIONS].create_index("setupId", unique=True, name="setup_decisions_setup")
+    await db[SETUP_DECISIONS].create_index([("triggeredAt", DESCENDING)])
+    await db[SETUP_DECISIONS].create_index([("tradeId", ASCENDING)])
+    await db[SETUP_DECISIONS].create_index(
+        "ts", expireAfterSeconds=180 * SECONDS_PER_DAY, name="setup_decisions_ttl"
+    )
+
     # runtime_state / config / loop_state / primary_weights: singletons keyed by
     # _id (implicit index) — nothing to add.
 
@@ -138,6 +148,7 @@ __all__ = [
     "PRIMARY_WEIGHTS_ID",
     "RUNTIME_STATE",
     "RUNTIME_STATE_ID",
+    "SETUP_DECISIONS",
     "TICKS_OHLC",
     "TICKS_RAW",
     "TRADES",
