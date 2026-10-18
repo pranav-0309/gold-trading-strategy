@@ -496,6 +496,9 @@ class LifecycleManager:
         #: ticket -> earliest next flatten retry (Unix ms). Prevents the 5s
         #: loop from appending a "Market closed" note on every poll.
         self._flatten_retry_at: dict[str, int] = {}
+        #: Tickets already warned about a time-stop bar-read fallback; one
+        #: warning per ticket, not one per 5s poll.
+        self._time_stop_fallback_warned: set[str] = set()
 
     @property
     def config(self) -> LifecycleConfig:
@@ -598,7 +601,7 @@ class LifecycleManager:
             current_leg = open_map.get(ticket)
             if current_leg is None:  # Closed between reads; next cycle resolves it.
                 continue
-            if self._time_stop_due(current_leg, now_ms):
+            if await self._time_stop_due(current_leg, now_ms):
                 # Roadmap 3.3: time stop is the first management action — a
                 # timed-out position is market-closed, not trailed.
                 closed = await self._flatten(
@@ -692,14 +695,22 @@ class LifecycleManager:
         token = self._config.weekend_flat_time.split()
         return token[0] if token else "20:30"
 
-    def _time_stop_due(self, leg: Mapping[str, Any], now_ms: int) -> bool:
-        """True when a leg has been open ``time_stop_bars`` closed M15 bars.
+    async def _time_stop_due(self, leg: Mapping[str, Any], now_ms: int) -> bool:
+        """True when a leg has been open ``time_stop_bars`` **actual** M15 bars.
 
-        The counter is the number of M15 boundaries crossed since ``openedAt``
-        (``now_ms // M15_MS - opened_ms // M15_MS``), mirroring the backtest's
-        per-closed-bar ``bars_held`` counter (``bt_strategy.roll_sim_position``).
-        Positions never span a weekend (the flatten pass closes them first), so
-        no market-closure correction is needed.
+        Counts closed bars from the stored-bar reader instead of M15 clock
+        boundaries: the broker has a daily 21:00-22:00 UTC gap, so a wall-clock
+        counter fires ~4 bars early and does not match the backtest's
+        ``bars_held``. A bar counts when it opened at/after ``openedAt`` and
+        closed at/before ``now_ms``.
+
+        The wall-clock count is a safe upper bound (actual <= wall): below the
+        limit it returns early without touching the reader. If the reader is
+        missing, raises, or returns an empty window, the wall-clock count is the
+        fallback so a position is never left unmanaged. A raising/empty read
+        warns once per ticket (a missing reader is silent). A mid-bar entry
+        excludes its partial entry bar, so it may fire up to one M15 later than
+        the old wall-clock counter — matching the backtest's ``bars_held``.
         """
         limit = self._config.time_stop_bars
         if limit is None:
@@ -707,7 +718,47 @@ class LifecycleManager:
         opened_raw = leg.get("openedAt")
         if not isinstance(opened_raw, int) or isinstance(opened_raw, bool):
             return False
-        return (now_ms // M15_MS) - (opened_raw // M15_MS) >= limit
+        wall_bars = (now_ms // M15_MS) - (opened_raw // M15_MS)
+        if wall_bars < limit:
+            return False
+
+        ticket = str(leg.get("ticket", ""))
+        symbol_raw = leg.get("symbol")
+        symbol = symbol_raw if isinstance(symbol_raw, str) and symbol_raw else None
+        if self._bars_fn is None or symbol is None:
+            return True
+        bars: Sequence[Bar] | None = None
+        for attempt in range(2):
+            try:
+                bars = await self._bars_fn(symbol, opened_raw, now_ms)
+                break
+            except Exception:
+                if attempt == 0:
+                    continue  # one retry before losing the bar-count guard
+                if ticket not in self._time_stop_fallback_warned:
+                    logger.warning(
+                        "Time-stop bar read failed; falling back to wall clock",
+                        extra=log_extra(ticket=ticket, symbol=symbol),
+                    )
+                    self._time_stop_fallback_warned.add(ticket)
+                return True
+        if not bars:
+            if ticket not in self._time_stop_fallback_warned:
+                logger.warning(
+                    "Time-stop bar window empty; falling back to wall clock",
+                    extra=log_extra(ticket=ticket, symbol=symbol),
+                )
+                self._time_stop_fallback_warned.add(ticket)
+            return True
+
+        actual_bars = sum(
+            1
+            for bar in bars
+            if bar.time * 1000 >= opened_raw
+            and bar.time * 1000 + M15_MS <= now_ms
+        )
+        self._time_stop_fallback_warned.discard(ticket)
+        return actual_bars >= limit
 
     async def _managed_positions(
         self, broker_by_ticket: dict[str, PositionData]
@@ -820,6 +871,7 @@ class LifecycleManager:
             )
             self._excursion.pop(ticket, None)
             self._flatten_retry_at.pop(ticket, None)
+            self._time_stop_fallback_warned.discard(ticket)
             logger.info(reason, extra=log_extra(ticket=ticket))
             return "deal"
         entry_raw = leg.get("entry", 0.0)
@@ -862,6 +914,7 @@ class LifecycleManager:
         )
         self._excursion.pop(ticket, None)
         self._flatten_retry_at.pop(ticket, None)
+        self._time_stop_fallback_warned.discard(ticket)
         logger.warning(reason, extra=log_extra(ticket=ticket))
         return "unknown"
 
@@ -912,6 +965,7 @@ class LifecycleManager:
                 continue
             if not done:
                 self._flatten_retry_at.pop(ticket, None)
+                self._time_stop_fallback_warned.discard(ticket)
                 logger.warning(
                     "Flatten raced a broker close; next cycle resolves it",
                     extra=log_extra(ticket=ticket),
@@ -947,6 +1001,7 @@ class LifecycleManager:
                 price=exit_price,
             )
             self._excursion.pop(ticket, None)
+            self._time_stop_fallback_warned.discard(ticket)
             logger.info(reason, extra=log_extra(ticket=ticket))
             closed.append(ticket)
         return closed

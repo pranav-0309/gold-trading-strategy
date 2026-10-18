@@ -14,7 +14,13 @@ import pytest
 
 from app.broker.base import Bar, DealData, MarketClosed, OrderRejected, PositionData
 from app.broker.fake import FakeBroker
-from app.live.lifecycle import BarsReader, InMemoryTradeStore, LifecycleConfig, LifecycleManager
+from app.live.lifecycle import (
+    M15_MS,
+    BarsReader,
+    InMemoryTradeStore,
+    LifecycleConfig,
+    LifecycleManager,
+)
 from app.risk.trailing import compute_trailing_stop
 
 GOLD = "XAUUSD-VIP"
@@ -1026,3 +1032,141 @@ async def test_time_stop_boundary_is_n_closed_bars() -> None:
     )
     assert held.time_closed == ()
     assert held.held == ("201",)
+
+
+async def test_time_stop_counts_actual_bars_across_daily_gap() -> None:
+    """A 4-bar 21:00-22:00 gap must not fire the time stop 4 bars early."""
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    opened = NOW - 16 * M15_MS
+    await store.record_open(
+        "101",
+        symbol=GOLD,
+        direction="long",
+        lots=1.0,
+        entry=ENTRY,
+        sl=LONG_SL,
+        tp=LONG_TP,
+        opened_at_ms=opened,
+        session="london",
+    )
+    broker.open_positions = [_position(101)]
+    # 12 real bars, then a 4-bar daily gap, then 4 bars after the gap.
+    bars = [
+        Bar(
+            time=(opened + index * M15_MS) // 1000,
+            open=ENTRY,
+            high=ENTRY + 1.0,
+            low=ENTRY - 1.0,
+            close=ENTRY,
+            volume=1,
+        )
+        for index in [*range(12), *range(16, 20)]
+    ]
+
+    calls: list[tuple[int, int]] = []
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        calls.append((from_ms, to_ms))
+        return bars
+
+    manager = _manager_with_bars(
+        store, broker, bars_fn, time_stop_bars=16, trailing_enabled=False
+    )
+
+    # 16 clock boundaries crossed, but only 12 actual bars: not due.
+    first = await manager.run_cycle(
+        prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+    assert first.time_closed == ()
+    assert first.held == ("101",)
+
+    # Four bars later: 16 actual bars have closed, so the time stop fires.
+    second = await manager.run_cycle(
+        prices=_prices(ENTRY), now_ms=NOW + 4 * M15_MS, now_utc=_wednesday_noon()
+    )
+    assert second.time_closed == ("101",)
+    # The time-stop read must use the leg's opening time and the cycle clock.
+    assert calls[:2] == [(opened, NOW), (opened, NOW + 4 * M15_MS)]
+
+
+async def test_time_stop_actual_bars_matches_wall_clock_without_gap() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    opened = NOW - 16 * M15_MS
+    await store.record_open(
+        "101",
+        symbol=GOLD,
+        direction="long",
+        lots=1.0,
+        entry=ENTRY,
+        sl=LONG_SL,
+        tp=LONG_TP,
+        opened_at_ms=opened,
+        session="london",
+    )
+    broker.open_positions = [_position(101)]
+    bars = [
+        Bar(
+            time=(opened + index * M15_MS) // 1000,
+            open=ENTRY,
+            high=ENTRY + 1.0,
+            low=ENTRY - 1.0,
+            close=ENTRY,
+            volume=1,
+        )
+        for index in range(16)
+    ]
+
+    calls: list[tuple[int, int]] = []
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        calls.append((from_ms, to_ms))
+        return bars
+
+    manager = _manager_with_bars(
+        store, broker, bars_fn, time_stop_bars=16, trailing_enabled=False
+    )
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon()
+    )
+    assert result.time_closed == ("101",)
+    assert calls[0] == (opened, NOW)
+
+
+async def test_time_stop_bar_read_failure_falls_back_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        raise RuntimeError("mongo down")
+
+    manager = _manager_with_bars(
+        store, broker, bars_fn, time_stop_bars=4, trailing_enabled=False
+    )
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    with caplog.at_level(logging.WARNING):
+        assert await manager._time_stop_due(leg, NOW) is True
+        assert await manager._time_stop_due(leg, NOW) is True
+    assert caplog.text.count("Time-stop bar read failed") == 1
+
+
+async def test_time_stop_empty_bar_window_falls_back_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _seed_open(store, "101")
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return []
+
+    manager = _manager_with_bars(
+        store, broker, bars_fn, time_stop_bars=4, trailing_enabled=False
+    )
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    with caplog.at_level(logging.WARNING):
+        assert await manager._time_stop_due(leg, NOW) is True
+        assert await manager._time_stop_due(leg, NOW) is True
+    assert caplog.text.count("Time-stop bar window empty") == 1

@@ -166,6 +166,16 @@ def test_risk_config_derives_scheduler_and_lifecycle() -> None:
     assert resolve_strategy_params() == StrategyParams()
 
 
+def test_live_lifecycle_gets_the_stored_bar_reader() -> None:
+    """P0-2: the live lifecycle must receive the stored M15 reader, not wall clock."""
+    import inspect
+
+    from app import main
+
+    source = inspect.getsource(main._wire_live_loop)
+    assert "bars_fn=_lifecycle_bars" in source
+
+
 def test_lifecycle_config_reads_time_stop_from_strategy_params() -> None:
     """Roadmap 3.3 time stop is sourced from StrategyParams (one source of truth)."""
     risk = _risk()
