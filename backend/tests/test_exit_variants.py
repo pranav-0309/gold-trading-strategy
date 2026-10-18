@@ -174,24 +174,25 @@ def test_partial_requires_both_fields() -> None:
 
 
 def test_time_stop_default_and_validation() -> None:
-    # Shipped base is 16; the conditional extension defaults to 0.5R / 32 bars.
+    # Option C kept the validated unconditional ts16 default; the conditional
+    # knobs are opt-in only.
     defaults = StrategyParams()
     assert defaults.time_stop_bars == 16
-    assert defaults.time_stop_hold_min_r == 0.5
-    assert defaults.time_stop_extended_bars == 32
+    assert defaults.time_stop_hold_min_r is None
+    assert defaults.time_stop_extended_bars is None
     assert StrategyParams(time_stop_bars=None).time_stop_bars is None
     assert StrategyParams(time_stop_bars=24).time_stop_bars == 24
     for bad in (0, -1):
         with pytest.raises(ValueError, match="time_stop_bars"):
             StrategyParams(time_stop_bars=bad)
     with pytest.raises(ValueError, match="must be set together"):
-        StrategyParams(time_stop_hold_min_r=None)
+        StrategyParams(time_stop_hold_min_r=0.5)
     with pytest.raises(ValueError, match="must be set together"):
-        StrategyParams(time_stop_extended_bars=None)
+        StrategyParams(time_stop_extended_bars=32)
     with pytest.raises(ValueError, match="time_stop_hold_min_r"):
-        StrategyParams(time_stop_hold_min_r=-0.1)
+        StrategyParams(time_stop_hold_min_r=-0.1, time_stop_extended_bars=32)
     with pytest.raises(ValueError, match="must exceed"):
-        StrategyParams(time_stop_extended_bars=16)
+        StrategyParams(time_stop_hold_min_r=0.5, time_stop_extended_bars=16)
 
 
 def test_time_stop_closes_at_bar_close_after_n_bars() -> None:

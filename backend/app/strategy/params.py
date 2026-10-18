@@ -102,8 +102,12 @@ class StrategyParams:
     #: current R is at least ``time_stop_hold_min_r``; otherwise close. A held
     #: trade gets one extended deadline at ``time_stop_extended_bars``.
     #: Both ``None`` reproduces the unconditional ts16 behaviour exactly.
-    time_stop_hold_min_r: float | None = 0.5
-    time_stop_extended_bars: int | None = 32
+    #: Option C result (2026-10-18): 0.5R/32 improved 6-month net but missed the
+    #: full-history DD gate by 0.06pp; 0.5R/48 failed net/expectancy. Keep the
+    #: validated unconditional ts16 live default; the knobs remain available for
+    #: a future stable-neighborhood sweep.
+    time_stop_hold_min_r: float | None = None
+    time_stop_extended_bars: int | None = None
     #: Exhaustion / reversal filters (post-mortem RC-1, remediation F6 / F8).
     #: Every knob defaults to its "off" value (``None`` / ``False``), so the
     #: detector output is byte-identical to the pre-F6 behaviour unless a sweep

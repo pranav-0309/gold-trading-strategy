@@ -356,6 +356,23 @@ measure it and report.
   by one lucky row. Confirm the winner on full history before shipping.
 - If no variant beats ts16 on net and DD, keep ts16 and document the negative result.
 
+**Validation result (2026-10-18, risk 0.5% / maxPositionPct 150):**
+- 6-month (2026-04-01..2026-10-08): ts16 control 334 trades, 47.6% win, **+$23,111**, 4.42% DD,
+  PF 1.46, $69/trade; no-ts +$17,913, 5.72% DD. The grid winner was **hold=0.5R / ext=32**
+  (311 trades, 44.4% win, **+$29,982**, 4.85% DD, PF 1.47, $96/trade). `0.5/48` was next
+  (+$25,261, 4.13% DD); every 24-bar and 0.25R variant was weaker.
+- Full history (2024-02-20..2026-10-08): ts16 control 1,477 trades, 43.5% win, **+$19,205**,
+  4.98% DD, PF 1.24, $13/trade; `0.5R/32` 1,408 trades, 41.1% win, **+$29,922**, 6.04% DD,
+  PF 1.31, $21/trade. The winner clears net/PF/expectancy but misses the **DD ≤ ts16 + 1pp**
+  gate by 0.06pp (6.04% vs 5.98%).
+- `0.5R/48` full-history check: 1,392 trades, 40.7% win, **+$12,228**, 5.93% DD, PF 1.18,
+  $9/trade — clears DD but fails net/expectancy versus ts16.
+- **Decision:** no variant clears the full gate and the neighborhood is not stable (`0.5/32`
+  wins, `0.5/24` and `0.5/48` do not), so **keep the validated unconditional ts16 live
+  default**. The conditional knobs remain implemented and opt-in for a future sweep; the Jev
+  judge remains a separate, bounded experiment. This is the Option C no-change result, not a
+  silent removal of the time stop.
+
 ---
 
 ## 7. In scope as experiments (not blind defaults)

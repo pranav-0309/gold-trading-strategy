@@ -180,11 +180,11 @@ def test_lifecycle_config_reads_time_stop_from_strategy_params() -> None:
     """Roadmap 3.3 time stop is sourced from StrategyParams (one source of truth)."""
     risk = _risk()
     assert lifecycle_config_from_risk(risk, StrategyParams(time_stop_bars=7)).time_stop_bars == 7
-    # No explicit params -> the shipped default (validated 16) plus P2-1 fields.
+    # No explicit params -> the shipped ts16 default; the conditional knobs are off.
     default = lifecycle_config_from_risk(risk)
     assert default.time_stop_bars == 16
-    assert default.time_stop_hold_min_r == 0.5
-    assert default.time_stop_extended_bars == 32
+    assert default.time_stop_hold_min_r is None
+    assert default.time_stop_extended_bars is None
 
 
 def test_gate_from_decisions_picks_first_tripped_gate() -> None:

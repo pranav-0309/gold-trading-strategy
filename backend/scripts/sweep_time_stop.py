@@ -44,12 +44,19 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--winner", action="store_true", help="Only the ts16 control + hold=0.5 ext=32."
     )
+    parser.add_argument(
+        "--variant", default=None, help="Run one custom hold:ext variant, e.g. 0.5:48."
+    )
     return parser.parse_args()
 
 
 def _variants(
-    quick: bool, winner: bool = False
+    quick: bool, winner: bool = False, variant: str | None = None
 ) -> list[tuple[str, int | None, float | None, int | None]]:
+    if variant:
+        hold_raw, ext_raw = variant.split(":")
+        hold, ext = float(hold_raw), int(ext_raw)
+        return [(f"hold={hold:g} ext={ext}", 16, hold, ext)]
     if winner:
         return [
             ("ts16 control", 16, None, None),
@@ -154,7 +161,7 @@ async def main_async(args: argparse.Namespace) -> int:
         print(header)
         print("-" * len(header))
         rows: list[dict[str, Any]] = []
-        for label, ts, hold, ext in _variants(args.quick, args.winner):
+        for label, ts, hold, ext in _variants(args.quick, args.winner, args.variant):
             row = await _run_variant(
                 runner,
                 label=label,
@@ -173,7 +180,12 @@ async def main_async(args: argparse.Namespace) -> int:
                 flush=True,
             )
 
-        control = next(row for row in rows if row["label"] == "ts16 control")
+        control = next(
+            (row for row in rows if row["label"] == "ts16 control"), None
+        )
+        if control is None:
+            print("\nCustom variant only; compare against the known ts16 control.")
+            return 0
         eligible = [
             row
             for row in rows

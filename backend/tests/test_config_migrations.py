@@ -7,6 +7,12 @@ from app.db.collections import CONFIG, CONFIG_ID
 from app.db.models import DEFAULT_RISK_CONFIG
 from app.db.repositories import ConfigRepository, ConfigVersionRepository
 from app.services.config_service import ConfigService
+from scripts.migrate_exit_judge import (
+    migrate as migrate_exit_judge,
+)
+from scripts.migrate_exit_judge import (
+    migrated_config as migrated_exit_judge_config,
+)
 from scripts.migrate_risk_config import (
     migrate as migrate_risk_config,
 )
@@ -63,6 +69,20 @@ async def test_migration_writes_audit_row(test_db: MongoDatabase) -> None:
 RISK_LEGACY = DEFAULT_RISK_CONFIG.model_copy(
     update={"maxPositionPct": 10.0, "riskPerTradePct": 1.0}
 )
+
+
+def test_exit_judge_migration_sets_live() -> None:
+    assert DEFAULT_RISK_CONFIG.exitJudgeMode == "off"
+    assert migrated_exit_judge_config(DEFAULT_RISK_CONFIG).exitJudgeMode == "live"
+
+
+async def test_exit_judge_migration_writes_an_audit_row(test_db: MongoDatabase) -> None:
+    service = ConfigService(ConfigRepository(test_db), ConfigVersionRepository(test_db))
+    version = await migrate_exit_judge(service)
+    assert version is not None
+    assert [diff.param for diff in version.diffs] == ["exitJudgeMode"]
+    assert (await service.get()).exitJudgeMode == "live"
+    assert await migrate_exit_judge(service) is None
 
 
 def test_risk_migration_sets_option_a_and_preserves_other_fields() -> None:
