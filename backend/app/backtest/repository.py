@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+from pydantic import field_validator
 from pymongo import DESCENDING
 
 from app.db.client import MongoDatabase
@@ -63,7 +64,28 @@ class BacktestRunDoc(ContractModel):
     equityCurve: list[dict[str, Any]] | None = None
     drawdownCurve: list[dict[str, Any]] | None = None
     trades: list[dict[str, Any]] | None = None
+    #: ``{code, message}`` for a failed run. A legacy free-form string (written
+    #: by ad-hoc scripts that cancelled runs) is coerced to that shape on load —
+    #: one malformed row used to 500 the whole history list.
     error: dict[str, str] | None = None
+
+    @field_validator("error", mode="before")
+    @classmethod
+    def _coerce_legacy_error_string(cls, value: Any) -> Any:
+        """Accept a legacy free-form ``error`` string as ``{code, message}``.
+
+        ``"cancelled: <reason>"`` becomes ``{"code": "CANCELLED", "message":
+        "<reason>"}``; any other string becomes ``{"code": "ERROR", ...}``.
+        """
+        if not isinstance(value, str):
+            return value
+        code, separator, message = value.partition(": ")
+        if not separator:
+            return {"code": "ERROR", "message": value}
+        return {
+            "code": code.strip().upper() or "ERROR",
+            "message": message.strip() or value,
+        }
 
 
 class BacktestRunRepository:
