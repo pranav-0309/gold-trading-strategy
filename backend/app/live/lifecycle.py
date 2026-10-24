@@ -395,12 +395,23 @@ class LifecycleConfig:
     #: gets the single extended deadline. Both ``None`` = unconditional ts16.
     time_stop_hold_min_r: float | None = None
     time_stop_extended_bars: int | None = None
+    #: Near-target give-back exit: once price is within ``tp_giveback_arm_r``
+    #: of the take profit, close when it retraces ``tp_giveback_r`` from the
+    #: best print. Both ``None`` = disabled. Closes only; never moves a stop.
+    tp_giveback_arm_r: float | None = None
+    tp_giveback_r: float | None = None
 
     def __post_init__(self) -> None:
         if self.flatten_retry_backoff_ms < 0:
             raise ValueError(
                 f"flatten_retry_backoff_ms must be >= 0, got {self.flatten_retry_backoff_ms}"
             )
+        if self.tp_giveback_arm_r is not None and self.tp_giveback_arm_r < 0.0:
+            raise ValueError(
+                f"tp_giveback_arm_r must be >= 0 when set, got {self.tp_giveback_arm_r}"
+            )
+        if self.tp_giveback_r is not None and self.tp_giveback_r <= 0.0:
+            raise ValueError(f"tp_giveback_r must be > 0 when set, got {self.tp_giveback_r}")
         if self.time_stop_hold_min_r is not None and self.time_stop_hold_min_r < 0.0:
             raise ValueError(
                 "time_stop_hold_min_r must be >= 0 when set, got "
@@ -523,6 +534,7 @@ class LifecycleManager:
         cooldown: LossCooldown | None = None,
         exit_judge: ExitJudge | None = None,
         exit_judge_settings_fn: Callable[[], Any] | None = None,
+        judge_usage_fn: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self._store = store
         self._broker = broker
@@ -534,6 +546,7 @@ class LifecycleManager:
         self._cooldown = cooldown
         self._exit_judge = exit_judge
         self._exit_judge_settings_fn = exit_judge_settings_fn
+        self._judge_usage_fn = judge_usage_fn
         #: One judge call per actual M15 bar, and the latest answer per ticket.
         self._last_judged_bars: dict[str, int] = {}
         #: Applied live action per ticket for the current bar, so the next 5s
@@ -709,6 +722,41 @@ class LifecycleManager:
                 judged = apply_decision(
                     decision, bars_held=bars_held, r_now=r_now, bounds=bounds
                 )
+                if self._judge_usage_fn is not None:
+                    try:
+                        await self._judge_usage_fn(
+                            {
+                                "ticket": ticket,
+                                "setupId": current_leg.get("setupId"),
+                                "model": None if decision is None else decision.model,
+                                "action": None if decision is None else decision.action,
+                                "judged": judged,
+                                "latencyMs": None if decision is None else decision.latency_ms,
+                                "costUsd": None if decision is None else decision.cost_usd,
+                                "promptTokens": 0 if decision is None else decision.input_tokens,
+                                "holdProbability": (
+                                    None if decision is None else decision.hold_probability
+                                ),
+                                "closeProbability": (
+                                    None if decision is None else decision.close_probability
+                                ),
+                                "extendProbability": (
+                                    None if decision is None else decision.extend_probability
+                                ),
+                                "confidence": None if decision is None else decision.confidence,
+                                "barsHeld": bars_held,
+                                "rNow": r_now,
+                                "stateHash": state_hash,
+                                "state": state,
+                                "timestamp": now_ms,
+                            }
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Exit judge usage log failed",
+                            extra=log_extra(ticket=ticket),
+                            exc_info=True,
+                        )
                 deterministic, det_extended = deterministic_action(
                     bars_held=bars_held,
                     r_now=r_now,
@@ -781,6 +829,17 @@ class LifecycleManager:
                 time_closed.extend(closed)
                 continue
             outcome = await self._trail_one(position, current_leg, prices, now_ms=now_ms)
+            if self._tp_give_back(position, current_leg, prices):
+                closed = await self._flatten(
+                    [position],
+                    prices,
+                    now_ms=now_ms,
+                    actor="loop",
+                    close_reason="tp-giveback",
+                    legs=open_map,
+                )
+                time_closed.extend(closed)
+                continue
             if outcome == "modified":
                 modified.append(ticket)
             elif outcome == "widening":
@@ -1347,6 +1406,54 @@ class LifecycleManager:
                 extra=log_extra(ticket=ticket, setup_id=setup_id),
                 exc_info=True,
             )
+
+    def _tp_give_back(
+        self,
+        position: PositionData,
+        leg: Mapping[str, Any],
+        prices: Mapping[str, tuple[float, float]],
+    ) -> bool:
+        """True when a near-target position has given back enough to close.
+
+        Arms only once the best print is within ``tp_giveback_arm_r`` of the
+        take profit, so a trade that is not about to finish is never touched.
+        It closes; it never moves a stop, so it cannot widen risk.
+        """
+        arm_r = self._config.tp_giveback_arm_r
+        give_r = self._config.tp_giveback_r
+        if arm_r is None or give_r is None:
+            return False
+        ticket = str(position.ticket)
+        best = self._excursion.get(ticket)
+        if best is None:
+            return False
+        current = self._current_price(position, prices)
+        if current is None:
+            return False
+        raw_entry = leg.get("entry", position.price_open)
+        entry = float(raw_entry) if isinstance(raw_entry, (int, float)) else position.price_open
+        raw_tp = leg.get("tp")
+        if not isinstance(raw_tp, (int, float)):
+            return False
+        tp = float(raw_tp)
+        risk = _sl_distance(leg)
+        if risk is None:
+            entry_sl = _entry_sl(leg)
+            risk = abs(entry - entry_sl) if entry_sl is not None else None
+        if risk is None or risk <= 0.0:
+            return False
+        long = _direction(leg) == "long"
+        remaining_r = (tp - best) / risk if long else (best - tp) / risk
+        if remaining_r > arm_r:
+            return False
+        retrace_r = (best - current) / risk if long else (current - best) / risk
+        if retrace_r < give_r:
+            return False
+        logger.info(
+            "TP give-back exit",
+            extra=log_extra(ticket=ticket, remaining_r=remaining_r, retrace_r=retrace_r),
+        )
+        return True
 
     async def _trail_one(
         self,

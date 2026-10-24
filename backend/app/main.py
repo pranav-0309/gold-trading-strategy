@@ -17,7 +17,7 @@ degraded state on ``/health/ready``.
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import Any, Protocol
@@ -52,11 +52,12 @@ from app.broker.mt5_client import Mt5Client
 from app.broker.symbols import SymbolMap, SymbolRegistry
 from app.db.client import MongoDatabase, close_db, connect_db, get_database
 from app.db.collections import ensure_indexes
-from app.db.models import DEFAULT_RISK_CONFIG, RiskConfig
+from app.db.models import DEFAULT_RISK_CONFIG, LlmUsageDoc, RiskConfig
 from app.db.repositories import (
     ConfigRepository,
     ConfigVersionRepository,
     DecisionRepository,
+    LlmUsageRepository,
     OhlcRepository,
     RuntimeStateRepository,
     TickRepository,
@@ -95,6 +96,7 @@ from app.market.ingestion import IngestionPipeline
 from app.news.cache import CalendarSnapshotRecord, NewsCache
 from app.news.calendar import CalendarConfig, parse_calendar_payload
 from app.news.windows import WindowsConfig, evaluate_calendar
+from app.notify.telegram import build_notifier
 from app.risk import engine as risk_engine
 from app.risk.engine import TradeIdea
 from app.risk.session import BlockedWindow
@@ -233,6 +235,8 @@ def lifecycle_config_from_risk(
         time_stop_bars=resolved.time_stop_bars,
         time_stop_hold_min_r=resolved.time_stop_hold_min_r,
         time_stop_extended_bars=resolved.time_stop_extended_bars,
+        tp_giveback_arm_r=risk.tpGivebackArmR,
+        tp_giveback_r=risk.tpGivebackR,
     )
 
 
@@ -682,12 +686,59 @@ async def _wire_live_loop(
         return controller, None
     try:
         marker = LoopStateRepository(db)
-        store = TradeLifecycleRepository(db)
+        notifier = build_notifier(settings)
+        store = TradeLifecycleRepository(
+            db, notifier=notifier.notify_trade if notifier is not None else None
+        )
         decision_log = DecisionLog(DecisionRepository(db))
         cooldown = LossCooldown()
         exit_judge = build_exit_judge(settings)
         ohlc_repo = OhlcRepository(db)
         equity_writer = EquityCurveRepository(db)
+        llm_usage = LlmUsageRepository(db)
+
+        async def _log_judge_usage(record: Mapping[str, Any]) -> None:
+            """Persist one exit-judge call so models can be compared and replayed."""
+            model = record.get("model")
+            tokens = int(record.get("promptTokens") or 0)
+            judged = str(record.get("judged") or "error")
+            action = record.get("action")
+            await llm_usage.insert_many(
+                [
+                    LlmUsageDoc(
+                        runId=str(record.get("ticket")),
+                        agent="exit_judge",
+                        model=str(model or "unavailable"),
+                        promptVersion="exit-judge-v1",
+                        promptTokens=tokens,
+                        completionTokens=0,
+                        totalTokens=tokens,
+                        costUsd=record.get("costUsd"),
+                        costSource="gateway" if model else "missing",
+                        generationId=None,
+                        latencyMs=float(record.get("latencyMs") or 0.0),
+                        timestamp=int(record.get("timestamp") or 0),
+                        outcome=judged if action is None else f"{judged}:{action}",
+                        errorCode=None if model else "judge-unavailable",
+                        toolCallCount=0,
+                        detail={
+                            key: record.get(key)
+                            for key in (
+                                "setupId",
+                                "barsHeld",
+                                "rNow",
+                                "confidence",
+                                "holdProbability",
+                                "closeProbability",
+                                "extendProbability",
+                                "stateHash",
+                                "state",
+                            )
+                        },
+                    )
+                ]
+            )
+
         try:
             risk_initial = await config_service.get()
         except Exception:
@@ -724,6 +775,7 @@ async def _wire_live_loop(
             cooldown=cooldown,
             exit_judge=exit_judge,
             exit_judge_settings_fn=lambda: exit_judge_settings_cell["value"],
+            judge_usage_fn=_log_judge_usage,
         )
 
         engine = EquityEngine(

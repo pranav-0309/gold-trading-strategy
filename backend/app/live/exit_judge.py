@@ -46,6 +46,7 @@ class ExitDecision:
     model: str
     latency_ms: float
     cost_usd: float
+    input_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +165,7 @@ class JevExitJudge:
                 model=str(body.get("model", self._model)),
                 latency_ms=(time.perf_counter() - started) * 1000.0,
                 cost_usd=input_tokens * INPUT_PRICE_PER_M / 1_000_000.0,
+                input_tokens=int(input_tokens),
             )
         except Exception:
             logger.warning("Jev exit judge response malformed", exc_info=True)

@@ -33,6 +33,8 @@ _OPTIONAL_FIELDS = (
     "agent_reasoning_macro",
     "agent_reasoning_trader",
     "exa_api_key",
+    "telegram_bot_token",
+    "telegram_chat_id",
 )
 
 
@@ -178,6 +180,17 @@ class Settings(BaseSettings):
     )
     exit_judge_timeout_s: float = Field(
         default=2.0, gt=0, description="Per-call Jev timeout, in seconds."
+    )
+
+    #: Operator notifications (trade open/close). Absent credentials disable it.
+    telegram_bot_token: str | None = Field(
+        default=None, repr=False, description="Telegram bot token; absent disables notifications."
+    )
+    telegram_chat_id: str | None = Field(
+        default=None, description="Telegram chat id that receives trade notifications."
+    )
+    telegram_timeout_s: float = Field(
+        default=5.0, gt=0, description="Per-message Telegram timeout, in seconds."
     )
 
     # Macro ingestion via Exa MCP (plan §4 Phase A, §5 A4).

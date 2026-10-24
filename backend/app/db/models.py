@@ -162,6 +162,12 @@ class RiskConfig(ContractModel):
     riskReward: float = Field(default=2.0, gt=0)
     atrTrailMultiplier: float = Field(default=2.0, gt=0)
     breakEvenBufferPoints: float = Field(default=10, ge=0)
+    #: Near-target give-back exit (measured on 19-23 Oct: +$323 over a plain 2R
+    #: target). Arms only once price is within ``tpGivebackArmR`` of the take
+    #: profit, then market-closes when price retraces ``tpGivebackR`` from the
+    #: best print. Both ``None`` = disabled. Resolves at wiring (restart).
+    tpGivebackArmR: float | None = Field(default=None, ge=0)
+    tpGivebackR: float | None = Field(default=None, gt=0)
     #: Strategy evaluation method (P2-1). Additive-with-default so configs
     #: stored before the method selector existed validate unchanged. Default is
     #: the shipped ``detector_only`` (deterministic, no LLM decider); the legacy
@@ -534,6 +540,9 @@ class LlmUsageDoc(ContractModel):
     outcome: str | None = None
     errorCode: str | None = None
     toolCallCount: int = 0
+    #: Agent-specific context for this call (exit judge: r/R, bars held,
+    #: probabilities, and the exact input state, so a decision can be replayed).
+    detail: dict[str, Any] | None = None
 
 
 class LoopStateDoc(ContractModel):

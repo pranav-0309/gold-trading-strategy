@@ -26,7 +26,7 @@ validate as ``TradeDoc`` exactly like older rows.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 from pymongo import ASCENDING, DESCENDING
@@ -125,8 +125,23 @@ def to_contract_trade(document: dict[str, Any]) -> dict[str, Any]:
 class TradeLifecycleRepository:
     """Ticket-keyed lifecycle writes and reads over the ``trades`` collection."""
 
-    def __init__(self, db: MongoDatabase) -> None:
+    def __init__(
+        self,
+        db: MongoDatabase,
+        *,
+        notifier: Callable[[str, Mapping[str, Any]], None] | None = None,
+    ) -> None:
         self._collection = db[TRADES]
+        self._notifier = notifier
+
+    def _emit(self, kind: str, doc: Mapping[str, Any]) -> None:
+        """Hand one open/close event to the notifier; never break the write path."""
+        if self._notifier is None:
+            return
+        try:
+            self._notifier(kind, doc)
+        except Exception:
+            logger.warning("Trade notification failed", extra=log_extra(kind=kind))
 
     async def record_open(
         self,
@@ -194,6 +209,7 @@ class TradeLifecycleRepository:
             document["excursion"] = excursion
         result = await self._collection.insert_one(document)
         logger.info("Trade leg opened", extra=log_extra(ticket=ticket, symbol=symbol))
+        self._emit("open", document)
         return str(result.inserted_id)
 
     async def append_event(
@@ -308,6 +324,13 @@ class TradeLifecycleRepository:
             "sl": None,
             "tp": None,
         }
+        leg: dict[str, Any] | None = None
+        if self._notifier is not None:
+            # One extra read only when notifications are on: the close message
+            # needs the entry side, which the close arguments do not carry.
+            leg = await self._collection.find_one(
+                {"ticket": ticket}, {"direction": 1, "entry": 1, "lots": 1, "symbol": 1}
+            )
         result = await self._collection.update_one(
             {"ticket": ticket, "status": _OPEN},
             {
@@ -328,6 +351,18 @@ class TradeLifecycleRepository:
         matched = result.matched_count == 1
         if matched:
             logger.info("Trade leg closed", extra=log_extra(ticket=ticket))
+            self._emit(
+                "close",
+                {
+                    **(leg or {}),
+                    "ticket": ticket,
+                    "exit": exit_price,
+                    "pnl": pnl,
+                    "rMultiple": r_multiple,
+                    "outcome": outcome,
+                    "closeReason": close_reason,
+                },
+            )
         return matched
 
     async def get_by_ticket(self, ticket: str) -> dict[str, Any] | None:
