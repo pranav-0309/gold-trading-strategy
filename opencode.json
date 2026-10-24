@@ -2,10 +2,5 @@
   "$schema": "https://opencode.ai/config.json",
   "tools": {
     "chrome-devtools*": true,
-    "magicui*": true,
-    "tailgrids*": true,
-    "21st*": true,
-    "heroui-react*": true,
-    "magnific*": true
   }
 }
