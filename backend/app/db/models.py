@@ -18,10 +18,11 @@ the bar open; tick/position/config timestamps are Unix **milliseconds**.
 """
 
 # ruff: noqa: N815 - field names are camelCase to match the frontend contract
+import re
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
 from app.broker.base import Bar, TickData
@@ -116,6 +117,46 @@ class ConfigVersion(ContractModel):
     changedAt: int
     diffs: list[ConfigDiff]
     reason: str
+
+
+class SessionTransitionConfig(ContractModel):
+    """Opt-in 06:30-broker momentum strategy. Off by default; additive."""
+
+    enabled: bool = False
+    entryTimeBroker: str = "06:30"  # HH:MM, broker server clock (signal window start)
+    exitTimeBroker: str = "07:45"  # HH:MM, broker server clock (hard time exit)
+    minBodyAtr: float = Field(default=0.4, ge=0.0, le=3.0)
+    slAtrMultiple: float = Field(default=0.75, gt=0.1, le=5.0)
+    takeProfitR: float | None = Field(default=2.0, gt=0.0, le=10.0)
+    notifySkips: bool = True
+
+    @field_validator("entryTimeBroker", "exitTimeBroker")
+    @classmethod
+    def _broker_hhmm_must_be_valid(cls, value: str) -> str:
+        if not re.fullmatch(r"^([01]\d|2[0-3]):[0-5]\d$", value):
+            raise ValueError(f"must be HH:MM (00:00-23:59), got {value!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _entry_before_exit(self) -> "SessionTransitionConfig":
+        entry = _hhmm_minutes(self.entryTimeBroker)
+        exit_ = _hhmm_minutes(self.exitTimeBroker)
+        if entry < 60:
+            # Checked before the exit-interval gap so an entry inside the
+            # 00:00-01:00 broker break reports the break reason even when the
+            # exit is also too close.
+            raise ValueError("entryTimeBroker must not fall inside the 00:00-01:00 broker break")
+        # The entry instant is entryTimeBroker + 10 min (both signal bars closed),
+        # so an exit at or before that instant can never close the trade.
+        if exit_ <= entry + 10:
+            raise ValueError("exitTimeBroker must be at least 10 minutes after entryTimeBroker")
+        return self
+
+
+def _hhmm_minutes(value: str) -> int:
+    """``"HH:MM"`` as minutes since midnight (already validated by ``SessionTransitionConfig``)."""
+    hour, minute = value.split(":")
+    return int(hour) * 60 + int(minute)
 
 
 class RiskConfig(ContractModel):
@@ -237,6 +278,10 @@ class RiskConfig(ContractModel):
     #: ``primary_multiplier``). The bandit only reallocates weight among whole
     #: primaries -- it never tunes parameters, direction, entry, or exit.
     primaryWeightMode: Literal["off", "size"] = "off"
+    #: Opt-in 06:30-broker session-transition strategy (own position slot, own
+    #: SL/TP block, default off). Additive-with-default so stored configs load
+    #: with the block disabled. Resolves like the rest of risk config.
+    sessionTransition: SessionTransitionConfig = Field(default_factory=SessionTransitionConfig)
 
     @field_validator("weekendFlatTimeGMT", "fridayEntryCutoffGMT", "sundayReopenGMT")
     @classmethod
@@ -590,6 +635,7 @@ __all__ = [
     "PrimaryWeightsDoc",
     "RiskConfig",
     "RuntimeStateDoc",
+    "SessionTransitionConfig",
     "StrategyMethod",
     "SystemState",
     "Tick",
