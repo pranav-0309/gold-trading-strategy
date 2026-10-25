@@ -315,6 +315,30 @@ Useful scripts (`uv run python scripts/<name>.py`):
 | `check_dxy_symbol.py` | Verifies `USDX.` vs lookalikes |
 | `mt5_session.py` | Raw MT5 session probe |
 
+### T8 — Session-transition strategy (opt-in, ~15 min, demo only)
+
+Applies to the default-off second live strategy (`docs/plans/2026-10-25-session-transition-0630.md`).
+Backend changes to `.env` (e.g. Telegram keys) require a **backend restart**; the risk-config block
+itself applies within ~30 s of saving.
+
+1. Restart the backend with the strategy **disabled** (`sessionTransition.enabled=false` is the
+   default): expect no `Session-transition` log lines and no behaviour change in the core loop.
+2. Settings → enable Session transition, save. Enabling is safe at any time, but the armed log only
+   prints in the minute before the entry (06:39 broker for a 06:30 default); expect no
+   `Session-transition armed for <date>; entry 06:40 broker` line until then.
+3. Temporarily set the entry time a few minutes ahead of the demo clock (keep the close time later),
+   save, and confirm at entry time: M5 read, one `setup_decisions` row (`ST@<date>`), order attempt
+   through the normal gates, Telegram message (or a `st-skip` notice if the filters reject).
+4. With a fill: the open position shows the `06:30 ST` badge in Live → Positions; after it closes,
+   the trade appears with the **Strategy** column in Audit → Trades.
+5. Press the kill switch while an ST position is open → both the core and the ST positions flatten.
+
+> A skip is the expected outcome: the 0.4×ATR body filter passed on only ~31% of historical days,
+> so **~69% of days produce no trade** — a `st-skip` decision + Telegram notice is normal, not a bug.
+> (The plan's older ~38%/~62% came from its non-reproducible 15-minute study.) Note on the shipped
+> `takeProfitR=2.0`: the reproducible study with it is −0.033R (2026 negative), and leaving the field
+> blank (time exit only) is the measured-optimal variant (+0.098R) — operator guidance, not a default change.
+
 ---
 
 ## 6. QA Sign-off Checklist

@@ -34,6 +34,10 @@ time stop). The authoritative implementation is:
 different `StrategyParams`/`BacktestParams`, producing N *result rows in Mongo*, not N source files.
 If you find yourself reading a "variant", you are reading a **run document** in `backtest_runs`.
 
+> Since 2026-10-25 there is also a second, opt-in live strategy — the 06:30 session transition.
+> Everything in this file still describes the core; see the block at the end of §2 for the second
+> strategy.
+
 ---
 
 ## 2. Strategy layers
@@ -53,6 +57,37 @@ If you find yourself reading a "variant", you are reading a **run document** in 
 **Invariant:** every optional layer defaults to *today's behaviour*, so a default-path run is
 byte-identical to the pre-feature behaviour. This is stated per-knob in `db/models.py:194-239`
 and `params.py:111-115`.
+
+**There are now TWO live strategies.** Everything in this file refers to the **core** detector and
+its four method selectors. Alongside it lives the opt-in **session-transition rule**
+(`backend/app/session_transition/`; plan
+[`../plans/2026-10-25-session-transition-0630.md`](../plans/2026-10-25-session-transition-0630.md)):
+
+- **Rule:** at `entryTimeBroker` (default 06:30 broker = 03:30 UTC on this server) a 10-minute
+  signal window opens; once both M5 bars of it are closed (`entryTimeBroker` + 10 min, default
+  06:40) the runner reads them. Direction = sign of the 10-minute body (body > 0 → long, body < 0
+  → short); skip when `|body| < minBodyAtr × ATR(14, M15)` (default 0.4). Stop =
+  `slAtrMultiple × ATR` (default 0.75); optional early take-profit at `takeProfitR` (default 2R).
+  A **hard time exit** at `exitTimeBroker` (default 07:45) closes the position whatever the TP
+  did. One trade per broker day, weekdays only, never catches up.
+- **Config:** the nested `RiskConfig.sessionTransition` block (`backend/app/db/models.py:124-133`),
+  default **off** — `enabled=False`, `entryTimeBroker="06:30"`, `exitTimeBroker="07:45"`,
+  `minBodyAtr=0.4`, `slAtrMultiple=0.75`, `takeProfitR=2.0`, `notifySkips=True` — edited in
+  Settings, resolved through the per-trade risk cell (no restart).
+- **Own slot:** `_core_tickets` (`backend/app/main.py:656`) excludes its legs from the core
+  position cap, and its closes never arm the post-loss cooldown (`backend/app/live/lifecycle.py:1201`,
+  `:1356`); the global gates, kill switch, Friday flatten and the 16-bar time stop still apply —
+  it enters through the shared `_trade_fn` order path.
+- **Tag:** its trades/legs carry `method="session_transition"` — a trade tag, **not** a
+  `StrategyMethod`; the four-value union is unchanged and backtests reject the tag.
+- **Status:** demo only, judged forward. Reproduction check (2026-10-25): **n=118, +0.098R/trade,
+  PF 1.20, t 0.69** (2025 +0.095 / 2026 +0.102); with the shipped `takeProfitR=2.0` it is
+  **−0.033R** (2026 −0.107R). The plan's older ~+0.24R / t≈2.1 table is **not reproducible** — its
+  trade **counts** reproduce only with a 15-minute body; the mean does not reproduce under either
+  variant. Judge on forward
+  expectancy, not the study.
+- The `06:30 ST` badge / Telegram tag is the strategy's fixed display name; changing
+  `entryTimeBroker` changes the schedule, not the label.
 
 ---
 

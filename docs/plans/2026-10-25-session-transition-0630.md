@@ -1,7 +1,7 @@
 # Plan — Session-transition strategy (06:30 broker), own slot, Telegram
 
 **Date:** 2026-10-25  
-**Status:** Proposed — Phase 0 complete; Phases 1–4 not implemented yet  
+**Status:** Implemented — Phases 1–4 complete; demo rollout (Phase 5) pending\
 **Owner:** Trading system maintainer  
 **Scope:** `VTMarkets-Demo` only for the first two weeks. No production capital.  
 **Related:** [`docs/agent/architecture.md`](../agent/architecture.md),
@@ -31,11 +31,11 @@ new strategy is a separate module + a separate asyncio task that reuses the exis
 `place_order`/gate/sizing/telegram plumbing. It is tagged `session_transition` in Mongo, so it
 appears in open positions and the trade log like any other trade.
 
-**Evidence up front:** the effect is real in sign but **thin**. On 18 months of M5 data
-(2025-04-23 → 2026-10-23, n=147 filtered trades) the recommended variant made **+0.242R/trade**,
-profit factor 1.61, t≈2.1, and was positive in both 2025 (+0.291R) and 2026 (+0.199R). That is
-promising, not proven. The unfiltered version is only +0.08R with a 95% CI that touches zero.
-Treat the first live fortnight as a **forward test**, not a payday.
+**Evidence up front:** the effect is real in sign but **thin**. The original one-off study reported
++0.242R/trade (PF 1.61, t≈2.1, 2025 +0.291R / 2026 +0.199R), but the committed reproduction (§12)
+measures **+0.098R, PF 1.20, t 0.69** (2025 +0.095R / 2026 +0.102R) and **-0.033R with the default
+2R TP**; the unfiltered version is **-0.075R**, not +0.08R. Treat the first live fortnight as a
+forward test, not a payday.
 
 **Clock warning (must read):** 06:30 broker is **03:30 UTC = 04:30 London in October**, not the
 London open (10:00 broker / 07:00 UTC). The strategy is named for the clock time, not the session.
@@ -64,6 +64,8 @@ strategy code branches on those literals.
 ---
 
 ## 3. Phase 0 — premise check (done, 2026-10-25)
+
+> **Superseded evidence:** the tables in this section are the original one-off study; the committed script does not reproduce them. See §12.
 
 ### 3.1 Method
 
@@ -163,7 +165,7 @@ expectancy after two weeks.
                         trades / setup_decisions / Telegram
 ```
 
-- **One order path.** Both strategies call the same `_trade_fn` (`backend/app/main.py:819`), so
+- **One order path.** Both strategies call the same `_trade_fn` (`backend/app/main.py:835`), so
   both get the same paused/daily-loss/drawdown/sizing/open-risk/session/news/notional gates.
   There is no second sizing implementation.
 - **One bookkeeping path.** `place_order(trades=store)` writes the open leg; `LifecycleManager`
@@ -175,9 +177,9 @@ expectancy after two weeks.
 
 | Concern | Existing behaviour | Change |
 |---|---|---|
-| Position cap | `max_open_positions=1` over **all** open legs (`main.py:1148-1156`) | The ticket list passed to `LiveScheduler` **excludes** `method == "session_transition"` legs. The core strategy still sees exactly its own legs + adopted/untagged legs |
+| Position cap | `max_open_positions=1` over **all** open legs (`main.py:1189-1190`) | The ticket list passed to `LiveScheduler` **excludes** `method == "session_transition"` legs. The core strategy still sees exactly its own legs + adopted/untagged legs |
 | Same-direction refusal | Core refuses a second same-direction leg | Same, over the filtered list only |
-| Post-loss cooldown | Every close arms a 20-min same-direction cooldown | ST closes **do not** arm the core cooldown (`lifecycle.py:1200`, `:1357`) |
+| Post-loss cooldown | Every close arms a 20-min same-direction cooldown | ST closes **do not** arm the core cooldown (`lifecycle.py:1201`, `:1356`) |
 | Duplicate setup marker | Single `lastTradedSetupId` | ST uses its own `setupId` namespace (`ST@<date>`) and never writes that marker |
 | Detector params | `StrategyParams` + `RiskConfig.atrSlMultiplier/riskReward` | ST has **its own** SL/TP block; editing the core geometry does not move ST |
 | Daily loss / drawdown / open risk / notional | Global | **Apply to both** — this is the safety net, not an isolation leak |
@@ -254,7 +256,7 @@ Why nested rather than 7 flat `sessionTransition*` fields:
   for a 7-field block; if per-field audit becomes important, flatten later.
 
 **Never put this in `StrategyParams`.** `ConfigService` is constructed without a
-`StrategyParamsRepository` (`backend/app/main.py:1266`), so persisted `StrategyParams` is dead in
+`StrategyParamsRepository` (`backend/app/main.py:1305`), so persisted `StrategyParams` is dead in
 production. `RiskConfig` is the wired config.
 
 ### 5.2 Validation
@@ -490,7 +492,7 @@ if self._cooldown is not None and (leg is None or leg.get("method") != ST_METHOD
     self._cooldown.record_close(...)
 ```
 
-At `lifecycle.py:1200` (broker-close resolution) and `:1357` (loop flatten); both branches already
+At `lifecycle.py:1201` (broker-close resolution) and `:1356` (loop flatten); both branches already
 have `leg` in scope. Do **not** stop the
 lifecycle managing ST legs — kill switch, Friday flatten and the 16-bar time stop must still
 apply. With shipped defaults (`trailingStopEnabled=false`, `exitJudgeMode=off`,
@@ -629,7 +631,7 @@ other. Therefore:
 Setup:
 1. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `backend/.env` (never commit).
 2. Add both keys to `backend/.env.example` — they are currently missing there.
-3. Restart the backend (the notifier is built once at wiring, `main.py:689`).
+3. Restart the backend (the notifier is built once at wiring, `main.py:705`).
 4. Verify without trading:
    `uv run python -c "import asyncio; from app.settings import get_settings; from app.notify.telegram import build_notifier; n=build_notifier(get_settings()); print(asyncio.run(n.send('gold bot OK')) if n else 'disabled')"`
 5. Telegram is best-effort: one attempt, no retry, never raises into the loop. A missed message
@@ -774,14 +776,14 @@ positions/trades show the badge.
 6. Add `backend/scripts/session_transition_study.py` — the Phase 0 study made reproducible
    (Mongo only, no MT5, no Backtrader) and print the exit/filter table.
 
-**Verify:** every doc link resolves; the study script reproduces §3 within rounding.
+**Verify:** every doc link resolves; the study script runs, and the reproduction gap vs §3 is documented in §12.
 
 ### Step 5 — Demo rollout (Monday)
 
 1. Sunday evening: implement, gates green, backend restarted, Telegram test message received.
 2. Settings: enable, keep `06:30 → 07:45`, `0.4 / 0.75 / 2R`, risk stays at the global 0.5%.
 3. Monday 06:25 broker: confirm the log shows "armed"; do not touch the config after 06:29.
-4. Monday 06:40: entry or a skip message. **A skip is the expected outcome 62% of days.**
+4. Monday 06:40: entry or a skip message. **A skip is the normal outcome (~69% of days; ~31% trade).** See §12.
 5. Monday 07:45: close, Telegram, trade log.
 6. Review after 10 trading days: count, win rate, mean R, PF, max drawdown, and compare with the
    Phase 0 distribution. Disable if PF < 1.0 after 20 trades or if any gate/slot interaction
@@ -793,7 +795,7 @@ positions/trades show the badge.
 
 | Risk | Mitigation |
 |---|---|
-| Thin, selected edge; 2026 weaker than 2025 | Default off; demo only; 20-trade review; 0.5% risk |
+| Thin, selected edge; 2025 and 2026 both thin (+0.095R / +0.102R) | Default off; demo only; 20-trade review; 0.5% risk |
 | Clock ambiguity / DST | Config is broker time; offset comes from `MT5_SERVER_UTC_OFFSET_HOURS`; UI shows the UTC hint; changing 06:30→05:30 is a config edit |
 | Two positions double nominal exposure | Open-risk cap 3%, daily-loss cap 4%, notional cap 150%, hedging account; both are visible in one blotter |
 | ST loss arms the core cooldown | Explicit guard in `lifecycle.py` |
@@ -823,7 +825,7 @@ cd backend
 uv run python scripts/session_transition_study.py --from 2025-04-23 --to 2026-10-23
 ```
 
-Expected shape (may drift as new bars arrive):
+**Original one-off study (2026-10-25) - the script does NOT return these numbers; see the reproduction check below:**
 
 ```
 exit 07:15  sl=0.75 rr=0  n=384  mean=-0.005R   (filtered n=147: +0.061R)
@@ -836,9 +838,14 @@ placebo: 03:30 UTC ranks 2/26 (05:00 UTC is +0.117R)
 reverse signal: -0.16R
 ```
 
-Until `scripts/session_transition_study.py` exists (Step 4), the numbers above come from the
-throwaway study in the agent session; the method is fully described in §3.1 so it can be
-reconstructed without the script.
+> **Reproduction check - 2026-10-25 (Step 4).** The command above, on the same 105,822 M5 bars /
+> 384 signal days, returns **n=118, +0.098R, PF 1.20, t +0.69** for `min_body=0.4` (2025 +0.095 /
+> 2026 +0.102), and **-0.033R** with `rr=2` - not the n=147 / +0.242R column above. The plan's trade
+> counts (384/249/181/147) reproduce only with a 15-minute body (`close(03:45) - open(03:30)`, five
+> minutes after the documented 03:40 entry); the shipped two-bar body gives 383/233/158/118.
+> Corrected filtered placebo (min_body=0.4): 03:30 ranks 4/26 (+0.098R), best 05:00 +0.251R;
+> reverse -0.150R. The §3 tables and the expected-shape block above are the original one-off study,
+> not reproducible evidence: judge the rule forward.
 
 ---
 

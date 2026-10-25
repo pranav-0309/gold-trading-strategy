@@ -27,12 +27,12 @@ Bump the row(s) you re-checked against code as part of your change.
 
 | Doc | Last verified |
 |---|---|
-| [`architecture.md`](architecture.md) | 2026-10-25 |
-| [`strategy.md`](strategy.md) | 2026-10-25 |
+| [`architecture.md`](architecture.md) | 2026-10-26 |
+| [`strategy.md`](strategy.md) | 2026-10-26 |
 | [`backtesting.md`](backtesting.md) | 2026-10-25 |
-| [`data-and-api.md`](data-and-api.md) | 2026-10-25 |
+| [`data-and-api.md`](data-and-api.md) | 2026-10-26 |
 | [`workflows.md`](workflows.md) | 2026-10-25 |
-| [`glossary.md`](glossary.md) | 2026-10-25 |
+| [`glossary.md`](glossary.md) | 2026-10-26 |
 | [`updating-guide.md`](updating-guide.md) | 2026-10-25 |
 
 ## 2. Task routing
@@ -47,6 +47,7 @@ Bump the row(s) you re-checked against code as part of your change.
 | Add/change a REST endpoint, WS event or persisted field | [`data-and-api.md`](data-and-api.md) §8 | `backend/app/api/*`, `backend/app/db/models.py`, `frontend/src/api/contract.ts` |
 | Change the React dashboard | [`architecture.md`](architecture.md) §4, [`data-and-api.md`](data-and-api.md) §6 | `frontend/src/{views,components,store}/` |
 | Debug the live loop / a live trade | [`architecture.md`](architecture.md) §5, [`workflows.md`](workflows.md) §10 | `backend/app/live/*`, `backend/app/main.py` |
+| Work on the opt-in 06:30 session-transition strategy | [`strategy.md`](strategy.md) §2, [`../plans/2026-10-25-session-transition-0630.md`](../plans/2026-10-25-session-transition-0630.md) §4–§6 | `backend/app/session_transition/*`, `backend/app/main.py` (wiring) |
 | Diagnose a broker/MT5 failure | [`glossary.md`](glossary.md) §8, [`../operations/broker-facts.md`](../operations/broker-facts.md) | `backend/app/broker/*` |
 | Change AI agents, prompts or forecast | [`architecture.md`](architecture.md) §2, [`strategy.md`](strategy.md) §3 | `backend/app/agents/*`, `backend/app/llm/*` |
 | Understand why a default is what it is | [`strategy.md`](strategy.md) §4, §7 | The cited sweep/report |

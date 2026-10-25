@@ -61,25 +61,25 @@ extends `ContractModel` (`:32-36`): `alias_generator=to_camel`, `populate_by_nam
 
 | Model | Location | Fields that matter |
 |---|---|---|
-| `Candle` | `models.py:43` | `time` (unix **s**, bar open), `open/high/low/close`, `volume` |
-| `Tick` | `models.py:54` | `symbol, bid, ask, timestamp` (unix **ms**) |
-| `Position` | `models.py:63` | `id`(=ticket str), `direction, lots, entry, sl, tp, openedAt(ms), currentPrice, pnl, pnlPct` |
-| `AccountSummary` | `models.py:78` | `balance, equity, openRiskPct, dailyPnl, dailyLossCapPct, drawdownPct, drawdownGatePct, openRiskCapPct` |
-| `RiskConfig` | `models.py:121` | 4 caps + `riskPerTradePct, maxPositionPct(0-200), kellyFraction, coolingOffHours, sameDirectionLossCooldownMinutes, trailingStopEnabled, atrSlMultiplier, riskReward, atrTrailMultiplier, breakEvenBufferPoints, tpGivebackArmR/R, strategyMethod, exitJudgeMode(+model/bars/…), metaFilterMode, volatilityTargetDailyPct(+min/max scale), kellyFromPwin, portfolioHeatPct, perDirectionOpenRiskCapPct, maxPositionsPerSymbol, primaryWeightMode`. **No `atrPeriod`** — that lives in `StrategyParams` (`app/strategy/params.py`). |
-| `ConfigDiff` / `ConfigVersion` | `models.py:104` / `:112` | `param, from, to` (`from_` aliased); `id, changedAt, diffs[], reason` |
-| `StrategyMethod` | `models.py:101` | `Literal["multi_agent","forecaster_only","detector_only","fixed_fusion"]`; default `detector_only` (the shipped deterministic one) |
-| `SystemState` | `models.py:91` | `Literal["running","paused"]` |
-| `TradeDoc` | `models.py:355` | `entry/exit/sl/tp/lots, direction, openedAt/closedAt(ms), pnl, rMultiple, outcome, session, mfe, mae, riskInputs, agentRunId, initialSl, ticket, symbol, setupId, status, lifecycle[], closeReason, externallyOpened, method` |
-| `TradeLifecycleEvent` | `models.py:337` | `timestamp, kind(open\|modify\|close\|adopt\|reconcile\|note), actor(loop\|broker\|operator\|weekend\|kill-switch), price, reason, sl, tp` |
-| `DecisionDoc` | `models.py:400` | `setupId, triggeredAt, ts, reason, gate, bias, direction, triggerPrice, atr, session, regime, rsi, traded, tradeId, outcome, rMultiple, mfe, mae, timeStop*, jevHoldProbability, closeReason` |
-| `OhlcBarDoc` / `TickDoc` | `models.py:280` / `:304` | bar fields; tick `ts` is the TTL field, `epochMs` its numeric twin |
-| `EquityPointDoc` | `models.py:438` | `timestamp, balance, equity, openExposure, drawdownPct, provenance` |
-| `AgentLogDoc` | `models.py:454` | `runId, agent, input, output, latencyMs, model, timestamp` (per-call; the run document stores more) |
-| `LlmUsageDoc` | `models.py:518` | cost-audit row (fields listed in §2) |
-| `RuntimeStateDoc` | `models.py:474` | `systemState, pausedAt/Reason, peakEquity, dayBaseline, dayKey, drawdownCooldownUntil, pipelineRunId, pipelineClaimedAt` |
-| `LoopStateDoc` | `models.py:548` | `heartbeatMs, cycle, activeTickets[], inFlightSetupId/RunId, skipCount, parityMismatchCount, lastTradedSetupId/AtMs` |
-| `PrimaryWeightsDoc` | `models.py:498` | `mode, weights{}, outcomes{}, window, decay, minObservations, minMultiplier, maxMultiplier` |
-| `PredictionDoc` | `models.py:325` | loose on purpose: `timestamp, symbol, forecast, quantiles, agentRefs, finalSignal` |
+| `Candle` | `models.py:44` | `time` (unix **s**, bar open), `open/high/low/close`, `volume` |
+| `Tick` | `models.py:55` | `symbol, bid, ask, timestamp` (unix **ms**) |
+| `Position` | `models.py:64` | `id`(=ticket str), `direction, lots, entry, sl, tp, openedAt(ms), currentPrice, pnl, pnlPct`, `method` (string\|null strategy tag — `null` for adopted/untagged legs, `models.py:78`) |
+| `AccountSummary` | `models.py:81` | `balance, equity, openRiskPct, dailyPnl, dailyLossCapPct, drawdownPct, drawdownGatePct, openRiskCapPct` |
+| `RiskConfig` | `models.py:164` | 4 caps + `riskPerTradePct, maxPositionPct(0-200), kellyFraction, coolingOffHours, sameDirectionLossCooldownMinutes, trailingStopEnabled, atrSlMultiplier, riskReward, atrTrailMultiplier, breakEvenBufferPoints, tpGivebackArmR/R, strategyMethod, exitJudgeMode(+model/bars/…), metaFilterMode, volatilityTargetDailyPct(+min/max scale), kellyFromPwin, portfolioHeatPct, perDirectionOpenRiskCapPct, maxPositionsPerSymbol, primaryWeightMode, sessionTransition` (nested opt-in block, `SessionTransitionConfig` `models.py:124`: `enabled=false, entryTimeBroker="06:30", exitTimeBroker="07:45", minBodyAtr=0.4, slAtrMultiple=0.75, takeProfitR=2.0, notifySkips=true`). **No `atrPeriod`** — that lives in `StrategyParams` (`app/strategy/params.py`). |
+| `ConfigDiff` / `ConfigVersion` | `models.py:107` / `:115` | `param, from, to` (`from_` aliased); `id, changedAt, diffs[], reason` |
+| `StrategyMethod` | `models.py:104` | `Literal["multi_agent","forecaster_only","detector_only","fixed_fusion"]`; default `detector_only` (the shipped deterministic one) |
+| `SystemState` | `models.py:94` | `Literal["running","paused"]` |
+| `TradeDoc` | `models.py:402` | `entry/exit/sl/tp/lots, direction, openedAt/closedAt(ms), pnl, rMultiple, outcome, session, mfe, mae, riskInputs, agentRunId, initialSl, ticket, symbol, setupId, status, lifecycle[], closeReason, externallyOpened, method` — `method` is a **trade tag**: `session_transition` marks the opt-in 06:30 strategy and is **not** part of the `StrategyMethod` union (backtests reject it) |
+| `TradeLifecycleEvent` | `models.py:384` | `timestamp, kind(open\|modify\|close\|adopt\|reconcile\|note), actor(loop\|broker\|operator\|weekend\|kill-switch), price, reason, sl, tp` |
+| `DecisionDoc` | `models.py:447` | `setupId, triggeredAt, ts, reason, gate, bias, direction, triggerPrice, atr, session, regime, rsi, traded, tradeId, outcome, rMultiple, mfe, mae, timeStop*, jevHoldProbability, closeReason` |
+| `OhlcBarDoc` / `TickDoc` | `models.py:327` / `:351` | bar fields; tick `ts` is the TTL field, `epochMs` its numeric twin |
+| `EquityPointDoc` | `models.py:485` | `timestamp, balance, equity, openExposure, drawdownPct, provenance` |
+| `AgentLogDoc` | `models.py:501` | `runId, agent, input, output, latencyMs, model, timestamp` (per-call; the run document stores more) |
+| `LlmUsageDoc` | `models.py:565` | cost-audit row (fields listed in §2) |
+| `RuntimeStateDoc` | `models.py:521` | `systemState, pausedAt/Reason, peakEquity, dayBaseline, dayKey, drawdownCooldownUntil, pipelineRunId, pipelineClaimedAt` |
+| `LoopStateDoc` | `models.py:595` | `heartbeatMs, cycle, activeTickets[], inFlightSetupId/RunId, skipCount, parityMismatchCount, lastTradedSetupId/AtMs` |
+| `PrimaryWeightsDoc` | `models.py:545` | `mode, weights{}, outcomes{}, window, decay, minObservations, minMultiplier, maxMultiplier` |
+| `PredictionDoc` | `models.py:372` | loose on purpose: `timestamp, symbol, forecast, quantiles, agentRefs, finalSignal` |
 | `BacktestParams` | `app/backtest/runner.py:166` | `riskPct, kellyFraction, sessionWindows[], biasTimeframe, entryTimeframe, trailingStop, dateFrom, dateTo, atrPeriod, autoBackfill, method` |
 | `BacktestRunDoc` | `app/backtest/repository.py:40` | `id, params, strategyParams, costs, blockedWindows, provenance, status(queued\|running\|complete\|failed\|cancelled), progress, startedAt, finishedAt, stats, equityCurve, drawdownCurve, trades, error{code,message}` |
 | `LoginRequest` / `LoginResponse` | `app/api/routes_auth.py:22` / `:29` | the only contract shapes with no Mongo counterpart (defined in the router, not `db/models.py`) |
@@ -96,7 +96,7 @@ Every error renders one envelope: `{"error":{"code","message","detail?"}}`
 | health | GET | `/health/ready` | readiness report | no | → `ReadinessReport` | **always 200**; `db:"ok"\|"error"`, `mt5:"ok"\|"degraded"\|"error"`, `lastTickAgeMs, ingestionQueueDepth, barsWritten` (`routes_health.py:61-97`) |
 | auth | POST | `/auth/login` | issue a bearer token | no | `LoginRequest` → `LoginResponse` | 401 `unauthorized` on bad credentials (`routes_auth.py:39-41`) |
 | account | GET | `/api/account/summary` | account snapshot + risk gates | yes | → `AccountSummary` | broker read; broker failure ⇒ 503 (`routes_account.py:18`) |
-| positions | GET | `/api/positions` | open positions | yes | → `Position[]` | `currentPrice` = forming M1 close, else the entry (`routes_positions.py:24-30`) |
+| positions | GET | `/api/positions` | open positions | yes | → `Position[]` | `currentPrice` = forming M1 close, else the entry (`routes_positions.py:31-36`); the leg `method` for the strategy badges is joined from **one** `ctx.trades.list_open()` read and degrades to `null` on a read failure — never a 500 (`routes_positions.py:39-49`) |
 | history | GET | `/api/history` | candles, oldest-first | yes | → `Candle[]` | query `timeframe` M5\|M15\|H1\|H4 (default M5; **M1 ⇒ 422**), `limit` 1..2000 (default 500), `before` (unix s, exclusive) (`routes_history.py:67-84`) |
 | history | GET | `/api/history/meta` | bar count + time bounds | yes | → `HistoryMeta{symbol,timeframe,count,oldest,newest}` | end-of-history detection (`routes_history.py:48`) |
 | config | GET | `/api/risk-config` | current risk config | yes | → `RiskConfig` | seeds `DEFAULT_RISK_CONFIG` on first run (`routes_config.py:51`) |
@@ -135,7 +135,7 @@ Every error renders one envelope: `{"error":{"code","message","detail?"}}`
 | `tick` | `{tick: {symbol,bid,ask,timestamp}}` | live ingestion, per drained tick (`app/market/ingestion.py:212-224`) |
 | `account_snapshot` | `{account: AccountSummary, formingCandle: Candle\|null, lastCompletedCandle: Candle\|null}` | ingestion snapshot provider (`ingestion.py:312` → provider built in `app/main.py:1319-1348`), throttled by `ACCOUNT_SNAPSHOT_MS` |
 | `agent_event` | `{run: AgentRun}` — one per pipeline stage, stage *i* carries `steps[:i+1]` | `app/live/events.py:162-198` (`AGENT_EVENT_TYPE` `:36`) |
-| `position_update` | `{positions: Position[], closed?: {position, trade}}` — on every lifecycle transition | `app/live/events.py:287-295` (`POSITION_UPDATE_TYPE` `:37`) |
+| `position_update` | `{positions: Position[], closed?: {position, trade}}` — on every lifecycle transition; each `Position` carries the strategy `method` tag | `app/live/events.py:288-296` (`POSITION_UPDATE_TYPE` `:37`) |
 | `system_state` | `{state: "running"\|"paused"}` | `POST /api/kill-switch` / `/api/resume` (`app/api/routes_control.py:36-38`) |
 | `loop_recovered` | recovery summary payload | `app/live/recovery.py:54`, `:196-258` — **not in the contract**; the frontend drops it (`socket.ts:10-11`) |
 
@@ -148,16 +148,16 @@ camelCase pydantic DTOs (`db/models.py:32-36`) and dict-shaped responses served 
 
 | Backend shape | Contract type | Notes |
 |---|---|---|
-| `app/db/models.py` DTOs | `Candle` `:62`, `Tick` `:53`, `Position` `:104`, `AccountSummary` `:88`, `RiskConfig` `:319`, `ConfigVersion` `:479`, `SystemState` `:491` | camelCase on both sides; `RiskConfig` optional Phase-5/7 knobs are `?` in TS (`:334-343`) |
+| `app/db/models.py` DTOs | `Candle` `:62`, `Tick` `:53`, `Position` `:104`, `AccountSummary` `:88`, `RiskConfig` `:342`, `ConfigVersion` `:513`, `SystemState` `:525` | camelCase on both sides; `RiskConfig` optional Phase-5/7 knobs are `?` in TS (`:357-366`) |
 | `app/backtest/runner.py` + `repository.py` | `BacktestParams` `:367`, `BacktestRun` `:449`, `BacktestStats` `:385`, `EquityPoint` `:396`, `BacktestProvenance` `:416` | `provenance` is a free-form dict on the wire; TS types the known keys |
-| `app/live/repository.py:83` `to_contract_trade` | `Trade` `:266` | `closeReason` / `method` are optional (absent on older payloads) |
-| `app/agents/repository.py:102` `to_contract_run` | `AgentRun` `:160`, `AgentStep` `:133`, `AgentRunTotals` `:177` | the run detail adds `reason/forecastRef/provenance/totals/setupFull` — typed locally as `AgentRunDetail` in `store/audit.ts:17-40` |
-| `db/models.py:518` | `LlmUsage` `:193`, `CostSummary` `:239`, `CostSummaryGroup` `:230`, `AiCredits` `:251` | `CostSummary.group_by` keeps the snake_case wire name |
-| WS envelopes | `StreamEvent` union `:564` = `TickEvent`/`PositionUpdateEvent`/`AgentEvent`/`AccountSnapshotEvent`/`SystemStateEvent` | `loop_recovered` is deliberately absent from the union |
-| REST surface | `TradingApi` `:497`, `AuthApi` `:588`, `LoopApi` `:619` | `getAgentRun?` and `cancelBacktest?` are optional members |
+| `app/live/repository.py:83` `to_contract_trade` | `Trade` `:271` | `closeReason` / `method` are optional (absent on older payloads) |
+| `app/agents/repository.py:102` `to_contract_run` | `AgentRun` `:165`, `AgentStep` `:138`, `AgentRunTotals` `:182` | the run detail adds `reason/forecastRef/provenance/totals/setupFull` — typed locally as `AgentRunDetail` in `store/audit.ts:17-40` |
+| `db/models.py:565` | `LlmUsage` `:198`, `CostSummary` `:244`, `CostSummaryGroup` `:235`, `AiCredits` `:256` | `CostSummary.group_by` keeps the snake_case wire name |
+| WS envelopes | `StreamEvent` union `:598` = `TickEvent`/`PositionUpdateEvent`/`AgentEvent`/`AccountSnapshotEvent`/`SystemStateEvent` | `loop_recovered` is deliberately absent from the union |
+| REST surface | `TradingApi` `:531`, `AuthApi` `:622`, `LoopApi` `:653` | `getAgentRun?` and `cancelBacktest?` are optional members |
 
 `api/real/` is the only transport left — the old mock is gone (a stale comment survives at
-`contract.ts:510`).
+`contract.ts:544`).
 
 | File | Role |
 |---|---|
@@ -230,7 +230,7 @@ keys are ignored. **Restart the backend after any `.env` change** — `get_setti
 | misc | `log_level` | `INFO` | root logging level (`:105`) |
 
 **Not settings (do not re-declare).** `WEEKEND_FLAT` / `FRIDAY_CUTOFF` are read from
-`RiskConfig` (`db/models.py:158-160`); `atrPeriod` lives in `StrategyParams`
+`RiskConfig` (`db/models.py:201-203`); `atrPeriod` lives in `StrategyParams`
 (`app/strategy/params.py`). There is **no** backtest-concurrency knob — one run at a time
 by design (`settings.py:110-113`).
 
@@ -245,11 +245,11 @@ Vite bakes the env — **restart `npm run dev`** after editing `frontend/.env`.
 
 **A. Add a REST endpoint** — 1. Backend route in the right `app/api/routes_*.py`; add `dependencies=[Depends(require_auth)]` unless it is a health/login route, and raise `ApiError` subclasses (`api/errors.py:44-88`) rather than hand-rolling an error shape. 2. Request/response model in `app/db/models.py` extending `ContractModel` (camelCase) — or in the router file when it has no Mongo counterpart (as `LoginRequest` does). 3. `frontend/src/api/contract.ts`: add the types and the `TradingApi` member (make it optional `?` if a transport may not implement it). 4. `frontend/src/api/real/rest.ts`: add the `realTradingApi` method calling `apiRequest<T>('/api/...')`, keeping `satisfies TradingApi`. 5. Consume it through a zustand store in `frontend/src/store/*.ts` (components must not call `api/*` directly). 6. Test in `backend/tests/test_routes_*.py`: 200 + body shape, 401 without a token, and the specific error status (409/404/422) you rely on.
 
-**B. Add a WebSocket message** — 1. Emit in the owning module: `app/live/events.py` for live events, `app/market/ingestion.py` for market data, or the route itself for control events. Publish a `StreamEventEnvelope(type=..., payload=...)` (`services/broadcaster.py:30`); the payload must already be contract-shaped. 2. `frontend/src/api/contract.ts`: add the event interface and add it to the `StreamEvent` union (`:564`). 3. `frontend/src/api/real/socket.ts`: add a `case` in `fromWireEvent` (`:96`) — a missing case silently drops the event. 4. Handle it in the store that owns the state (`store/market.ts` `handleEvent` `:200`) and re-render. 5. Test the backend envelope shape and the frontend mapping (unknown types must still be dropped).
+**B. Add a WebSocket message** — 1. Emit in the owning module: `app/live/events.py` for live events, `app/market/ingestion.py` for market data, or the route itself for control events. Publish a `StreamEventEnvelope(type=..., payload=...)` (`services/broadcaster.py:30`); the payload must already be contract-shaped. 2. `frontend/src/api/contract.ts`: add the event interface and add it to the `StreamEvent` union (`:598`). 3. `frontend/src/api/real/socket.ts`: add a `case` in `fromWireEvent` (`:96`) — a missing case silently drops the event. 4. Handle it in the store that owns the state (`store/market.ts` `handleEvent` `:200`) and re-render. 5. Test the backend envelope shape and the frontend mapping (unknown types must still be dropped).
 
 **C. Add a persisted field** — 1. `app/db/models.py`: add the field **with a default** (additive-with-default) so existing documents validate; `extra="ignore"` drops unknown legacy keys. 2. `app/db/repositories.py` (or the owning repository): read/write it. Singletons are upserted by `_id`; append collections need a new index only if you query by it. 3. `frontend/src/api/contract.ts`: add the field as optional (`?`) unless the server always sends it. 4. Render it through the store, not a direct fetch. 5. Test a repository round-trip plus a route test asserting the new key.
 
-**D. Add a config knob** — 1. `app/settings.py`: add the field with a default; if secret-ish use `repr=False` and add it to `_OPTIONAL_FIELDS` (`:20-38`) so a blank value means unset. 2. `backend/.env.example`: document it with a placeholder. 3. Read it at the right granularity: per-trade/per-setup knobs go in `RiskConfig` (`db/models.py:121`, resolved per trade — no restart); scheduler/lifecycle cutoffs resolve at wiring (restart required). 4. If operator-visible, add it to `RiskConfig` **and** to `frontend/src/api/contract.ts` `RiskConfig` + `DEFAULT_RISK_CONFIG` (`:346`). 5. Test `backend/tests/test_settings.py` plus a config round-trip.
+**D. Add a config knob** — 1. `app/settings.py`: add the field with a default; if secret-ish use `repr=False` and add it to `_OPTIONAL_FIELDS` (`:20-38`) so a blank value means unset. 2. `backend/.env.example`: document it with a placeholder. 3. Read it at the right granularity: per-trade/per-setup knobs go in `RiskConfig` (`db/models.py:164`, resolved per trade — no restart); scheduler/lifecycle cutoffs resolve at wiring (restart required). 4. If operator-visible, add it to `RiskConfig` **and** to `frontend/src/api/contract.ts` `RiskConfig` + `DEFAULT_RISK_CONFIG` (`:371`). 5. Test `backend/tests/test_settings.py` plus a config round-trip.
 
 ## 9. Invariants & gotchas
 

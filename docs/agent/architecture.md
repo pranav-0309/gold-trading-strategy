@@ -14,15 +14,16 @@ One Windows host runs everything; nothing is containerised and MongoDB is a sepa
 | 2 | `mt5-worker` + `mt5-ticks` daemon threads | backend process | `Mt5Worker.start()` → `backend/app/broker/mt5_worker.py:233` (threads `:238-239`) | The command thread serialises **all** MT5 IPC and resolves a `concurrent.futures.Future`; the tick thread polls `symbol_info_tick` into a bounded queue (10 000, `:54`). |
 | 3 | FastAPI event loop | backend process | `uvicorn app.main:app` → `backend/app/main.py:1446` | Never blocks on MT5: `Mt5Client` marshals every call onto thread 2 via `asyncio.wrap_future` (`backend/app/broker/mt5_client.py:40`). |
 | 4 | `market-ingestion` asyncio task | backend process | `IngestionPipeline.start()` → `backend/app/market/ingestion.py:130` | Drains ticks → bars → batched Mongo writes → WebSocket fan-out → account snapshots. |
-| 5 | `live-loop` asyncio task | backend process | `_loop_supervisor(...)` → `backend/app/main.py:1243` | recovery → poll → lifecycle → scan → equity. Crash ⇒ backoff ⇒ recovery ⇒ restart. |
-| 6 | Backtest worker task | backend process | `BacktestRunner.start()` → `backend/app/backtest/runner.py:1093` | In-process asyncio task; Cerebro runs in `asyncio.to_thread` (`:1334`). No Celery. |
-| 7 | MongoDB | separate service | `mongodb://localhost:27017`, db `gold_trading` (`backend/app/settings.py:76-79`) | Motor async client (`backend/app/db/client.py:19`); indexes on boot, no migrations (`backend/app/db/collections.py:36`). |
-| 8 | React SPA | browser (Vite dev server) | `frontend/src/main.tsx:6` → `frontend/src/App.tsx:8` | Vite :5173, API :8000. No SSR. |
-| 9 | Vercel AI Gateway | external HTTP | `backend/app/llm/client.py:149` (`/chat/completions`) | Base `https://ai-gateway.vercel.sh/v1` (`backend/app/settings.py:135`); the `openrouter_*` fields are deprecated aliases. |
-| 10 | Exa MCP | external MCP/HTTP | `ExaMCPToolExecutor` → `backend/app/news/exa_tools.py:304` | Macro-agent tool server; endpoint `backend/app/settings.py:201`. Absent key ⇒ degraded macro path. |
-| 11 | TimesFM 3.0 | in-process (torch) | `TimesfmForecaster` → `backend/app/forecast/timesfm_service.py:79` | Only torch-touching module; `timesfm`/`torch` imported lazily. Checkpoint `google/timesfm-3.0-pytorch` (`backend/app/settings.py:251`). |
-| 12 | Telegram Bot API | external HTTP | `TelegramNotifier` → `backend/app/notify/telegram.py:43` | Built only when bot token + chat id are set (`:97`). Absent ⇒ no notifications. |
-| 13 | Economic calendar feed | external HTTP | `fetch_calendar_payload` → `backend/app/news/calendar.py:172` | `nfs.faireconomy.media` weekly JSON (`backend/app/settings.py:228`); Mongo-cached, last-good copy served when stale. |
+| 5 | `live-loop` asyncio task | backend process | `_loop_supervisor(...)` → `backend/app/main.py:612` | recovery → poll → lifecycle → scan → equity. Crash ⇒ backoff ⇒ recovery ⇒ restart. |
+| 6 | `session-transition` asyncio task | backend process | `SessionTransitionRunner` → `backend/app/session_transition/runner.py:64`, supervised by `_st_supervisor` (`backend/app/main.py:1048`) | Opt-in 06:30-broker strategy (default off). Built in `_wire_live_loop` **only when the live loop is enabled**; stored as `app.state.session_transition_task`; at shutdown cancelled **before** the loop task and `broker.shutdown()` (`backend/app/main.py:1436-1444`). |
+| 7 | Backtest worker task | backend process | `BacktestRunner.start()` → `backend/app/backtest/runner.py:1093` | In-process asyncio task; Cerebro runs in `asyncio.to_thread` (`:1334`). No Celery. |
+| 8 | MongoDB | separate service | `mongodb://localhost:27017`, db `gold_trading` (`backend/app/settings.py:76-79`) | Motor async client (`backend/app/db/client.py:19`); indexes on boot, no migrations (`backend/app/db/collections.py:36`). |
+| 9 | React SPA | browser (Vite dev server) | `frontend/src/main.tsx:6` → `frontend/src/App.tsx:8` | Vite :5173, API :8000. No SSR. |
+| 10 | Vercel AI Gateway | external HTTP | `backend/app/llm/client.py:149` (`/chat/completions`) | Base `https://ai-gateway.vercel.sh/v1` (`backend/app/settings.py:135`); the `openrouter_*` fields are deprecated aliases. |
+| 11 | Exa MCP | external MCP/HTTP | `ExaMCPToolExecutor` → `backend/app/news/exa_tools.py:304` | Macro-agent tool server; endpoint `backend/app/settings.py:201`. Absent key ⇒ degraded macro path. |
+| 12 | TimesFM 3.0 | in-process (torch) | `TimesfmForecaster` → `backend/app/forecast/timesfm_service.py:79` | Only torch-touching module; `timesfm`/`torch` imported lazily. Checkpoint `google/timesfm-3.0-pytorch` (`backend/app/settings.py:251`). |
+| 13 | Telegram Bot API | external HTTP | `TelegramNotifier` → `backend/app/notify/telegram.py:43` | Built only when bot token + chat id are set (`:97`). Absent ⇒ no notifications. |
+| 14 | Economic calendar feed | external HTTP | `fetch_calendar_payload` → `backend/app/news/calendar.py:172` | `nfs.faireconomy.media` weekly JSON (`backend/app/settings.py:228`); Mongo-cached, last-good copy served when stale. |
 
 **Symbol facts (do not "fix").** Gold is `XAUUSD-VIP` (`backend/app/settings.py:60`); plain `XAUUSD` does
 not exist on this broker. DXY is `USDX.` — the trailing dot is part of the symbol (`:63`). The broker clock
@@ -49,6 +50,7 @@ offset `MT5_SERVER_UTC_OFFSET_HOURS` is subtracted on ingress so every timestamp
 | `live/` | The 24/5 execution loop (never imports MT5/torch/langgraph — `backend/app/live/__init__.py:3`) | `orders.py`: `place_order` `:361`, `revalidate` `:252`, `OrderProposal` `:102`, `GateSnapshot` `:129`. `events.py`: `emit_pipeline_result` `:233`, `emit_agent_events` `:201`, `build_position_update_envelope` `:287`, `build_account_snapshot_envelope` `:315`. `watchdog.py`: `Watchdog` `:71`, `WatchdogConfig` `:38`. `recovery.py`: `recover` `:129`. `equity.py`: `EquityEngine` `:128`. `bars.py`: `BarTracker` `:129`, `update_poll_state` `:71`. `decisions.py`: `DecisionLog` `:22`. `cooldown.py`: `LossCooldown` `:15`. `parity.py`: `compare_bars` `:67`, `ParityTracker` `:98`. `exit_judge.py`: `JevExitJudge` `:74`, `build_exit_judge` `:175`, `build_state` `:214`. `repository.py`: `TradeLifecycleRepository` `:125`, `EquityCurveRepository` `:423`, `LoopStateRepository` `:471` |
 | ↳ `live/scheduler.py` | | `LiveScheduler` `:648`, `run_cycle` `:829`, `_scan_once` `:1066`, `_precheck` `:1613`, `SchedulerConfig` `:303`, `DecisionRecord` `:361`, `POLL_ORDER = ("M15","H1","H4")` `:120` |
 | ↳ `live/lifecycle.py` | | `LifecycleManager` `:521`, `run_cycle` `:577`, `LifecycleConfig` `:376`, `CycleResult` `:436`, `TradeStore` protocol `:85` |
+| `session_transition/` | Opt-in second live strategy (06:30-broker momentum): pure rule + async runner; **no MT5/Mongo/FastAPI/Backtrader imports of its own** — broker, store, notifier, decision log and clock are all injected. It reuses the core order path (`_trade_fn` → `place_order`), lifecycle bookkeeping and Telegram, and **never writes a trade row itself** (`main.py` owns the wiring) | `strategy.py` (pure): `decide_signal` `:71` (body-sign signal + SL/TP geometry), `broker_hhmm_to_utc` `:60`, skip reasons `Skip` `:46`, `ST_METHOD` `:29`. `runner.py`: `SessionTransitionRunner` `:64` (clock/state machine, entry via `trade_fn`, `exitTimeBroker` time exit, skip notices) |
 | `agents/` | LangGraph decision graph + per-agent prompts/parsing | `graph.py`: `build_graph` `:262` (technical ∥ forecast ∥ macro → trader → [fusion] → risk), `run_pipeline` `:350`, `GraphDeps` `:69`, `PipelineRunResult` `:111`. `state.py`: `SetupBundle` `:39`, `BarBundle` `:53`, `StepRecord` `:62`, `LLMClient` protocol `:118`. `technical.py`: `run_technical` `:131`. `forecast_node.py`: `run_forecast` `:208`, `terminal_band_width` `:94`. `macro.py`: `run_macro` `:127`. `trader.py`: `run_trader` `:227`, `validate_trader_levels` `:122`. `risk_node.py`: `run_risk` `:80`, `RiskInputs` `:38`, `RiskVerdict` `:56`. `fusion.py`: `fuse_votes` `:148`, `synthesize_fixed_fusion` `:254`, `forecaster_direction` `:297`. `repository.py`: `AgentRunsRepository` `:161` |
 | `llm/` | Gateway transport, prompts, output parsing | `client.py`: `OpenRouterClient` `:93` (gateway/OpenAI-compatible), `chat_json` `:121`, `ChatResult` `:60`, `LLMError`/`LLMTimeout`/`LLMProviderError` `:35-57`. `config.py`: `AgentLLMConfig` `:59`. `prompts.py`: `build_technical_prompt` `:108`, `build_forecast_prompt` `:121`, `build_macro_prompt` `:142`, `build_trader_prompt` `:156`. `parsing.py`: `parse_agent_output` `:244`, `MalformedResponse` `:32`. `tools.py`: `CalcToolExecutor` `:175`, `ToolExecutor` protocol `:49`. `fake.py`: `FakeLLM` `:51` |
 | `forecast/` | TimesFM windowing + inference (only module touching torch) | `timesfm_service.py`: `TimesfmForecaster` `:79`, `get_singleton` `:287`, `reset_singleton` `:315`. `windows.py`: `ForecastConfig` `:72`, `build_forecast_window` `:247`, `align_and_fill` `:184`. `interface.py`: `ForecastResult` `:72`, `ForecastWindow` `:48`, `Forecaster` protocol `:103`, `ForecastError` family `:17-41`. `repository.py`: `ForecastRepository` `:53` |
@@ -74,9 +76,13 @@ Root helpers: `timeframes.py` (`Timeframe`, `CANDLE_TIMEFRAMES`), `timeutil.py` 
    (`:1269-1271`).
 2. `Mt5Client(settings, [gold, dxy])` + `await broker.connect()` (`:1273-1292`).
 3. `warm_up(...)` — best effort (`:1294-1298`); `BacktestRunner(...)` (`:1304-1308`); `SymbolRegistry` seeded from live specs (`:1310-1314`).
-4. `IngestionPipeline` + `pipeline.start()` (`:1350-1361`); `_wire_live_loop(...)` → `LoopController` + the supervised task (`:1363-1373`); publish **one** `AppContext` on `app.state.ctx` (`:1375-1390`).
+4. `IngestionPipeline` + `pipeline.start()` (`backend/app/main.py:1400`); `_wire_live_loop(...)` (`:1402`) →
+   `LoopController` + the supervised loop task + the supervised `session-transition` task, stored as
+   `app.state.session_transition_task` (`:1280`, created only when the live loop is enabled); publish
+   **one** `AppContext` on `app.state.ctx` (`:1414`).
 
-Shutdown reverses it: cancel loop task → `pipeline.stop()` → `broker.shutdown()` → `close_db` (`:1393-1409`).
+Shutdown reverses it: cancel the `session-transition` task → cancel the loop task → `pipeline.stop()` →
+`broker.shutdown()` → `close_db` (`backend/app/main.py:1436-1458`).
 
 ### Degraded vs fatal
 
@@ -99,7 +105,11 @@ Shutdown reverses it: cancel loop task → `pipeline.stop()` → `broker.shutdow
 **Config granularity (matters when editing).** Risk config resolves *per trade* (edits apply to the next
 order, `backend/app/main.py:674-676`); scheduler cutoffs and lifecycle trailing/weekend values resolve *once
 at wiring* and need a restart (`:676-679`, `:751`). `WEEKEND_FLAT` / `FRIDAY_CUTOFF` are never re-declared
-in `Settings` — the loop reads them from `RiskConfig` (`backend/app/settings.py:291-293`).
+in `Settings` — the loop reads them from `RiskConfig` (`backend/app/settings.py:291-293`). The
+opt-in `RiskConfig.sessionTransition` block (the second live strategy, `backend/app/db/models.py:124`)
+resolves through the same 30 s gate-probe cell, so its enable/times/SL-TP edits apply within ~30 s;
+the broker clock offset it consumes (`MT5_SERVER_UTC_OFFSET_HOURS`) is read once at wiring and still
+needs a restart.
 
 ## 4. Frontend map (`frontend/src`)
 
@@ -145,14 +155,17 @@ frontend never reshapes server DTOs (`frontend/src/api/real/rest.ts:1-14`).
 
 ### (a) Live cycle — scheduler → bars → pipeline → risk → order → lifecycle → events
 
-Supervised by `_loop_supervisor` (`backend/app/main.py:610`): recovery runs before the first cycle, then
+Supervised by `_loop_supervisor` (`backend/app/main.py:612`): recovery runs before the first cycle, then
 `_run_forever` = `_cycle_once()` + `sleep(LOOP_POLL_INTERVAL_S)` (`:1236-1240`); five consecutive crashes ⇒
 `scheduler.stop("crash-loop")` and a 30 s sleep (`:642-647`).
 
 1. **Refresh feeds + managed tickets** — `backend/app/main.py:1122-1130`: parity cache every 12 cycles,
    calendar every 120, gate probe every 30 s (`:191`, also refreshing the method + risk cells `:1046-1048`).
    A failed `store.list_open()` sets `tickets_unavailable=True` so the position cap fails **closed**
-   (`:1138-1156`).
+   (`main.py:1180-1190`). The ticket list excludes `method="session_transition"` legs (`_core_tickets`,
+   `backend/app/main.py:656`), so the session-transition runner keeps its own slot; its closes
+   never arm the post-loss cooldown (`backend/app/live/lifecycle.py:1201`, `:1356`), while kill
+   switch, Friday flatten and the 16-bar time stop still apply to its legs.
 2. **Heartbeat + bar poll** — the loop marker is stamped with cycle + tickets
    (`backend/app/live/scheduler.py:854-859`), then a staggered `rates_from_pos` for M15/H1/H4
    (`POLL_ORDER` `:120`): `BarTracker` enforces closed-bar discipline, gaps become `poll_notes` (`:871-902`);
