@@ -281,6 +281,7 @@ def leg_to_contract_position(
         "currentPrice": current_price,
         "pnl": pnl,
         "pnlPct": pnl_pct,
+        "method": leg.get("method"),
     }
 
 

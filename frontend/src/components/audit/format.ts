@@ -86,6 +86,16 @@ export function biasLabel(bias: Bias): string {
   return bias.charAt(0).toUpperCase() + bias.slice(1)
 }
 
+/**
+ * Strategy badge label from the owning method tag: `06:30 ST` for the
+ * session-transition slot, `Core` for the pipeline (any other tag), `—`
+ * when the method is unknown (adopted / legacy / older payloads).
+ */
+export function strategyLabel(method?: string | null): string {
+  if (!method) return '—'
+  return method === 'session_transition' ? '06:30 ST' : 'Core'
+}
+
 /** Sum of per-agent step latencies for a run. */
 export function runLatencyMs(run: AgentRun): number {
   return run.steps.reduce((s, step) => s + step.latencyMs, 0)

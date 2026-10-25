@@ -25,6 +25,7 @@ from app.broker.base import BrokerClient
 from app.broker.symbols import SymbolRegistry
 from app.db.client import MongoDatabase
 from app.db.repositories import OhlcRepository, TickRepository
+from app.live.repository import TradeLifecycleRepository
 from app.market.aggregator import BarAggregator
 from app.market.ingestion import IngestionPipeline
 from app.services.account import AccountService
@@ -53,6 +54,8 @@ class AppContext:
     tick_repo: TickRepository
     symbol_registry: SymbolRegistry
     backtest: BacktestRunner
+    #: Read-only trades repository (no notifier): routes join leg metadata only.
+    trades: TradeLifecycleRepository
     started_at: float
 
 

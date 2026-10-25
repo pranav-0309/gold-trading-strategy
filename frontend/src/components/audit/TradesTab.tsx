@@ -26,7 +26,7 @@ import {
 } from '@/components/ui/table'
 import { StaggerIn } from './StaggerIn'
 import { DirectionBadge, EmptyState, OutcomeBadge, ResultCount, TableSkeleton } from './bits'
-import { SESSION_LABELS, fmtDateTime, fmtDuration, fmtPrice, fmtUsd } from './format'
+import { SESSION_LABELS, fmtDateTime, fmtDuration, fmtPrice, fmtUsd, strategyLabel } from './format'
 import { useAuditStore } from '@/store/audit'
 
 type SortKey = 'pnl' | 'openedAt'
@@ -129,7 +129,7 @@ export function TradesTab({ trades, loading, onSelect }: TradesTabProps) {
     const rows = trades.filter((t) => {
       if (q) {
         const haystack =
-          `${t.id} ${t.direction} ${t.session} ${SESSION_LABELS[t.session]} ${t.closeReason ?? ''} ${fmtDateTime(t.openedAt)} ${fmtDateTime(t.closedAt)}`.toLowerCase()
+          `${t.id} ${t.direction} ${t.session} ${SESSION_LABELS[t.session]} ${strategyLabel(t.method)} ${t.closeReason ?? ''} ${fmtDateTime(t.openedAt)} ${fmtDateTime(t.closedAt)}`.toLowerCase()
         if (!haystack.includes(q)) return false
       }
       return true
@@ -243,6 +243,7 @@ export function TradesTab({ trades, loading, onSelect }: TradesTabProps) {
                     </button>
                   </TableHead>
                   <TableHead>Direction</TableHead>
+                  <TableHead>Strategy</TableHead>
                   <TableHead className="text-right">Lots</TableHead>
                   <TableHead className="text-right">Entry / Exit</TableHead>
                   <TableHead className="text-right">
@@ -282,6 +283,9 @@ export function TradesTab({ trades, loading, onSelect }: TradesTabProps) {
                     </TableCell>
                     <TableCell>
                       <DirectionBadge direction={t.direction} />
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {strategyLabel(t.method)}
                     </TableCell>
                     <TableCell className="text-right font-numeric font-mono text-xs">
                       {t.lots.toFixed(2)}

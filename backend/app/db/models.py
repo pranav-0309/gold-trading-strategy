@@ -74,6 +74,8 @@ class Position(ContractModel):
     currentPrice: float
     pnl: float
     pnlPct: float
+    #: Strategy tag (e.g. ``session_transition``); None for adopted/untagged legs.
+    method: str | None = None
 
 
 class AccountSummary(ContractModel):

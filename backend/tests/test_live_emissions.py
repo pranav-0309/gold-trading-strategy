@@ -329,6 +329,7 @@ _POSITION_KEYS = {
     "currentPrice",
     "pnl",
     "pnlPct",
+    "method",
 }
 
 

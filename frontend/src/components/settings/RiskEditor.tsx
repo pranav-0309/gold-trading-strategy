@@ -6,7 +6,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Button } from '@/components/ui/button'
-import { DEFAULT_RISK_CONFIG, STRATEGY_METHODS, type RiskConfig, type StrategyMethod } from '@/api/contract'
+import { Separator } from '@/components/ui/separator'
+import { DEFAULT_RISK_CONFIG, STRATEGY_METHODS, type RiskConfig, type SessionTransitionConfig, type StrategyMethod } from '@/api/contract'
 import { useAppStore } from '@/store/app'
 import {
   Select,
@@ -179,6 +180,127 @@ function NumberField<K extends NumericRiskKey>({
   )
 }
 
+/** Session-transition numeric row — same look as NumberField, plus nullable
+ *  support: an empty input commits null (take-profit "time exit only"). */
+function StNumberRow({
+  label,
+  caption,
+  value,
+  onChange,
+  differs,
+  max,
+  nullable,
+  suffix,
+  minExclusive,
+}: {
+  label: string
+  caption: string
+  value: number | null
+  onChange: (v: number | null) => void
+  differs: boolean
+  max?: number
+  nullable?: boolean
+  suffix?: string
+  /** Backend requires strictly greater than this (e.g. slAtrMultiple > 0.1). */
+  minExclusive?: number
+}) {
+  const [text, setText] = useState(value === null ? '' : String(value))
+  const focusedRef = useRef(false)
+
+  // Keep the text in sync on external changes (reset, re-seed), but never
+  // while the user is editing this input.
+  useEffect(() => {
+    const next = value === null ? '' : String(value)
+    if (!focusedRef.current && text !== next) {
+      setText(next)
+    }
+  }, [text, value])
+
+  const commit = () => {
+    const raw = text.trim()
+    if (raw === '') {
+      if (nullable) {
+        onChange(null)
+      } else {
+        setText(value === null ? '' : String(value))
+      }
+      return
+    }
+    const parsed = Number(raw)
+    const valid =
+      Number.isFinite(parsed) &&
+      (nullable
+        ? parsed > 0
+        : minExclusive !== undefined
+          ? parsed > minExclusive
+          : parsed >= 0) &&
+      (max === undefined || parsed <= max)
+    if (valid) {
+      onChange(parsed)
+    } else {
+      setText(value === null ? '' : String(value)) // invalid/negative: revert
+    }
+  }
+
+  return (
+    <div className="flex items-center gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_120px] sm:gap-4">
+      <div className="min-w-0">
+        <Label className="text-[13px]">
+          {label}
+          {differs ? (
+            <span
+              aria-label="differs from default"
+              className="ml-1 inline-block size-1.5 shrink-0 translate-y-[-1px] rounded-full bg-foreground/50"
+            />
+          ) : null}
+        </Label>
+        <p className="mt-1 text-xs text-muted-foreground">{caption}</p>
+      </div>
+      <div className="relative shrink-0">
+        <Input
+          value={text}
+          inputMode="decimal"
+          onFocus={() => (focusedRef.current = true)}
+          onBlur={() => {
+            focusedRef.current = false
+            commit()
+          }}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e: ReactKeyboardEvent<HTMLInputElement>) => {
+            if (e.key === 'Enter') commit()
+          }}
+          className="h-8 w-28 bg-background pr-7 text-right font-mono text-[13px] tabular-nums"
+          aria-label={label}
+        />
+        {suffix ? (
+          <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-xs text-muted-foreground">
+            {suffix}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+/** Entry + 10 minutes for the summary line ("06:30" → "06:40"); wraps past
+ *  midnight harmlessly and yields "—" for a malformed clock string. */
+function signalTime(hhmm: string): string {
+  const [h, m] = hhmm.split(':').map((v) => Number.parseInt(v, 10))
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return '—'
+  const t = ((h * 60 + m + 10) % 1440 + 1440) % 1440
+  return `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`
+}
+
+/** Parse "HH:MM" into minutes-of-day; null when malformed or out of range. */
+function hhmmToMinutes(hhmm: string): number | null {
+  const match = /^(\d{2}):(\d{2})$/.exec(hhmm.trim())
+  if (!match) return null
+  const h = Number(match[1])
+  const m = Number(match[2])
+  if (h > 23 || m > 59) return null
+  return h * 60 + m
+}
+
 interface RiskEditorProps {
   config: RiskConfig
 }
@@ -198,21 +320,46 @@ export function RiskEditor({ config }: RiskEditorProps) {
     setDraft(config)
   }
 
+  // Session-transition block: immutable nested update into the same draft, so
+  // the single Save button below persists everything. Merged over the known
+  // defaults so an older backend's partial/absent block (version skew) still
+  // renders and compares field-by-field.
+  const st = useMemo(
+    () => ({ ...DEFAULT_RISK_CONFIG.sessionTransition, ...draft.sessionTransition }),
+    [draft.sessionTransition],
+  )
+  const setSt = (patch: Partial<SessionTransitionConfig>) => {
+    const base = { ...DEFAULT_RISK_CONFIG.sessionTransition, ...draft.sessionTransition }
+    setDraft({ ...draft, sessionTransition: { ...base, ...patch } })
+  }
+
   const dirty = useMemo(() => {
     return FIELDS.some((f) => draft[f.key] !== config[f.key]) ||
       draft.trailingStopEnabled !== config.trailingStopEnabled ||
       draft.strategyMethod !== config.strategyMethod ||
-      draft.exitJudgeMode !== config.exitJudgeMode
-  }, [draft, config])
+      draft.exitJudgeMode !== config.exitJudgeMode ||
+      JSON.stringify(st) !== JSON.stringify(config.sessionTransition)
+  }, [draft, config, st])
 
   const defaultsDirty = useMemo(() => {
     return FIELDS.some((f) => draft[f.key] !== DEFAULT_RISK_CONFIG[f.key]) ||
       draft.trailingStopEnabled !== DEFAULT_RISK_CONFIG.trailingStopEnabled ||
       draft.strategyMethod !== DEFAULT_RISK_CONFIG.strategyMethod ||
-      draft.exitJudgeMode !== DEFAULT_RISK_CONFIG.exitJudgeMode
-  }, [draft])
+      draft.exitJudgeMode !== DEFAULT_RISK_CONFIG.exitJudgeMode ||
+      JSON.stringify(st) !== JSON.stringify(DEFAULT_RISK_CONFIG.sessionTransition)
+  }, [draft, st])
 
   const setField = (key: NumericRiskKey, v: number) => setDraft({ ...draft, [key]: v })
+
+  // Cross-field time guard: the session windows must sit inside tradable bars.
+  const stError = useMemo(() => {
+    const entry = hhmmToMinutes(st.entryTimeBroker)
+    const exit = hhmmToMinutes(st.exitTimeBroker)
+    if (entry === null || exit === null) return 'Times must be HH:MM (00:00–23:59)'
+    if (entry < 60) return 'Entry must be at or after 01:00 broker (no bars in the 00:00–01:00 break)'
+    if (exit <= entry + 10) return 'Close must be at least 10 minutes after the entry time'
+    return null
+  }, [st.entryTimeBroker, st.exitTimeBroker])
 
   const pulse = () => {
     if (prefersReducedMotion() || !cardRef.current) return
@@ -343,6 +490,176 @@ export function RiskEditor({ config }: RiskEditorProps) {
         ) : null}
       </div>
 
+      {/* Session-transition strategy (06:30 broker) — an additive block on the
+          same draft; the single Save button below persists everything. */}
+      <Separator />
+
+      <section className="flex flex-col gap-5">
+        <div>
+          <h3 className="font-serif text-base">Session transition</h3>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Opt-in second strategy: one momentum trade in the 10 minutes after the
+            entry time, on its own position slot.
+          </p>
+        </div>
+
+        {/* Enable strategy — boolean switch */}
+        <div className="flex items-center justify-between gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4">
+          <div className="min-w-0">
+            <Label className="text-[13px]">
+              Enable strategy
+              {st.enabled !== DEFAULT_RISK_CONFIG.sessionTransition.enabled ? (
+                <span
+                  aria-label="differs from default"
+                  className="ml-1 inline-block size-1.5 shrink-0 translate-y-[-1px] rounded-full bg-foreground/50"
+                />
+              ) : null}
+            </Label>
+            <p className="mt-1 truncate text-xs text-muted-foreground">
+              Default off; own position slot
+            </p>
+          </div>
+          <Switch
+            checked={st.enabled}
+            onCheckedChange={(v) => setSt({ enabled: v })}
+            aria-label="Enable strategy"
+          />
+        </div>
+
+        {/* Entry time — broker server clock */}
+        <div className="flex items-center gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_120px] sm:gap-4">
+          <div className="min-w-0">
+            <Label className="text-[13px]">
+              Entry time
+              {st.entryTimeBroker !== DEFAULT_RISK_CONFIG.sessionTransition.entryTimeBroker ? (
+                <span
+                  aria-label="differs from default"
+                  className="ml-1 inline-block size-1.5 shrink-0 translate-y-[-1px] rounded-full bg-foreground/50"
+                />
+              ) : null}
+            </Label>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Broker server time. On this server 06:30 ≈ 03:30 UTC. Change to 05:30
+              when the UK clock shifts if that is what you want.
+            </p>
+          </div>
+          <div className="shrink-0">
+            <Input
+              type="time"
+              step="300"
+              value={st.entryTimeBroker}
+              onChange={(e) => {
+                if (e.target.value) setSt({ entryTimeBroker: e.target.value })
+              }}
+              className="h-8 w-28 bg-background font-mono text-[13px]"
+              aria-label="Entry time"
+            />
+          </div>
+        </div>
+
+        {/* Close time — broker server clock, hard exit */}
+        <div className="flex items-center gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_120px] sm:gap-4">
+          <div className="min-w-0">
+            <Label className="text-[13px]">
+              Close time
+              {st.exitTimeBroker !== DEFAULT_RISK_CONFIG.sessionTransition.exitTimeBroker ? (
+                <span
+                  aria-label="differs from default"
+                  className="ml-1 inline-block size-1.5 shrink-0 translate-y-[-1px] rounded-full bg-foreground/50"
+                />
+              ) : null}
+            </Label>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Measured best in the 07:15–07:45 window.
+            </p>
+          </div>
+          <div className="shrink-0">
+            <Input
+              type="time"
+              step="300"
+              value={st.exitTimeBroker}
+              onChange={(e) => {
+                if (e.target.value) setSt({ exitTimeBroker: e.target.value })
+              }}
+              className="h-8 w-28 bg-background font-mono text-[13px]"
+              aria-label="Close time"
+            />
+          </div>
+        </div>
+
+        <StNumberRow
+          label="Min body (× ATR)"
+          caption="Skip the day when the 10-minute body is smaller than this × ATR(14, M15)"
+          suffix="×"
+          max={3}
+          value={st.minBodyAtr}
+          onChange={(v) => {
+            if (v !== null) setSt({ minBodyAtr: v })
+          }}
+          differs={st.minBodyAtr !== DEFAULT_RISK_CONFIG.sessionTransition.minBodyAtr}
+        />
+
+        <StNumberRow
+          label="Stop (× ATR)"
+          caption="Initial stop distance as a multiple of ATR(14, M15)"
+          suffix="×"
+          max={5}
+          minExclusive={0.1}
+          value={st.slAtrMultiple}
+          onChange={(v) => {
+            if (v !== null) setSt({ slAtrMultiple: v })
+          }}
+          differs={st.slAtrMultiple !== DEFAULT_RISK_CONFIG.sessionTransition.slAtrMultiple}
+        />
+
+        <StNumberRow
+          label="Take profit (R)"
+          caption="Early exit only. If 2R is not hit, the trade still closes at the close time."
+          suffix="R"
+          max={10}
+          nullable
+          value={st.takeProfitR ?? null}
+          onChange={(v) => setSt({ takeProfitR: v })}
+          differs={st.takeProfitR !== DEFAULT_RISK_CONFIG.sessionTransition.takeProfitR}
+        />
+
+        {/* Telegram skip notices — boolean switch */}
+        <div className="flex items-center justify-between gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4">
+          <div className="min-w-0">
+            <Label className="text-[13px]">
+              Telegram skip notices
+              {st.notifySkips !== DEFAULT_RISK_CONFIG.sessionTransition.notifySkips ? (
+                <span
+                  aria-label="differs from default"
+                  className="ml-1 inline-block size-1.5 shrink-0 translate-y-[-1px] rounded-full bg-foreground/50"
+                />
+              ) : null}
+            </Label>
+            <p className="mt-1 truncate text-xs text-muted-foreground">
+              Notify on skipped days (no data, flat body, gate veto)
+            </p>
+          </div>
+          <Switch
+            checked={st.notifySkips}
+            onCheckedChange={(v) => setSt({ notifySkips: v })}
+            aria-label="Telegram skip notices"
+          />
+        </div>
+
+        <p className="text-xs text-muted-foreground">
+          Whatever the take profit does, an open position is closed at the close time.
+        </p>
+        <p className="font-mono text-xs text-muted-foreground">
+          {st.entryTimeBroker} → {signalTime(st.entryTimeBroker)} signal · close{' '}
+          {st.exitTimeBroker} · {st.minBodyAtr}×ATR filter · 1 trade/day
+        </p>
+        {stError !== null ? (
+          <p role="alert" className="text-xs text-destructive">
+            {stError}
+          </p>
+        ) : null}
+      </section>
+
       {dirty ? (
         <div
           role="status"
@@ -376,7 +693,7 @@ export function RiskEditor({ config }: RiskEditorProps) {
             size="sm"
             className="h-8"
             onClick={() => void handleSave()}
-            disabled={!dirty || saving}
+            disabled={!dirty || saving || stError !== null}
           >
             Save changes
           </Button>

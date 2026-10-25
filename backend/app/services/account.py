@@ -80,11 +80,18 @@ class AccountService:
             openRiskCapPct=cfg.openRiskCapPct,
         )
 
-    def to_position(self, p: PositionData, current_price: float, equity: float) -> Position:
+    def to_position(
+        self,
+        p: PositionData,
+        current_price: float,
+        equity: float,
+        method: str | None = None,
+    ) -> Position:
         """Map one broker position onto the contract :class:`Position`.
 
         ``pnl`` is ``profit + swap``; ``pnlPct`` is that value as a percentage of
-        equity, or 0.0 when equity is not positive.
+        equity, or 0.0 when equity is not positive. ``method`` is the strategy tag
+        joined from the open leg, if any.
         """
         pnl = p.profit + p.swap
         pnl_pct = pnl / equity * 100 if equity > 0 else 0.0
@@ -99,6 +106,7 @@ class AccountService:
             currentPrice=current_price,
             pnl=pnl,
             pnlPct=pnl_pct,
+            method=method,
         )
 
 

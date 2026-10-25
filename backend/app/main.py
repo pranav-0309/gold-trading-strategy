@@ -1300,6 +1300,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     ohlc_repo = OhlcRepository(db)
     tick_repo = TickRepository(db)
+    # Read-only repository for API joins (no notifier: routes never emit).
+    trades_repo = TradeLifecycleRepository(db)
     config = ConfigService(ConfigRepository(db), ConfigVersionRepository(db))
     runtime = RuntimeStateService(RuntimeStateRepository(db), config)
     await runtime.load()
@@ -1423,6 +1425,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         tick_repo=tick_repo,
         symbol_registry=symbol_registry,
         backtest=backtest,
+        trades=trades_repo,
         started_at=time.monotonic(),
     )
     logger.info("Application startup complete", extra=log_extra(broker_connected=broker_connected))

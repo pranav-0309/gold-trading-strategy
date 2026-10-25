@@ -114,6 +114,11 @@ export interface Position {
   /** Live-computed USD P&L. */
   pnl: number;
   pnlPct: number;
+  /**
+   * Owning strategy tag ("session_transition" for the 06:30 strategy, null
+   * for adopted / legacy legs). Optional: older payloads omit it.
+   */
+  method?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -292,10 +297,11 @@ export interface Trade {
    */
   closeReason?: string;
   /**
-   * Strategy method that produced the trade (served by the backend). Absent on
-   * older payloads and on adopted/externally-opened legs — render "—".
+   * Strategy method that produced the trade (served by the backend). Includes
+   * `'session_transition'` for the 06:30 strategy. Absent on older payloads
+   * and on adopted/externally-opened legs — render "—".
    */
-  method?: StrategyMethod;
+  method?: StrategyMethod | 'session_transition';
 }
 
 export interface TradeFilter {
@@ -315,6 +321,23 @@ export interface AgentRunFilter {
 // ---------------------------------------------------------------------------
 // Risk config
 // ---------------------------------------------------------------------------
+
+/** Opt-in 06:30-broker momentum strategy. Off by default; additive block. */
+export interface SessionTransitionConfig {
+  enabled: boolean;
+  /** "HH:MM", broker server clock — the signal window opens here. */
+  entryTimeBroker: string;
+  /** "HH:MM", broker server clock — hard close time. */
+  exitTimeBroker: string;
+  /** Skip the day when the 10-minute body is smaller than this × ATR(14, M15). */
+  minBodyAtr: number;
+  /** Stop loss distance as a multiple of ATR(14, M15). */
+  slAtrMultiple: number;
+  /** Early-exit take profit in R; null = time exit only. */
+  takeProfitR?: number | null;
+  /** Telegram skip notices. */
+  notifySkips: boolean;
+}
 
 export interface RiskConfig {
   riskPerTradePct: number;
@@ -341,6 +364,8 @@ export interface RiskConfig {
   // Phase 7 bandit over primaries (roadmap Phase 7); off by default. The backend
   // emits this key, so keep it on the wire contract + defaults for fidelity.
   primaryWeightMode?: 'off' | 'size';
+  /** Second, opt-in strategy — nested block, own position slot. */
+  sessionTransition: SessionTransitionConfig;
 }
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
@@ -358,6 +383,15 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   strategyMethod: 'detector_only',
   exitJudgeMode: 'off',
   primaryWeightMode: 'off',
+  sessionTransition: {
+    enabled: false,
+    entryTimeBroker: '06:30',
+    exitTimeBroker: '07:45',
+    minBodyAtr: 0.4,
+    slAtrMultiple: 0.75,
+    takeProfitR: 2,
+    notifySkips: true,
+  },
 };
 
 // ---------------------------------------------------------------------------

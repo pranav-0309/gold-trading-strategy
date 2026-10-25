@@ -17,7 +17,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { DirectionBadge, EmptyState, TableSkeleton } from '@/components/audit/bits'
-import { fmtDuration, fmtPrice, fmtUsd } from '@/components/audit/format'
+import { fmtDuration, fmtPrice, fmtUsd, strategyLabel } from '@/components/audit/format'
 
 interface PositionsTableProps {
   positions: Position[]
@@ -68,7 +68,7 @@ export function PositionsTable({ positions, loading }: PositionsTableProps) {
         {loading && positions.length === 0 ? (
           <TableSkeleton rows={3} />
         ) : positions.length === 0 ? (
-          <EmptyState icon={Briefcase} title="No open positions" hint="The pipeline is flat" />
+          <EmptyState icon={Briefcase} title="No open positions" hint="Flat — no strategy is holding a position" />
         ) : (
           <Table>
             <TableHeader>
@@ -87,6 +87,9 @@ export function PositionsTable({ positions, loading }: PositionsTableProps) {
                 <TableRow key={p.id}>
                   <TableCell>
                     <DirectionBadge direction={p.direction} />
+                    <span className="mt-1 block text-[10px] text-muted-foreground">
+                      {strategyLabel(p.method)}
+                    </span>
                   </TableCell>
                   <TableCell className="text-right font-mono text-xs">
                     {p.lots.toFixed(2)}
