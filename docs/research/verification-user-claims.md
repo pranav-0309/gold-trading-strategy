@@ -2,7 +2,7 @@
 
 Source: `gold_trading.ticks_ohlc` (`symbol=XAUUSD-VIP`), M15 + M5 + M1, all UTC. Trade timing/levels from `gold_trading.trades` (`openedAt`/`closedAt`, `entry`/`sl`/`tp`).
 Data gaps that matter: **no bars 21:00–22:00 UTC** (daily break) on 19/20/21/22 Oct; M5 gap 10:10–10:15 and M1 gap 10:12–10:20 on 20 Oct (the enclosing M15 bars are intact).
-
+ 
 ---
 
 ## C1 — Trade 2 (short 4,119.87 @ 06:15, 20 Oct) "was placed too late; trend was up and 4,132 would have captured the drop"
