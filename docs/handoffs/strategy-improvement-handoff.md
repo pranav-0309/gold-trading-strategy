@@ -16,7 +16,7 @@ You are the orchestrator: break the work into phases, spawn subagents where para
 
 ## 2. Required reading (in this order)
 
-All under `docs/strategy-improvement/`:
+All under `docs/strategy/improvement/`:
 
 1. `00-EXECUTIVE-SUMMARY.md` — verdict, top defects, 5 first actions.
 2. `01-DIAGNOSIS-AND-EVIDENCE.md` — every number (live book, backtest window bias, exit geometry, agent accuracy, TimesFM calibration, config drift).
@@ -25,7 +25,7 @@ All under `docs/strategy-improvement/`:
 5. `04-RESEARCH-AND-REFERENCES.md` — external evidence and citations.
 6. `05-IMPLEMENTATION-ROADMAP.md` — the phased, file-by-file build plan with verification steps.
 
-Also read `docs/postmortem-2026-09-24-live-losses.md` (frozen incident analysis) and `docs/remediation-plan.md` (what was already fixed).
+Also read `docs/strategy/postmortem-2026-09-24-live-losses.md` (frozen incident analysis) and `docs/strategy/remediation-plan.md` (what was already fixed).
 
 Do **not** re-do the diagnosis. It is done and evidenced. Your job is to build.
 
@@ -52,7 +52,7 @@ A working system with:
 
 Use this as your master plan; expand into tickets per phase.
 
-- **Phase 0 — Stop the bleeding + honest backtest.** `max_open_positions=1`; no same-direction stacking; fix the `atrPeriod` config drift (one source of truth); fixed holdout; measure real broker costs and write them to `docs/broker-facts.md`.
+- **Phase 0 — Stop the bleeding + honest backtest.** `max_open_positions=1`; no same-direction stacking; fix the `atrPeriod` config drift (one source of truth); fixed holdout; measure real broker costs and write them to `docs/operations/broker-facts.md`.
 - **Phase 1 — Validation machinery (BLOCKER).** `app/backtest/validation.py`: purged/embargoed CV, CPCV, PBO, DSR, shuffled-label gate. **Nothing downstream is trustworthy until this exists.**
 - **Phase 2 — Detector v2.** New pure `app/strategy/regime.py`; wire regime gate into `detector.evaluate`; CPCV-sweep the exhaustion gates and level settings; optional counter-trend path (default off); parity tests for every new rule.
 - **Phase 3 — Exit redesign.** CPCV sweep of `break_even_at_r`, `partial_tp_*`, `risk_reward`, `trailingStopEnabled`, time stop. Choose by OOS expectancy distribution, not peak PnL.
@@ -65,7 +65,7 @@ Use this as your master plan; expand into tickets per phase.
 
 | Phase | Primary files |
 |---|---|
-| 0 | `app/main.py` (scheduler wiring, `resolve_strategy_params`), `app/live/scheduler.py`, `app/db/models.py`, `app/backtest/costs.py`, `docs/broker-facts.md` |
+| 0 | `app/main.py` (scheduler wiring, `resolve_strategy_params`), `app/live/scheduler.py`, `app/db/models.py`, `app/backtest/costs.py`, `docs/operations/broker-facts.md` |
 | 1 | new `app/backtest/validation.py`, `app/backtest/stats.py`, `app/backtest/runner.py` |
 | 2 | new `app/strategy/regime.py`, `app/strategy/detector.py`, `app/strategy/params.py`, `app/strategy/levels.py`, `tests/test_live_parity.py` |
 | 3 | `app/backtest/bt_strategy.py`, `app/strategy/params.py`, `app/risk/trailing.py`, `app/db/models.py` |
@@ -121,7 +121,7 @@ Domain gotchas: gold symbol is `XAUUSD-VIP`; DXY is `USDX.` (trailing dot signif
 - All phases complete with the §7 gates green and evidence attached.
 - The meta-filter is trained, leakage-safe, and its OOS precision lift is documented (or its rejection is documented).
 - No AI component can influence direction/size/exits.
-- `docs/remediation-plan.md` updated; results reported to the owner as distributions, not single numbers.
+- `docs/strategy/remediation-plan.md` updated; results reported to the owner as distributions, not single numbers.
 
 Start by reading §2, then execute §5 in order, enforcing §7 at every gate.
 

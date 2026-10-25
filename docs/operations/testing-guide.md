@@ -58,7 +58,7 @@ mongosh --eval "db.runCommand({ping:1})"
 
 1. Launch `C:\Program Files\MetaTrader 5\terminal64.exe`.
 2. Log into the demo account (File → Login to Trade Account):
-   - Broker: `VT Markets (Pty) Ltd`, Server: `VTMarkets-Demo`, Login: `1147396` (see `docs/broker-facts.md`).
+   - Broker: `VT Markets (Pty) Ltd`, Server: `VTMarkets-Demo`, Login: `1147396` (see `docs/operations/broker-facts.md`).
    - Your own `MT5_LOGIN / MT5_PASSWORD / MT5_SERVER` from `.env` also works.
 3. Leave the terminal running. Keep it fully updated/restarted — a mid-update terminal breaks the Python IPC (`(-10005, 'IPC timeout')`).
 4. Confirm symbols are visible in Market Watch: `XAUUSD-VIP` (gold) and `USDX.` (note trailing dot = dollar index). `USDX` without dot and `DX` are wrong instruments.
@@ -248,7 +248,7 @@ Precondition: MT5 terminal running + logged in; backend `broker_connected=True`.
 5. Cancel: expect `Run cancelled — Stopped at N%`.
 6. Let a small range finish: expect Stats panel (Sharpe, Sortino, maxDD, winRate, payoff, totalTrades, netPnl, profitFactor) + Equity curve + Drawdown + Trade list. Numbers match `GET /api/backtests/{id}`.
 7. Run history (left): select an old run → detail reloads. Failed run shows `Run failed — <message>`.
-8. Edge: date range older than broker history (before 2024-02-20 for M15, see `docs/broker-facts.md`) → expect empty/graceful failure, not a hang.
+8. Edge: date range older than broker history (before 2024-02-20 for M15, see `docs/operations/broker-facts.md`) → expect empty/graceful failure, not a hang.
 
 ### T4 — Audit view (15 min)
 
@@ -359,4 +359,4 @@ Copy into your test run notes (Pass/Fail + build hash):
 4. **No secrets in reports.** Redact `*_PASSWORD`, `*_API_KEY`, `*_SECRET`, tokens from logs/screenshots.
 5. Backend `.env` (minimal shipped copy) ≠ `.env.example` (full): merge missing keys instead of overwriting your working `.env`.
 
-*Generated for full manual QA — covers every view, every API group, and every env knob. File: `docs/testing-guide.md`.*
+*Generated for full manual QA — covers every view, every API group, and every env knob. File: `docs/operations/testing-guide.md`.*

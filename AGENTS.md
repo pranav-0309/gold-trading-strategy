@@ -1,6 +1,6 @@
 # AGENTS.md — gold-trading-strategy
 
-Monorepo: `backend/` (FastAPI, Python ≥3.12, `uv`) + `frontend/` (React 19 + TS + Vite + Tailwind v4). No CI workflows; verify locally. Full manual QA in `docs/testing-guide.md`; broker ground truth in `docs/broker-facts.md`.
+Monorepo: `backend/` (FastAPI, Python ≥3.12, `uv`) + `frontend/` (React 19 + TS + Vite + Tailwind v4). No CI workflows; verify locally. Full manual QA in `docs/operations/testing-guide.md`; broker ground truth in `docs/operations/broker-facts.md`. Start at `docs/agent/README.md` for the architecture/task map; `docs/README.md` indexes every doc. When a change alters behaviour or the file map, follow `docs/agent/updating-guide.md` and update the living docs in the same commit.
 
 ## Backend (`backend/`)
 

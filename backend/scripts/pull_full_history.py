@@ -4,7 +4,7 @@ Pulls every available bar for the configured symbols (gold ``XAUUSD-VIP`` plus
 DXY ``USDX.``) and timeframes (``M5/M15/H1/H4``) through
 :class:`BrokerClient.rates_from_pos` — one ``Mt5Client`` per symbol, since the
 worker binds history requests to its primary symbol — in 50k-bar pages, well
-under the terminal's 100k ``MaxBars`` cap (see ``docs/broker-facts.md``), and
+under the terminal's 100k ``MaxBars`` cap (see ``docs/operations/broker-facts.md``), and
 upserts them through :class:`OhlcRepository`.
 
 Properties:
@@ -57,7 +57,7 @@ MAX_PAGES: Final = 100
 """Safety bound on paging; full M5 depth (~100k bars) needs just two pages."""
 
 TERMINAL_MAX_BARS: Final = 100_000
-"""Terminal ``MaxBars`` cap per ``docs/broker-facts.md``; ``CHUNK_SIZE`` stays clear."""
+"""Terminal ``MaxBars`` cap per ``docs/operations/broker-facts.md``; ``CHUNK_SIZE`` stays clear."""
 
 DEFAULT_TIMEFRAMES: Final = ("M5", "M15", "H1", "H4")
 
@@ -67,7 +67,7 @@ EXPECTED_START_DATES: Final = {
     "H1": "2024-02-20",
     "H4": "2024-02-20",
 }
-"""Oldest-bar dates per ``docs/broker-facts.md`` (2026-09-14 measurement)."""
+"""Oldest-bar dates per ``docs/operations/broker-facts.md`` (2026-09-14 measurement)."""
 
 
 def _parse_args() -> argparse.Namespace:
@@ -149,7 +149,7 @@ def depth_notice(timeframe: Timeframe, bars: Sequence[Bar]) -> str | None:
     if f"{measured:%Y-%m-%d}" == expected:
         return None
     return (
-        f"NOTICE: {timeframe} depth differs from docs/broker-facts.md "
+        f"NOTICE: {timeframe} depth differs from docs/operations/broker-facts.md "
         f"(documented start {expected}): measured {format_bar_range(bars)}"
     )
 

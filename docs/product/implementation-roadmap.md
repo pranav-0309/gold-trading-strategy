@@ -1,6 +1,6 @@
 # XAU/USD Automated Day-Trading System — Implementation Roadmap
 
-Companion to `docs/gold-trading-strategy-prd.md`. All decisions recorded in the PRD are final for v1; this document defines *how* we build it, in what order, and how each phase is verified.
+Companion to `docs/product/gold-trading-strategy-prd.md`. All decisions recorded in the PRD are final for v1; this document defines *how* we build it, in what order, and how each phase is verified.
 
 **Build strategy: frontend-first.** Most of the frontend is built initially against mock data so the look and feel of the application can be seen and judged early. The backend is then built independently. Finally, the two are integrated, mock data is removed, and the system goes into indefinite demo trading.
 

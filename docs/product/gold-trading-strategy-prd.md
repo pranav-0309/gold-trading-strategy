@@ -96,7 +96,7 @@ For the "clean, friendly, good-looking" UI, structure the dashboard around four 
 
 ## Recommended Build Phases
 
-The build order is **frontend-first**: most of the frontend is built initially (with mock data) so the look and feel of the application can be seen and judged early; the backend is then built, and finally the two are integrated. See `docs/implementation-roadmap.md` for the detailed phase-by-phase plan.
+The build order is **frontend-first**: most of the frontend is built initially (with mock data) so the look and feel of the application can be seen and judged early; the backend is then built, and finally the two are integrated. See `docs/product/implementation-roadmap.md` for the detailed phase-by-phase plan.
 
 1. **Frontend UI (mock data)**: React/TypeScript dashboard with all four views (live monitoring, backtest lab, audit/history, settings/risk controls) rendered against mock data — validate look and feel before wiring anything real.
 2. **Foundation backend**: MT5 demo account connection, MongoDB schema, basic FastAPI backend, price ingestion pipeline; check available broker history depth.

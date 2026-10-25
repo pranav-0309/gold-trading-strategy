@@ -1,7 +1,7 @@
 # Phase 2 — Backend Foundation
 
-Plan for building Phase 2 per `docs/implementation-roadmap.md`, implementing the contract
-defined in `frontend/src/api/contract.ts`, against the broker facts in `docs/broker-facts.md`.
+Plan for building Phase 2 per `docs/product/implementation-roadmap.md`, implementing the contract
+defined in `frontend/src/api/contract.ts`, against the broker facts in `docs/operations/broker-facts.md`.
 
 This phase builds **plumbing only**: MT5 connectivity, bar aggregation, MongoDB persistence,
 the FastAPI/WebSocket skeleton, config, and auth. No risk engine, no backtesting, no AI, no
@@ -408,7 +408,7 @@ mock file changes in Phase 2 — this is contract-only.
   `XAUUSD-VIP` (and DXY bars for `USDX.`), chunked below the 100k MaxBars cap, and **upserts** into
   `ticks_ohlc`. Safe to re-run.
 - Also **measures and reports M5 history depth** (Phase 0 measured only M15/H1/H4) and writes the
-  result into `docs/broker-facts.md`, since Phase 3 backtesting needs the real M5 range.
+  result into `docs/operations/broker-facts.md`, since Phase 3 backtesting needs the real M5 range.
 - Explicitly out of scope: pulling the full available range, and any raw-tick backfill.
 
 Reconciliation with the roadmap: this script is what makes `GET /api/history` serve real OHLC for

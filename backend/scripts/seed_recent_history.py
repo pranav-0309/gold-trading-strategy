@@ -4,7 +4,7 @@ Pulls a recent window of bars for the configured symbols and timeframes and
 upserts them through :class:`OhlcRepository`, so re-running is safe (bars are
 keyed by ``(symbol, timeframe, time)``). Also measures the M5 history depth —
 Phase 0 recorded only M15/H1/H4 — and appends the measured row to the History
-Depth table in ``docs/broker-facts.md``.
+Depth table in ``docs/operations/broker-facts.md``.
 
 Run from ``backend/``::
 
@@ -39,7 +39,7 @@ from app.settings import Settings, get_settings
 from app.timeframes import ALL_TIMEFRAMES, Timeframe, is_timeframe
 from app.timeutil import SECONDS_PER_DAY
 
-DOCS_PATH = BACKEND_DIR.parent / "docs" / "broker-facts.md"
+DOCS_PATH = BACKEND_DIR.parent / "docs" / "operations" / "broker-facts.md"
 HISTORY_DEPTH_HEADER = "| Timeframe | Bars | Start (UTC) | End (UTC) | Span |"
 
 # Terminal MaxBars (100k in config) caps single requests; page in chunks below it.
@@ -252,13 +252,13 @@ def main() -> int:
             depth = _measure_depth(settings.mt5_symbol_gold, mt5.TIMEFRAME_M5)
     except RuntimeError as exc:
         print(f"MT5 terminal unavailable: {exc}")
-        print("No bars written and docs/broker-facts.md left unchanged.")
+        print("No bars written and docs/operations/broker-facts.md left unchanged.")
         return 1
 
     asyncio.run(_write_bars(fetched, settings))
 
     if depth is None:
-        print("M5 depth measurement failed; docs/broker-facts.md left unchanged.")
+        print("M5 depth measurement failed; docs/operations/broker-facts.md left unchanged.")
     else:
         _report_depth("M5", depth)
         _update_history_depth_doc(_depth_row("M5", depth))

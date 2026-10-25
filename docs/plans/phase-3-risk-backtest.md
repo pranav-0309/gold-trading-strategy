@@ -1,7 +1,7 @@
 # Phase 3 — Risk Engine + Backtesting Core
 
-Plan for building Phase 3 per `docs/implementation-roadmap.md`, against the strategy
-rules in `docs/gold-trading-strategy-prd.md`, the broker facts in `docs/broker-facts.md`,
+Plan for building Phase 3 per `docs/product/implementation-roadmap.md`, against the strategy
+rules in `docs/product/gold-trading-strategy-prd.md`, the broker facts in `docs/operations/broker-facts.md`,
 and the shapes frozen in `frontend/src/api/contract.ts` + `backend/app/db/models.py`.
 
 This phase builds the **account-safety layer and the deterministic backtest** — before
@@ -293,7 +293,7 @@ ATR-at-trigger, textual reason codes). Identical call in backtest and (later) li
   M15/H1/H4 from 2024-02-20; M5 from 2025-04-21) via `rates_from_pos` in chunks well
   under the 100k MaxBars cap, upserting into `ticks_ohlc` on `(symbol, timeframe, time)`.
   Idempotent and resumable; logs per-timeframe counts and the resulting date range, and
-  refreshes `docs/broker-facts.md` if the measured depth moved.
+  refreshes `docs/operations/broker-facts.md` if the measured depth moved.
 - The runner never calls MT5 directly: it reads `ticks_ohlc` through `OhlcRepository`
   (`get_range` / `get_latest`), so a backtest is reproducible from stored bars even if
   the terminal is offline. The run record stores the bar counts + max bar time per

@@ -1,6 +1,6 @@
 # Strategy Improvement — Orchestrator Final Report
 
-**Scope:** all phases (0–7) of `docs/strategy-improvement/05-IMPLEMENTATION-ROADMAP.md`,
+**Scope:** all phases (0–7) of `docs/strategy/improvement/05-IMPLEMENTATION-ROADMAP.md`,
 implemented and adversarially reviewed, then evaluated on real full-history data
 (`XAUUSD-VIP` M15/H1/H4, **2024-02-20 → 2026-10-08**, 61,984 M15 bars), equity 100k,
 measured costs (`spread 0.275`, `slippage 0.10` USD/side).
@@ -16,7 +16,7 @@ review's fixes → full suite green. Baseline was 1012 tests; final is **1157 pa
 - 0.1 Same-direction refusal (`SchedulerConfig.refuse_same_direction`) + `max_open_positions=1`.
 - 0.2 `atrPeriod` single source of truth (`StrategyParams.atr_period`); `RiskConfig.atrPeriod`
   removed; `ConfigService.get_strategy_params()` persistence.
-- 0.4 Measured broker costs → `docs/broker-facts.md` (`DEFAULT_SPREAD_USD=0.275`,
+- 0.4 Measured broker costs → `docs/operations/broker-facts.md` (`DEFAULT_SPREAD_USD=0.275`,
   `DEFAULT_SLIPPAGE_USD=0.10`).
 - Fixed drawdown-gate deadlock (pre-existing, unmodified `risk/engine.py`): cooldown-then-
   reset-peak semantics via pure `resolve_drawdown_state`; live persisted latch

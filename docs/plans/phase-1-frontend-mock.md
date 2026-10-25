@@ -1,6 +1,6 @@
 # Phase 1 — Frontend UI with Mock Data (Look & Feel First)
 
-Plan for building the complete Phase 1 frontend per `docs/implementation-roadmap.md`.
+Plan for building the complete Phase 1 frontend per `docs/product/implementation-roadmap.md`.
 No backend exists yet — every byte of data comes from a typed mock service layer whose
 interfaces become the real API contract (Phase 6 swaps implementations, not components).
 

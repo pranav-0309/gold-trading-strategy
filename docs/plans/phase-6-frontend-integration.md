@@ -1,6 +1,6 @@
 # Phase 6 — Frontend Integration (real REST + WebSocket, mock removal)
 
-Plan for building Phase 6 per `docs/implementation-roadmap.md`: replace every
+Plan for building Phase 6 per `docs/product/implementation-roadmap.md`: replace every
 frontend mock service with the real backend built in Phases 2–5, leaving all
 views, components, animations, and the monochrome design language untouched
 (except the roadmap-required connection/latency/loading states plus the
@@ -356,8 +356,8 @@ envelope field naming vs the `StreamEvent` union, `Position` id semantics
 limit defaults. Mismatches are resolved by amending this plan — never by
 quietly reshaping data in the client.
 
-**Docs drift (recorded, not fixed here):** `docs/implementation-roadmap.md`
-(Phase 3, Phase 6 backtest-lab bullet) and `docs/gold-trading-strategy-prd.md`
+**Docs drift (recorded, not fixed here):** `docs/product/implementation-roadmap.md`
+(Phase 3, Phase 6 backtest-lab bullet) and `docs/product/gold-trading-strategy-prd.md`
 (backtesting section) prescribe NautilusTrader; Phases 3–5 implemented
 Backtrader (shared detector/engine code paths preserved — the parity
 property the roadmap actually cares about). The follow-up is a small docs

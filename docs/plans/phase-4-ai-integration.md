@@ -1,7 +1,7 @@
 # Phase 4 — AI Integration (TimesFM + News + LangGraph Agents)
 
-Plan for building Phase 4 per `docs/implementation-roadmap.md`, against the strategy
-rules in `docs/gold-trading-strategy-prd.md`, the broker facts in `docs/broker-facts.md`,
+Plan for building Phase 4 per `docs/product/implementation-roadmap.md`, against the strategy
+rules in `docs/product/gold-trading-strategy-prd.md`, the broker facts in `docs/operations/broker-facts.md`,
 the shapes frozen in `frontend/src/api/contract.ts`, and the seams prepared by
 Phases 2–3 (`app/risk/session.py` blocked-window list, `app/strategy/detector.py`
 setup trigger, `predictions` + `agent_logs` schemas in `app/db/models.py`).

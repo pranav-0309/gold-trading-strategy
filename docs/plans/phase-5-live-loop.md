@@ -1,7 +1,7 @@
 # Phase 5 — Live Execution Loop (demo account)
 
-Plan for building Phase 5 per `docs/implementation-roadmap.md`, against the strategy
-rules in `docs/gold-trading-strategy-prd.md`, the broker facts in `docs/broker-facts.md`,
+Plan for building Phase 5 per `docs/product/implementation-roadmap.md`, against the strategy
+rules in `docs/product/gold-trading-strategy-prd.md`, the broker facts in `docs/operations/broker-facts.md`,
 the shapes frozen in `frontend/src/api/contract.ts`, and the seams prepared by
 Phases 2–4 (ingestion pipeline + `BrokerClient`, risk engine + detector + session
 filter, pipeline runner + single-flight guard, broadcaster + WS envelope shapes).

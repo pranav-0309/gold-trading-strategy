@@ -3,7 +3,7 @@
 Roadmap Phase 7: once 2-3 strategy primaries (trend / range-fade / event-fade)
 exist, a non-stationary bandit reallocates WEIGHT among them from their recent
 outcomes. It is NEVER used to tune parameters -- only whole primaries get
-re-weighted (``docs/strategy-improvement/03-SELF-IMPROVING-SYSTEM.md`` §5).
+re-weighted (``docs/strategy/improvement/03-SELF-IMPROVING-SYSTEM.md`` §5).
 
 Pure module: stdlib only (``dataclasses``, ``random``, ``collections.abc``); no
 ``app.*`` imports and no IO, so the backtest and the live loop share one

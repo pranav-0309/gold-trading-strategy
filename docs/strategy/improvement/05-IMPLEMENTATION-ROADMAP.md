@@ -15,7 +15,7 @@ Conventions: repo is `backend/` (FastAPI, `uv`) + `frontend/`. Verify backend wi
 | 0.1 | Confirm `strategyMethod=detector_only` and set `max_open_positions=1` explicitly in wiring; refuse a new entry while any same-direction position is open | `app/main.py` scheduler wiring; `app/live/scheduler.py:_precheck` | a manual double-trigger test yields one fill |
 | 0.2 | Fix config drift: persist one live `StrategyParams` doc; make `resolve_strategy_params()` read it (or force 14 everywhere and delete `atrPeriod` from `RiskConfig`) | `app/main.py:198-207`; `app/db/models.py:131,170` | `atrPeriod` appears in exactly one place; parity test passes |
 | 0.3 | Add a **fixed holdout window** to the backtest harness (e.g. never report a result without also reporting the untouched holdout). Add a duplicate-config guard so re-runs don't inflate the corpus | `app/backtest/runner.py` | corpus report excludes dupes |
-| 0.4 | **Measure real costs** from MT5 (tick spread, deal slippage, commission, swap) and write them into `docs/broker-facts.md`; update `costs.py` defaults | `app/backtest/costs.py:17-33`; `docs/broker-facts.md` | numbers match a live sample |
+| 0.4 | **Measure real costs** from MT5 (tick spread, deal slippage, commission, swap) and write them into `docs/operations/broker-facts.md`; update `costs.py` defaults | `app/backtest/costs.py:17-33`; `docs/operations/broker-facts.md` | numbers match a live sample |
 
 **Exit criteria:** live can no longer stack positions; one honest config; real costs.
 
@@ -117,7 +117,7 @@ Only after Phases 2–5 are stable. Sliding-window/discounted Thompson to weight
 - **Parity first:** any detector/exit rule change needs a live↔backtest parity test in `tests/test_live_parity.py`.
 - **Config honesty:** one source of truth per knob; if a knob is inert, delete it or wire it.
 - **Observability:** log setup id, `P(win)`, features, decision, and realized outcome for every candidate (traded and rejected).
-- **Docs:** update `docs/remediation-plan.md` and this folder as items land; keep the frozen postmortem frozen.
+- **Docs:** update `docs/strategy/remediation-plan.md` and this folder as items land; keep the frozen postmortem frozen.
 - **Frontend:** expose `P(win)`, rejection reason, and the OOS distribution in AuditView/BacktestView so the operator sees the filter working.
 
 ---

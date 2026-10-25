@@ -217,7 +217,7 @@ So the operator-set `atrPeriod=3` **does nothing in live or backtest** (the back
 
 ## 9. Cost model: unverified
 
-`app/backtest/costs.py` uses `spread=0.35 USD`, `slippage=0.10 USD/side`, `commission=0.0`, all explicitly labelled **ESTIMATE**. `docs/broker-facts.md` documents symbols and history depth but **no measured spread/slippage/commission/min-lot/stop-level**. Before trusting any net number, measure these from MT5 (tick spread + deal slippage + commission) and re-run. Round-trip cost at the current estimate ≈ **$55/lot**; at 0.02 lots that is ~$1.10/trade — small now, but it dominates any attempt to scale size.
+`app/backtest/costs.py` uses `spread=0.35 USD`, `slippage=0.10 USD/side`, `commission=0.0`, all explicitly labelled **ESTIMATE**. `docs/operations/broker-facts.md` documents symbols and history depth but **no measured spread/slippage/commission/min-lot/stop-level**. Before trusting any net number, measure these from MT5 (tick spread + deal slippage + commission) and re-run. Round-trip cost at the current estimate ≈ **$55/lot**; at 0.02 lots that is ~$1.10/trade — small now, but it dominates any attempt to scale size.
 
 ---
 

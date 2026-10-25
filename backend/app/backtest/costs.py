@@ -1,7 +1,7 @@
 """Simulated fill-cost model for backtests (pure, no IO).
 
 Provenance of the defaults (2026-10-08, VT Markets XAUUSD-VIP demo terminal
-via the MT5 Python API; details in ``docs/broker-facts.md``):
+via the MT5 Python API; details in ``docs/operations/broker-facts.md``):
 
 - Spread = MEASURED: median of 60 live ``symbol_info_tick`` samples → 0.275 USD
   (min 0.27, max 0.28; broker ``spread`` field = 27 points).
@@ -49,7 +49,7 @@ Direction = Literal["long", "short"]
 class CostConfig:
     """Per-run fill-cost parameters.
 
-    Defaults (see module docstring and ``docs/broker-facts.md``):
+    Defaults (see module docstring and ``docs/operations/broker-facts.md``):
     spread = measured, slippage = conservative ESTIMATE pending live-fill
     measurement, commission = measured; override per run to stress-test
     cost sensitivity.

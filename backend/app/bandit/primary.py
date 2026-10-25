@@ -4,7 +4,7 @@ Roadmap Phase 7: the bandit reallocates weight over a tiny FIXED set of
 primaries; this module is the total, causal bridge from the Phase 2 regime
 classifier (:mod:`app.strategy.regime`) to that primary set. It reads no state
 and holds no logic beyond the mapping, so backtest and live classify
-identically (``docs/strategy-improvement/03-SELF-IMPROVING-SYSTEM.md`` §5).
+identically (``docs/strategy/improvement/03-SELF-IMPROVING-SYSTEM.md`` §5).
 
 Pure module: stdlib (``enum``) + :class:`app.strategy.regime.Regime` only.
 """
