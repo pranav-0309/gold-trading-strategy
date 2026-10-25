@@ -76,6 +76,7 @@ Repo rules for coding agents live in [`../AGENTS.md`](../AGENTS.md). The agent-f
 | [`plans/vercel-ai-gateway-migration.md`](plans/vercel-ai-gateway-migration.md) | AI Gateway transport + reasoning migration |
 | [`plans/macro-exa-calculator.md`](plans/macro-exa-calculator.md) | Agentic Exa macro tools + forecast calculator |
 | [`plans/2026-10-18-live-fixes-and-winrate.md`](plans/2026-10-18-live-fixes-and-winrate.md) | **Newest live-side evidence and shipping decisions** (ts16, rr=2.0, exit judge) |
+| [`plans/2026-10-25-session-transition-0630.md`](plans/2026-10-25-session-transition-0630.md) | **Proposed second strategy**: 06:30-broker 10-min momentum, own slot, UI config, Telegram; Phase 0 evidence |
 
 ## Handoffs (`docs/handoffs/`)
 
