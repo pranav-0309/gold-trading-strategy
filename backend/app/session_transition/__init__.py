@@ -8,6 +8,7 @@ from app.db.models import SessionTransitionConfig
 from app.session_transition.strategy import (
     ENTRY_TOLERANCE_S,
     SIGNAL_MINUTES,
+    ST_METHOD,
     Signal,
     Skip,
     broker_hhmm_to_utc,
@@ -18,6 +19,7 @@ from app.session_transition.strategy import (
 __all__ = [
     "ENTRY_TOLERANCE_S",
     "SIGNAL_MINUTES",
+    "ST_METHOD",
     "SessionTransitionConfig",
     "Signal",
     "Skip",

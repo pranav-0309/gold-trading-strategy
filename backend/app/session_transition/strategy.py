@@ -25,6 +25,8 @@ from app.timeutil import as_utc
 
 SIGNAL_MINUTES = 10
 ENTRY_TOLERANCE_S = 90
+#: Trade/leg tag for this strategy. It is deliberately NOT a ``StrategyMethod``.
+ST_METHOD = "session_transition"
 
 _M5_SECONDS = 300
 _HHMM = re.compile(r"([01]\d|2[0-3]):([0-5]\d)")
@@ -133,6 +135,7 @@ def decide_signal(
 __all__ = [
     "ENTRY_TOLERANCE_S",
     "SIGNAL_MINUTES",
+    "ST_METHOD",
     "Signal",
     "Skip",
     "broker_hhmm_to_utc",

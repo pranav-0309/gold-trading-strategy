@@ -23,12 +23,13 @@ API_URL = "https://api.telegram.org/bot{token}/sendMessage"
 
 def format_trade(kind: str, doc: Mapping[str, Any]) -> str:
     """Render one trade event as a short plain-text message."""
+    tag = "  ·  06:30 ST" if doc.get("method") == "session_transition" else ""
     if kind == "open":
         return (
             f"{doc.get('direction', '?').upper()} {doc.get('symbol', '?')} "
             f"{doc.get('lots', 0)} lots @ {doc.get('entry', 0):.2f}\n"
             f"SL {doc.get('sl', 0):.2f}  TP {doc.get('tp', 0):.2f}\n"
-            f"ticket {doc.get('ticket', '?')}  {doc.get('session', '?')}"
+            f"ticket {doc.get('ticket', '?')}  {doc.get('session', '?')}{tag}"
         )
     pnl = float(doc.get("pnl") or 0.0)
     r = float(doc.get("rMultiple") or 0.0)
@@ -36,7 +37,7 @@ def format_trade(kind: str, doc: Mapping[str, Any]) -> str:
         f"{doc.get('outcome', '?').upper()} {pnl:+.2f} USD ({r:+.2f}R)\n"
         f"{str(doc.get('direction', '?')).upper()} {doc.get('symbol') or ''} "
         f"{doc.get('entry', 0) or 0:.2f} -> {doc.get('exit', 0) or 0:.2f}\n"
-        f"{doc.get('closeReason', '?')}  ticket {doc.get('ticket', '?')}"
+        f"{doc.get('closeReason', '?')}  ticket {doc.get('ticket', '?')}{tag}"
     )
 
 
@@ -85,6 +86,12 @@ class TelegramNotifier:
     def notify_trade(self, kind: str, doc: Mapping[str, Any]) -> None:
         """Fire-and-forget one trade event. Safe to call when disabled."""
         task = asyncio.create_task(self.send(format_trade(kind, doc)))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def notify_text(self, text: str) -> None:
+        """Fire-and-forget a raw message (skip notices, system notes)."""
+        task = asyncio.create_task(self.send(text))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 

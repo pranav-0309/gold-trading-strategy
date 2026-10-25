@@ -67,6 +67,7 @@ from app.live.exit_judge import (
 from app.logging_setup import log_extra
 from app.risk.session import session_for_timestamp, should_flatten
 from app.risk.trailing import compute_trailing_stop
+from app.session_transition.strategy import ST_METHOD
 
 logger = logging.getLogger(__name__)
 
@@ -1197,10 +1198,8 @@ class LifecycleManager:
                 mae=mae,
                 close_reason="broker-close",
             )
-            if self._cooldown is not None:
-                self._cooldown.record_close(
-                    _direction(leg), closed_at_ms, pnl
-                )
+            if self._cooldown is not None and (leg is None or leg.get("method") != ST_METHOD):
+                self._cooldown.record_close(_direction(leg), closed_at_ms, pnl)
             self._excursion.pop(ticket, None)
             self._flatten_retry_at.pop(ticket, None)
             self._time_stop_fallback_warned.discard(ticket)
@@ -1354,7 +1353,7 @@ class LifecycleManager:
                 mae=mae,
                 close_reason=close_reason,
             )
-            if self._cooldown is not None:
+            if self._cooldown is not None and (leg is None or leg.get("method") != ST_METHOD):
                 self._cooldown.record_close(position.side, now_ms, pnl)
             self._excursion.pop(ticket, None)
             self._time_stop_fallback_warned.discard(ticket)

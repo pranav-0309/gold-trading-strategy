@@ -104,6 +104,8 @@ from app.services.account import AccountService
 from app.services.broadcaster import Broadcaster
 from app.services.config_service import ConfigService
 from app.services.runtime_state import RuntimeStateService
+from app.session_transition.runner import SessionTransitionRunner
+from app.session_transition.strategy import ST_METHOD
 from app.settings import Settings, get_settings
 from app.strategy.params import StrategyParams
 from app.timeframes import Timeframe
@@ -651,6 +653,20 @@ async def _loop_supervisor(
         return
 
 
+def _core_tickets(legs: list[dict[str, Any]]) -> list[str | tuple[str, str]]:
+    """Managed tickets for the core scheduler; ST legs have their own slot."""
+    tickets: list[str | tuple[str, str]] = []
+    for leg in legs:
+        if leg.get("method") == ST_METHOD:
+            continue
+        ticket = str(leg.get("ticket", ""))
+        if not ticket:
+            continue
+        direction = leg.get("direction")
+        tickets.append((ticket, direction) if direction in ("long", "short") else ticket)
+    return tickets
+
+
 async def _wire_live_loop(
     app: FastAPI,
     settings: Settings,
@@ -1015,6 +1031,31 @@ async def _wire_live_loop(
         )
         controller = LoopController(scheduler, watchdog=watchdog)
 
+        st_runner = SessionTransitionRunner(
+            broker=broker,
+            symbol=gold,
+            trade_fn=_trade_fn,
+            tick_fn=_tick_fn,
+            store=store,
+            config_fn=_risk_config_fn,
+            notifier=notifier,
+            decision_log=decision_log,
+            paused_fn=lambda: runtime.system_state == "paused",
+            loop_ok_fn=lambda: scheduler.status().state == "running",
+            offset_hours=settings.mt5_server_utc_offset_hours,
+        )
+
+        async def _st_supervisor() -> None:
+            while True:
+                try:
+                    await st_runner.run_forever()
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Session-transition runner crashed; restarting in 30 s")
+                    await asyncio.sleep(30.0)
+
         # Supervisor wrapper state cells (bound before the nested defs below).
         probe_last_m: float | None = None
         last_reconcile_m: float | None = None
@@ -1145,15 +1186,8 @@ async def _wire_live_loop(
                 )
                 open_legs = []
                 tickets_unavailable = True
-            tickets = []
-            for leg in open_legs:
-                ticket = str(leg.get("ticket", ""))
-                if not ticket:
-                    continue
-                direction = leg.get("direction")
-                tickets.append(
-                    (ticket, direction) if direction in ("long", "short") else ticket
-                )
+            # ST legs are excluded: the session-transition runner owns its own slot.
+            tickets = _core_tickets(open_legs)
             report = await scheduler.run_cycle(
                 active_tickets=tickets, tickets_unavailable=tickets_unavailable
             )
@@ -1242,6 +1276,9 @@ async def _wire_live_loop(
         controller.recovery_lite_fn = _recover_once
         task: asyncio.Task[None] = asyncio.create_task(
             _loop_supervisor(scheduler, _recover_once, _run_forever), name="live-loop"
+        )
+        app.state.session_transition_task = asyncio.create_task(
+            _st_supervisor(), name="session-transition"
         )
         set_loop_controller(app, controller)
         return controller, task
@@ -1393,6 +1430,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        st_task = getattr(app.state, "session_transition_task", None)
+        if st_task is not None:
+            st_task.cancel()
+            try:
+                await st_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning("Session-transition task shutdown failed", exc_info=True)
         if loop_task is not None:
             loop_task.cancel()
             try:

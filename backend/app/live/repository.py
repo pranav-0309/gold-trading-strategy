@@ -329,7 +329,8 @@ class TradeLifecycleRepository:
             # One extra read only when notifications are on: the close message
             # needs the entry side, which the close arguments do not carry.
             leg = await self._collection.find_one(
-                {"ticket": ticket}, {"direction": 1, "entry": 1, "lots": 1, "symbol": 1}
+                {"ticket": ticket},
+                {"direction": 1, "entry": 1, "lots": 1, "symbol": 1, "method": 1},
             )
         result = await self._collection.update_one(
             {"ticket": ticket, "status": _OPEN},
