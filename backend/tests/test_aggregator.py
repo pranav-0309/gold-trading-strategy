@@ -99,13 +99,15 @@ def test_h1_rollover_aggregates_ticks() -> None:
     assert h1.volume == 2
 
 
-def test_h4_rollover_boundaries() -> None:
+def test_h4_is_never_emitted() -> None:
+    """MT5 owns H4 (server-anchored grid); the aggregator must not emit a rival one."""
     agg = BarAggregator()
     start = BASE // 1000 // 14400 * 14400
     agg.add_tick(tick(start * 1000, 2000.0))
     bars = closed(agg, tick((start + 14400) * 1000, 2005.0))
-    assert "H4" in bars
-    assert bars["H4"].time == start
+    assert "H4" not in bars
+    assert agg.forming(SYMBOL, "H4") is None
+    assert agg.last_completed(SYMBOL, "H4") is None
 
 
 def test_cascade_closes_nested_buckets_in_order() -> None:

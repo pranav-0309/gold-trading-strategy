@@ -38,7 +38,7 @@ offset `MT5_SERVER_UTC_OFFSET_HOURS` is subtracted on ingress so every timestamp
 | `api/` | HTTP + WebSocket surface, error envelopes, auth | `deps.py`: `AppContext` `:39`, `get_context` `:59`, `require_auth` `:75`. `auth.py`: `issue_token` `:85`, `verify_token` `:125`. `errors.py`: `ApiError` `:44`, `register_error_handlers` `:159`. `ws.py`: `ws_stream` `:93`. `routes_loop.py`: `LoopController` `:140`. `routes_agents.py`: `trigger_agent_run` (202) `:160`. `routes_backtest.py`: `start_backtest` `:56`. `routes_health.py`: `readiness` `:61` |
 | `broker/` | The only broker surface; MT5 is imported nowhere else | `base.py`: `BrokerClient` protocol `:152`, error taxonomy `:18-72`, `map_mt5_error` `:240`. `mt5_client.py`: `Mt5Client` `:45`. `symbols.py`: `SymbolMap` `:24`, `SymbolRegistry` `:47`. `fake.py`: `FakeBroker` `:65` (tests) |
 | ↳ `broker/mt5_worker.py` | | `Mt5Worker` `:181` (2 daemon threads, `submit` `:279` command queue, `drain_ticks` `:268`), `Mt5Health` `:113`, `Mt5Api` protocol `:59`, `health()` `:259` |
-| `market/` | Tick→bar aggregation, ingestion loop, history backfill | `ingestion.py`: `IngestionPipeline` `:88`, `IngestionStats` `:62`. `aggregator.py`: `BarAggregator` `:74`, `CompletedBar` `:43`. `bar_warmup.py`: `warm_up` `:55`. `history_backfill.py`: `HistoryBackfillService` `:79`, `BackfillReport` `:63`. `history_gaps.py`: `find_missing_intervals` `:18` |
+| `market/` | Tick→bar aggregation, ingestion loop, history backfill | `ingestion.py`: `IngestionPipeline` `:88`, `IngestionStats` `:62`. `aggregator.py`: `BarAggregator` `:79`, `CompletedBar` `:43` — emits **M1/M5/M15/H1 only** (no H4: MT5 is the single H4 writer, `_ALL_TIMEFRAMES` `:42-44`). `bar_warmup.py`: `warm_up` `:55` (seeds M1/M5/M15/H1 — no H4). `history_backfill.py`: `HistoryBackfillService` `:79`, `BackfillReport` `:63`. `history_gaps.py`: `find_missing_intervals` `:18`, `find_overlaps` `:56` (interleaved grid anchors) |
 | `db/` | Mongo access; the only layer that speaks BSON | `client.py`: `connect_db` `:19`, `get_database` `:42`. `collections.py`: name constants `:12-33`, `ensure_indexes` `:36`. `models.py`: `RiskConfig`, `DEFAULT_RISK_CONFIG`, `RuntimeStateDoc`, `OhlcBarDoc`, `LlmUsageDoc` |
 | ↳ `db/repositories.py` | | `OhlcRepository` `:74` (`upsert_bars` `:80`, `get_range` `:112`), `TickRepository` `:225`, `ConfigRepository` `:246`, `ConfigVersionRepository` `:269`, `DecisionRepository` `:289`, `RuntimeStateRepository` `:388`, `PrimaryWeightsRepository` `:410`, `LlmUsageRepository` `:432` |
 | `services/` | Cross-cutting orchestration: config, runtime state, pipeline, broadcast | `config_service.py`: `ConfigService` `:112` (`get` `:131`, `get_strategy_params` `:149`, `save` `:163`), `StrategyParamsRepository` `:89`. `runtime_state.py`: `RuntimeStateService` `:26` (`load` `:41`). `broadcaster.py`: `Broadcaster` `:72`, `BroadcasterSubscription` `:37`, `StreamEventEnvelope` `:30`. `account.py`: `AccountService` `:36`. `credits.py`: `CreditsService` `:59` |
@@ -105,8 +105,11 @@ Shutdown reverses it: cancel the `session-transition` task → cancel the loop t
 **Config granularity (matters when editing).** Risk config resolves *per trade* (edits apply to the next
 order, `backend/app/main.py:674-676`); scheduler cutoffs and lifecycle trailing/weekend values resolve *once
 at wiring* and need a restart (`:676-679`, `:751`). `WEEKEND_FLAT` / `FRIDAY_CUTOFF` are never re-declared
-in `Settings` — the loop reads them from `RiskConfig` (`backend/app/settings.py:291-293`). The
-opt-in `RiskConfig.sessionTransition` block (the second live strategy, `backend/app/db/models.py:124`)
+in `Settings` — the loop reads them from `RiskConfig` (`backend/app/settings.py:291-293`). The two detector
+switches on `RiskConfig` (`allowLongs`, `counterTrendEnabled`) additionally **overlay `StrategyParams`
+per scan** (`LiveScheduler._resolve_strategy_params`, `backend/app/live/scheduler.py:795-813`) — they land
+on the next M15 close, ≤~35 s after a save, no restart; every other detector param is still wiring-time.
+The opt-in `RiskConfig.sessionTransition` block (the second live strategy, `backend/app/db/models.py:124`)
 resolves through the same 30 s gate-probe cell, so its enable/times/SL-TP edits apply within ~30 s;
 the broker clock offset it consumes (`MT5_SERVER_UTC_OFFSET_HOURS`) is read once at wiring and still
 needs a restart.
@@ -169,7 +172,14 @@ Supervised by `_loop_supervisor` (`backend/app/main.py:612`): recovery runs befo
 2. **Heartbeat + bar poll** — the loop marker is stamped with cycle + tickets
    (`backend/app/live/scheduler.py:854-859`), then a staggered `rates_from_pos` for M15/H1/H4
    (`POLL_ORDER` `:120`): `BarTracker` enforces closed-bar discipline, gaps become `poll_notes` (`:871-902`);
-   `N` consecutive `BrokerUnavailable` cycles set the entry halt (`:929-943`).
+   `N` consecutive `BrokerUnavailable` cycles set the entry halt (`:929-943`). Every newly-closed bar
+   batch flows through the `bars_sink_fn` seam (`:922-932`); a gap cycle promotes nothing but sends its
+   closed prefix instead, because it has already advanced the anchor past the hole. Production persists
+   the newly-closed polled
+   **H4** bars to `ticks_ohlc` (`main._persist_polled_bars` → `OhlcRepository.upsert_bars`,
+   `backend/app/main.py:779-783`) so MT5 stays the single H4 writer — M5/M15/H1 keep coming from the
+   tick ingestion instead (`aggregator.py` emits no H4, `backend/app/market/aggregator.py:42-44`); the
+   H4 bars land on the broker's 4h anchor (21/01/05/09/13/17 UTC on this GMT+3 server).
 3. **Lifecycle pass first** — `LifecycleManager.run_cycle` (`backend/app/live/lifecycle.py:577`): adopt fills →
    resolve missing tickets → kill-switch flatten → weekend flatten → time-stop / trailing / break-even. Every
    transition emits one `position_update` (`:634`, `backend/app/live/events.py:298`).
@@ -227,7 +237,7 @@ Supervised by `_loop_supervisor` (`backend/app/main.py:612`): recovery runs befo
 |---|---|---|
 | Live decision loop / cycle order | `backend/app/live/scheduler.py` (`run_cycle` `:829`, `_scan_once` `:1066`) | `backend/app/main.py` (wiring only) |
 | Entry signal rules | `backend/app/strategy/detector.py` (`evaluate` `:303`) | `backend/app/live/scheduler.py` |
-| Strategy tunables | `backend/app/strategy/params.py` (`StrategyParams` `:66`); `ConfigService` reads them, but its repo is not wired, so live currently runs defaults (`backend/app/main.py:1266`, `backend/app/services/config_service.py:149`) | `Settings` |
+| Strategy tunables | `backend/app/strategy/params.py` (`StrategyParams` `:66`); `ConfigService` reads them, but its repo is not wired, so the persisted singleton is never read (`backend/app/main.py:1320`) — live runs `StrategyParams()` defaults plus the per-scan `allowLongs`/`counterTrendEnabled` overlay (`backend/app/live/scheduler.py:795-813`) | `Settings` |
 | Sizing, gates, drawdown, daily loss | `backend/app/risk/engine.py` (`evaluate` `:174`) | `backend/app/live/orders.py` |
 | Session windows / weekend flat / rollover | `backend/app/risk/session.py` | `Settings` — read from `RiskConfig` (`backend/app/settings.py:291-293`) |
 | Order placement, slippage budget, revalidation | `backend/app/live/orders.py` (`place_order` `:361`) | `backend/app/broker/*` |

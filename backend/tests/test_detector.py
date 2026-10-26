@@ -272,6 +272,7 @@ class TestAccept:
         assert res.setup is not None
         assert res.setup.direction == "short"
         assert res.setup.trigger_price == pytest.approx(1999.8)
+        assert isinstance(res.rsi, float)
         assert res.setup.atr_at_trigger == pytest.approx(3.0)
         assert res.reasons == ("setup-ok",)
 
@@ -290,6 +291,7 @@ class TestBias:
         assert res.bias == "neutral"
         assert res.setup is None
         assert res.reasons == ("neutral-bias", "ema-separation")
+        assert res.rsi is None
 
     def test_huge_min_separation_vetoes_biased_market(self) -> None:
         from app.strategy.detector import evaluate
@@ -483,6 +485,7 @@ class TestConfirmation:
         res = evaluate(_h4_long(), _h1_span(), m15)
         assert res.setup is None
         assert res.reasons == ("no-rejection",)
+        assert isinstance(res.rsi, float)
 
     def test_wick_boundary(self) -> None:
         from app.strategy.detector import evaluate
@@ -566,6 +569,25 @@ class TestFailedLowRule:
         m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
         res = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(require_new_low_bars=10))
         assert res.setup is not None
+
+    def test_zero_evidence_is_not_exhaustion(self) -> None:
+        from app.strategy.detector import _no_new_extreme_bars
+
+        # ``trigger_idx <= bars`` leaves no bars behind the trigger to prove the
+        # extreme stopped extending -> not exhausted (the old empty ``any()``
+        # would have blocked the setup with zero evidence).
+        lows = [
+            _bar(0, 10.0, 11.0, 9.0, 10.0),
+            _bar(1, 10.0, 11.0, 8.0, 9.0),  # the pre-trigger low
+            _bar(2, 9.0, 10.5, 8.5, 10.0),  # trigger, higher low
+        ]
+        assert _no_new_extreme_bars("short", lows, 2, 2) is False
+        highs = [
+            _bar(0, 10.0, 11.0, 9.0, 10.0),
+            _bar(1, 10.0, 12.0, 9.5, 11.0),  # the pre-trigger high
+            _bar(2, 11.0, 11.5, 10.0, 10.5),  # trigger, lower high
+        ]
+        assert _no_new_extreme_bars("long", highs, 2, 2) is False
 
 
 class TestStructureCheck:
@@ -684,10 +706,34 @@ class TestLongBookGate:
 
         m15 = [*_m15_alt(2000.0), _trigger_long(2000.0)]
         assert evaluate(_h4_long(), _h1_span(), m15).setup is not None
-        res = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(allow_longs=False))
+        res = evaluate(
+            _h4_long(),
+            _h1_span(),
+            m15,
+            StrategyParams(allow_longs=False, counter_trend_enabled=False),
+        )
         assert res.bias == "long"
         assert res.setup is None
         assert res.reasons == ("long-disabled",)
+
+    def test_allow_longs_false_keeps_counter_trend_short(self) -> None:
+        from app.strategy.detector import evaluate
+        from app.strategy.params import StrategyParams
+
+        # Long bias with a short-confirming trigger: the long book gated off
+        # must not suppress the counter-trend fade (a short, not a long setup).
+        m15 = [*_m15_alt(2000.0), _trigger_short(2000.0)]
+        res = evaluate(
+            _h4_long(),
+            _h1_span(),
+            m15,
+            StrategyParams(allow_longs=False, counter_trend_enabled=True),
+        )
+        assert res.bias == "long"
+        assert res.setup is not None
+        assert res.setup.direction == "short"
+        assert res.setup.bias == "long"
+        assert res.reasons == ("counter-trend-structure",)
 
     def test_allow_longs_false_leaves_short_untouched(self) -> None:
         from app.strategy.detector import evaluate
@@ -975,6 +1021,7 @@ class TestGuards:
         res = evaluate([], [], [])
         assert res.setup is None
         assert res.bias == "neutral"
+        assert res.rsi is None
 
     def test_pure_modules_have_no_forbidden_imports(self) -> None:
         backend = pathlib.Path(__file__).resolve().parent.parent
@@ -1142,16 +1189,23 @@ class TestCounterTrendPath:
         assert res.reasons == ("counter-trend-structure",)
         assert res.setup.reasons == ("counter-trend-structure",)
 
-    def test_inert_when_exhaustion_window_unset(self) -> None:
+    def test_fires_with_atr_period_fallback_when_window_unset(self) -> None:
         from app.strategy.detector import evaluate
         from app.strategy.params import StrategyParams
 
-        # Knob on but no ``require_new_*_bars`` window: the failed-extreme rule
-        # is inert, so the counter-trend path cannot fire and ``wrong-bias`` wins.
+        # Knob on with no ``require_new_*_bars`` window: the structure horizon
+        # falls back to ``atr_period`` so the UI switch is functional on the
+        # default knob set. Off stays ``wrong-bias`` (byte-identical path).
         m15 = [*_m15_alt(2000.0), _trigger_short(2000.0)]
-        res = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(counter_trend_enabled=True))
-        assert res.setup is None
-        assert res.reasons == ("wrong-bias",)
+
+        on = evaluate(_h4_long(), _h1_span(), m15, StrategyParams(counter_trend_enabled=True))
+        assert on.setup is not None
+        assert on.setup.direction == "short"
+        assert on.reasons == ("counter-trend-structure",)
+
+        off = evaluate(_h4_long(), _h1_span(), m15, StrategyParams())
+        assert off.setup is None
+        assert off.reasons == ("wrong-bias",)
 
     def test_too_close_to_extreme_blocks_counter_trend(self) -> None:
         from app.strategy.detector import evaluate

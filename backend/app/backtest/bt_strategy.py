@@ -1,8 +1,9 @@
 """Thin Backtrader strategy delegating to the shared detector + risk engine.
 
 On each M15 bar close the strategy assembles the trailing H4/H1/M15 windows
-(bars with open time at or before the current M15 close), then calls outward —
-never reimplemented here:
+(H4/H1 bars that have closed by the trigger close — open + timeframe <= M15
+open + 900 s; the M15 window ends at the trigger bar itself), then calls
+outward — never reimplemented here:
 
 * :func:`app.strategy.detector.evaluate` for the H4-bias / H1-level /
   M15-confirmation setup decision,
@@ -173,6 +174,19 @@ def _rcfg(config: Any, name: str, default: Any) -> Any:
     if isinstance(config, Mapping):
         return config.get(name, default)
     return getattr(config, name, default)
+
+
+def _closed_upto(bars: list[Bar], tf_seconds: int, close_time: int, from_index: int) -> int:
+    """End index of the ``bars`` prefix that has fully closed by ``close_time``.
+
+    Live parity: the loop promotes a higher-TF bar only once it has closed
+    (open + timeframe <= trigger close), so a still-forming bar never leaks
+    its unclosed close into the detector.
+    """
+    index = from_index
+    while index < len(bars) and bars[index].time + tf_seconds <= close_time:
+        index += 1
+    return index
 
 
 def _session_for_timestamp_ms(epoch_ms: int) -> str:
@@ -559,10 +573,12 @@ class GoldStrategy(bt.Strategy):  # type: ignore[misc]
             return
         self._last_time = bar.time
         self._cursor += 1
-        while self._h1_end < len(self._h1) and self._h1[self._h1_end].time <= bar.time:
-            self._h1_end += 1
-        while self._h4_end < len(self._h4) and self._h4[self._h4_end].time <= bar.time:
-            self._h4_end += 1
+        # Trigger close = M15 bar's open + 900 s; mirror the live loop, which
+        # promotes H4/H1 bars only after they CLOSE (a still-forming bar would
+        # leak its unclosed close — future price — into the detector).
+        trigger_close = bar.time + 900
+        self._h1_end = _closed_upto(self._h1, 3600, trigger_close, self._h1_end)
+        self._h4_end = _closed_upto(self._h4, 14400, trigger_close, self._h4_end)
         ts = datetime.fromtimestamp(bar.time, tz=UTC)
         outcome = detector.evaluate(
             self._h4[: self._h4_end],

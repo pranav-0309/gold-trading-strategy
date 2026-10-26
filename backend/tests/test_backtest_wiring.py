@@ -426,6 +426,10 @@ async def test_runner_session_subset_blocks_off_session_trades(
     run = await runner.wait_for(asian_only, timeout_s=120.0)
     assert run["status"] == "complete"
     assert run["stats"]["totalTrades"] == 0
+    # The detector switches exposed in Settings are persisted in the run
+    # sidecar so a live config stays reproducible from the recorded run.
+    assert run["strategyParams"]["allowLongs"] is True
+    assert run["strategyParams"]["counterTrendEnabled"] is False
 
 
 # ---------------------------------------------------------------------------

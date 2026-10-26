@@ -77,6 +77,12 @@ def test_apply_decision_profit_hold_loss_floor_and_caps() -> None:
     )
 
 
+def test_apply_decision_loss_floor_is_model_independent() -> None:
+    bounds = ExitBounds()
+    assert apply_decision(None, bars_held=1, r_now=-0.6, bounds=bounds) == "close"
+    assert apply_decision(None, bars_held=1, r_now=0.1, bounds=bounds) == "fallback"
+
+
 def test_deterministic_action_extends_only_a_profitable_trade() -> None:
     assert deterministic_action(
         bars_held=15,

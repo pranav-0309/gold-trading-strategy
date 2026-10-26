@@ -336,6 +336,8 @@ export function RiskEditor({ config }: RiskEditorProps) {
   const dirty = useMemo(() => {
     return FIELDS.some((f) => draft[f.key] !== config[f.key]) ||
       draft.trailingStopEnabled !== config.trailingStopEnabled ||
+      draft.allowLongs !== config.allowLongs ||
+      draft.counterTrendEnabled !== config.counterTrendEnabled ||
       draft.strategyMethod !== config.strategyMethod ||
       draft.exitJudgeMode !== config.exitJudgeMode ||
       JSON.stringify(st) !== JSON.stringify(config.sessionTransition)
@@ -344,6 +346,8 @@ export function RiskEditor({ config }: RiskEditorProps) {
   const defaultsDirty = useMemo(() => {
     return FIELDS.some((f) => draft[f.key] !== DEFAULT_RISK_CONFIG[f.key]) ||
       draft.trailingStopEnabled !== DEFAULT_RISK_CONFIG.trailingStopEnabled ||
+      draft.allowLongs !== DEFAULT_RISK_CONFIG.allowLongs ||
+      draft.counterTrendEnabled !== DEFAULT_RISK_CONFIG.counterTrendEnabled ||
       draft.strategyMethod !== DEFAULT_RISK_CONFIG.strategyMethod ||
       draft.exitJudgeMode !== DEFAULT_RISK_CONFIG.exitJudgeMode ||
       JSON.stringify(st) !== JSON.stringify(DEFAULT_RISK_CONFIG.sessionTransition)
@@ -415,6 +419,52 @@ export function RiskEditor({ config }: RiskEditorProps) {
             checked={draft.trailingStopEnabled}
             onCheckedChange={(v) => setDraft({ ...draft, trailingStopEnabled: v })}
             aria-label="Trailing stop"
+          />
+        </div>
+
+        {/* Long book — boolean switch */}
+        <div className="flex items-center justify-between gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4">
+          <div className="min-w-0">
+            <Label className="text-[13px]">
+              Allow long entries
+              {draft.allowLongs !== DEFAULT_RISK_CONFIG.allowLongs ? (
+                <span
+                  aria-label="differs from default"
+                  className="ml-1 inline-block size-1.5 shrink-0 translate-y-[-1px] rounded-full bg-foreground/50"
+                />
+              ) : null}
+            </Label>
+            <p className="mt-1 truncate text-xs text-muted-foreground">
+              Long-bias entries only · next M15 scan, no restart
+            </p>
+          </div>
+          <Switch
+            checked={draft.allowLongs}
+            onCheckedChange={(v) => setDraft({ ...draft, allowLongs: v })}
+            aria-label="Allow long entries"
+          />
+        </div>
+
+        {/* Counter-trend path — boolean switch */}
+        <div className="flex items-center justify-between gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4">
+          <div className="min-w-0">
+            <Label className="text-[13px]">
+              Counter-trend entries
+              {draft.counterTrendEnabled !== DEFAULT_RISK_CONFIG.counterTrendEnabled ? (
+                <span
+                  aria-label="differs from default"
+                  className="ml-1 inline-block size-1.5 shrink-0 translate-y-[-1px] rounded-full bg-foreground/50"
+                />
+              ) : null}
+            </Label>
+            <p className="mt-1 truncate text-xs text-muted-foreground">
+              Fade a trend after its extreme stalls · next M15 scan
+            </p>
+          </div>
+          <Switch
+            checked={draft.counterTrendEnabled}
+            onCheckedChange={(v) => setDraft({ ...draft, counterTrendEnabled: v })}
+            aria-label="Counter-trend entries"
           />
         </div>
 

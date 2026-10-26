@@ -1,7 +1,7 @@
 """Tests for history gap detection and fetch warm-up (both pure, no IO)."""
 
 from app.backtest.warmup import WARMUP_BARS, WEEKEND_SLACK_SECONDS, required_fetch_start
-from app.market.history_gaps import find_missing_intervals
+from app.market.history_gaps import find_missing_intervals, find_overlaps
 from app.strategy.params import StrategyParams
 from app.timeframes import TIMEFRAME_SECONDS
 
@@ -51,6 +51,30 @@ def test_single_bar_jitter_within_tolerance_is_not_a_hole() -> None:
 def test_suffix_gap_returns_tail_interval() -> None:
     existing = [0, TF, 2 * TF]
     assert find_missing_intervals(existing, 0, 5 * TF, TF) == [(2 * TF + 1, 5 * TF)]
+
+
+def test_overlaps_empty_on_a_clean_single_grid() -> None:
+    assert find_overlaps(_hourly_range(0, 5), TF) == []
+    assert find_overlaps([], TF) == []
+
+
+def test_overlaps_flag_interleaved_broker_and_aggregator_grids() -> None:
+    """Two H4 writers on different anchors interleave 3h/1h-spaced bars."""
+    h4 = TIMEFRAME_SECONDS["H4"]
+    broker_grid = [1_700_000_000 + index * h4 for index in range(3)]
+    # The UTC-epoch aggregator grid sits 3h after the broker's server-anchored one.
+    aggregator_grid = [time + 3 * 3600 for time in broker_grid]
+    interleaved = sorted(broker_grid + aggregator_grid)
+
+    overlaps = find_overlaps(interleaved, h4)
+
+    assert overlaps == list(zip(interleaved, interleaved[1:], strict=False))
+    assert len(overlaps) == len(interleaved) - 1
+
+
+def test_overlaps_ignore_duplicate_timestamps() -> None:
+    """A repeated timestamp is not a second grid (the unique index forbids it)."""
+    assert find_overlaps([0, TF, TF, 2 * TF], TF) == []
 
 
 # ---------------------------------------------------------------------------

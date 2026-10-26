@@ -3,7 +3,10 @@
 Scripted H4/H1/M15 bar series are evaluated two ways and must produce
 identical setup/sizing/flatten decisions:
 
-* direct: naive per-bar window assembly (``[b for b in h1 if b.time <= t]``)
+* direct: naive per-bar window assembly under the closed-bar rule — a
+  higher-TF bar joins the window only once it has closed (``open + timeframe
+  <= trigger close``, where the M15 trigger bar closes at its open + 900 s,
+  matching the live loop and :func:`app.backtest.bt_strategy._closed_upto`) —
   calling :mod:`app.strategy.detector` + :mod:`app.risk.engine` +
   :mod:`app.risk.trailing` + :func:`app.risk.session.should_flatten` inline;
 * Backtrader: the same bars through :class:`BarFeed` + :class:`GoldStrategy`
@@ -40,6 +43,7 @@ from app.risk.session import should_flatten
 from app.risk.trailing import compute_trailing_stop
 from app.strategy.detector import evaluate as evaluate_detector
 from app.strategy.params import StrategyParams
+from app.timeframes import TIMEFRAME_SECONDS
 
 EQUITY = 100_000.0
 FLAT_TIME = "21:45"
@@ -133,6 +137,28 @@ def _wed_series() -> tuple[list[Bar], list[Bar], list[Bar]]:
     return _h4_long(WED_START), _h1_span(WED_START), m15
 
 
+def _wed_leak_series() -> tuple[list[Bar], list[Bar], list[Bar]]:
+    """Wednesday series + one H4 crash bar opening at the trigger's open time.
+
+    The crash bar opens when the trigger M15 bar opens (16:00) and closes at
+    open + H4 span (20:00) — future price at the trigger close (16:15). The
+    closed-bar rule hides it; the old open-time rule (``b.time <= bar.time``)
+    would leak its close into the detector and flip the H4 EMA bias.
+    """
+    h4, h1, m15 = _wed_series()
+    prev_close = h4[-1].close  # crash bar opens at the previous close (2118.0)
+    h4.append(
+        _bar(
+            WED_START + TIMEFRAME_SECONDS["H4"],
+            prev_close,
+            prev_close + 1.5,
+            1904.0,
+            1905.0,
+        )
+    )
+    return h4, h1, m15
+
+
 def _fri_series() -> tuple[list[Bar], list[Bar], list[Bar]]:
     m15 = _m15_alt(FRI_START)  # 16:00-19:45
     m15.append(_trigger_long(FRI_START + 16 * 900))  # 20:00 trigger (pre-cutoff)
@@ -171,8 +197,9 @@ def _direct_decisions(
     closed: list[KellyTrade] = []
     for i, bar in enumerate(m15):
         m15w = m15[: i + 1]
-        h1w = [b for b in h1 if b.time <= bar.time]
-        h4w = [b for b in h4 if b.time <= bar.time]
+        # A higher-TF bar enters only once closed: open + span <= M15 open + 900.
+        h1w = [b for b in h1 if b.time + TIMEFRAME_SECONDS["H1"] <= bar.time + 900]
+        h4w = [b for b in h4 if b.time + TIMEFRAME_SECONDS["H4"] <= bar.time + 900]
         ts = datetime.fromtimestamp(bar.time, tz=UTC)
         outcome = evaluate_detector(h4w, h1w, m15w, sparams)
         unreal = 0.0
@@ -453,6 +480,40 @@ def test_parity_friday_flatten_closes_sim() -> None:
     assert final.sim_event == "flatten-close"
     assert final.sim_open is False
     assert all(not r.flatten for r in via_bt[:-1])
+
+
+def test_parity_h4_decoy_bar_opening_at_trigger_hidden() -> None:
+    """Parity holds when an H4 bar opens exactly at the trigger's open time.
+
+    The decoy crash bar closes at 20:00 — after the trigger close (16:15) —
+    so the closed-bar rule hides its still-future close and the long setup
+    fires untouched (grounded below). Reverting the closed-bar rule to the
+    old open-time slice (``b.time <= bar.time``) leaks the decoy into the
+    window, flipping the bias to neutral, which then fails this test on every
+    side: parity (``via_bt == direct``, whose oracle encodes the closed-bar
+    rule) and the grounded long assertions (a double revert flips both paths
+    to neutral).
+    """
+    sparams, cfg, spec = StrategyParams(), _cfg(), _spec()
+    h4, h1, m15 = _wed_leak_series()
+    trigger = m15[-1]
+    direct = _direct_decisions(h4, h1, m15, sparams, cfg, spec)
+    via_bt = _bt_decisions(h4, h1, m15, sparams, cfg, spec)
+    assert via_bt == direct  # identical decisions despite the forming decoy bar
+    assert len(via_bt) == len(m15)
+    last = via_bt[-1]
+    assert last.bias == "long"  # grounded: the decoy is invisible to both paths
+    assert last.setup_direction == "long"
+    assert last.reasons == ("setup-ok",)
+    assert last.veto_gate is None
+    assert last.lots == 2.22
+    assert last.sim_event == "opened"
+    assert last.flatten is False
+    # Sensitivity: the old-rule H4 slice leaks the decoy and flips the bias,
+    # so a regression cannot keep this case passing silently.
+    leaked_h4 = [b for b in h4 if b.time <= trigger.time]
+    assert evaluate_detector(leaked_h4, h1, m15, sparams).bias == "neutral"
+    assert evaluate_detector(h4[:-1], h1, m15, sparams).bias == "long"
 
 
 # ---------------------------------------------------------------------------

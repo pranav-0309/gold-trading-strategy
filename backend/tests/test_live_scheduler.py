@@ -102,6 +102,7 @@ def _setup_result() -> DetectorResult:
         ),
         reasons=("setup-ok",),
         atr=2.0,
+        rsi=47.33,
     )
 
 
@@ -257,6 +258,7 @@ def _make(
     equity: StubEquity | EquityEngine | None = None,
     config: SchedulerConfig | None = None,
     stored_bars_fn: Callable[[Timeframe], Sequence[Bar]] | None = None,
+    bars_sink_fn: Callable[[Timeframe, Sequence[Bar]], Awaitable[None]] | None = None,
     on_parity_mismatch: Callable[[ParityResult], Awaitable[None]] | None = None,
     method_fn: Callable[[], str] | None = _legacy_method,
     forecast_fn: Callable[..., Awaitable[ForecastResult]] | None = None,
@@ -284,6 +286,7 @@ def _make(
         equity=equity,
         sleep=_no_sleep,
         stored_bars_fn=stored_bars_fn,
+        bars_sink_fn=bars_sink_fn,
         on_parity_mismatch=on_parity_mismatch,
         method_fn=method_fn,
         forecast_fn=forecast_fn,
@@ -686,6 +689,9 @@ async def test_decision_log_records_scan_and_fill() -> None:
     assert row["context"]["direction"] == "long"
     assert row["context"]["traded"] is True
     assert row["context"]["trade_id"] == "777"
+    assert isinstance(row["context"]["rsi"], float)
+    assert row["context"]["rsi"] == 47.33
+    assert row["context"]["touchedLevel"] == ENTRY
 
 
 async def test_decision_log_records_a_no_setup_scan() -> None:
@@ -871,6 +877,46 @@ async def test_calendar_error_degrades_to_note() -> None:
     assert any("calendar" in note for note in report.poll_notes)
     assert [record.reason for record in report.decisions] == ["superseded", "pass"]
     assert "pipeline" in events
+
+
+async def test_detector_receives_live_risk_switch_flags_each_scan() -> None:
+    """The two UI detector switches resolve from the live risk config per scan.
+
+    Flip the injected config between scans: a save must reach the next detector
+    call with no restart, so ``allow_longs`` / ``counter_trend_enabled`` track
+    the new values instead of the wiring-time ``StrategyParams``.
+    """
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, _, _ = _make(broker, events, detector_result=_setup_result())
+
+    seen: list[tuple[bool, bool]] = []
+
+    def _capturing(
+        h4: Sequence[Bar],
+        h1: Sequence[Bar],
+        m15: Sequence[Bar],
+        params: StrategyParams,
+        *,
+        m15_forming: bool = False,
+        event_windows: Sequence[tuple[int, int]] = (),
+    ) -> DetectorResult:
+        seen.append((params.allow_longs, params.counter_trend_enabled))
+        return _setup_result()
+
+    scheduler._detector = _capturing  # type: ignore[assignment]
+    live = {"value": DEFAULT_RISK_CONFIG}
+    scheduler._risk_config_fn = lambda: live["value"]
+
+    await scheduler.run_cycle()
+    live["value"] = DEFAULT_RISK_CONFIG.model_copy(
+        update={"allowLongs": False, "counterTrendEnabled": True}
+    )
+    broker.rates["M15"].append(_bar(1_700_000_000 + 3 * _M15_STEP, close=ENTRY + 3))
+    await scheduler.run_cycle()
+
+    assert seen == [(True, False), (False, True)]
 
 
 async def test_detector_error_recorded_and_cycle_continues() -> None:
@@ -1078,6 +1124,96 @@ async def test_parity_reader_error_degrades_to_note() -> None:
     assert any("stored-bar read failed" in note for note in report.poll_notes)
     assert scheduler.status().parity_mismatch_count == 0
     assert scheduler.entry_halt is False
+
+
+# ---------------------------------------------------------------------------
+# polled-bar persistence sink (MT5 is the single H4 writer)
+# ---------------------------------------------------------------------------
+
+
+async def test_bars_sink_receives_only_newly_closed_bars() -> None:
+    """The sink gets one call per promoting timeframe, closed bars only."""
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    seen: list[tuple[Timeframe, list[Bar]]] = []
+
+    async def _sink(timeframe: Timeframe, bars: Sequence[Bar]) -> None:
+        seen.append((timeframe, list(bars)))
+
+    scheduler, _, _ = _make(broker, events, bars_sink_fn=_sink)
+    await scheduler.run_cycle()
+
+    # Each payload is that timeframe's closed prefix: never the forming bar,
+    # never another timeframe's bars.
+    assert seen == [
+        ("M15", broker.rates["M15"][:-1]),
+        ("H1", broker.rates["H1"][:-1]),
+        ("H4", broker.rates["H4"][:-1]),
+    ]
+    assert broker.rates["H4"][-1] not in dict(seen)["H4"]
+
+
+async def test_bars_sink_persists_the_closed_prefix_on_a_gap_cycle() -> None:
+    """A gap poll must still persist its closed prefix or the hole is permanent.
+
+    ``newly_closed`` stays empty on a gap so the detector pauses one cycle, but
+    ``last_closed_time`` has already jumped the hole: no later poll will ever
+    promote those bars again, so the closed prefix is the sink's only chance.
+    """
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    seen: list[tuple[Timeframe, list[Bar]]] = []
+
+    async def _sink(timeframe: Timeframe, bars: Sequence[Bar]) -> None:
+        seen.append((timeframe, list(bars)))
+
+    scheduler, _, _ = _make(broker, events, bars_sink_fn=_sink)
+    await scheduler.run_cycle()  # cold start: seeds every closed bar
+    seen.clear()
+
+    # Synced poll: the chain grows by two closes behind the forming bar.
+    broker.rates["M15"] = _series(1_700_000_000, _M15_STEP, 5)
+    await scheduler.run_cycle()
+    assert seen == [("M15", broker.rates["M15"][2:-1])]  # only newly closed
+
+    seen.clear()
+    # Gap poll: slots T0+4/5*STEP skipped, so the closed prefix spans the hole.
+    broker.rates["M15"] = [_bar(1_700_000_000 + offset * _M15_STEP) for offset in (3, 6, 7)]
+    report = await scheduler.run_cycle()
+
+    assert report.detector_ran is False  # the gap rule pauses this timeframe
+    assert seen == [("M15", broker.rates["M15"][:-1])]  # closed prefix, not newly
+    assert broker.rates["M15"][-1] not in dict(seen)["M15"]  # forming excluded
+    assert scheduler.last_closed_times()["M15"] == 1_700_000_000 + 6 * _M15_STEP
+    assert any(note.startswith("gap: M15") for note in report.poll_notes)
+
+    # The status stays "gap" on the duplicate polls that follow, but the
+    # anchor no longer moves, so the prefix must not be re-sent (a 5s loop
+    # would otherwise re-upsert the whole window until the next close).
+    seen.clear()
+    await scheduler.run_cycle()
+    assert seen == []
+
+
+async def test_bars_sink_failure_does_not_break_the_cycle() -> None:
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    calls: list[Timeframe] = []
+
+    async def _raising(timeframe: Timeframe, bars: Sequence[Bar]) -> None:
+        calls.append(timeframe)
+        raise RuntimeError("mongo down")
+
+    scheduler, _, _ = _make(broker, events, bars_sink_fn=_raising)
+    report = await scheduler.run_cycle()
+
+    assert calls == ["M15", "H1", "H4"]  # every poll was attempted
+    assert "detector" in events  # the scan still ran
+    assert scheduler.status().state == "running"
+    assert any(note.startswith("persist: H4") for note in report.poll_notes)
 
 
 def test_config_rejects_bar_count_at_or_below_window() -> None:

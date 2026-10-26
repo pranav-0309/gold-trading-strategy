@@ -349,6 +349,10 @@ export interface RiskConfig {
   openRiskCapPct: number;
   kellyFraction: number;
   trailingStopEnabled: boolean;
+  /** Detector long-book switch; off blocks every long-bias setup (long-disabled). */
+  allowLongs: boolean;
+  /** Enable the counter-trend structure-break path (fade an exhausted trend). */
+  counterTrendEnabled: boolean;
   maxPositionPct: number;
   strategyMethod: StrategyMethod;
   /** Jev exit judge: off, shadow (log only), or live (bounded). */
@@ -377,6 +381,8 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   openRiskCapPct: 3,
   kellyFraction: 0.25,
   trailingStopEnabled: false,
+  allowLongs: true,
+  counterTrendEnabled: false,
   // Must match backend: 150 is a catastrophe notional guard (roadmap 5.1), far
   // above the risk-based size so riskPerTradePct binds; bound 0..200.
   maxPositionPct: 150,

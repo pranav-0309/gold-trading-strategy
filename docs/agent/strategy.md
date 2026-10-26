@@ -52,7 +52,7 @@ If you find yourself reading a "variant", you are reading a **run document** in 
 | AI overlay (LLM seats) | `app/agents/graph.py`, `app/services/pipeline.py:573` | only under `multi_agent` / `fixed_fusion` | **OFF in practice** — shipped method is `detector_only`, which skips the pipeline entirely (`live/scheduler.py:1186`) |
 | Meta filter (LightGBM) | `app/meta/service.py`, `app/meta/model.py`; engine seam `p_win` (`engine.py:189`) | `P(win)` → shrink size or reject | **OFF** — `metaFilterMode="off"` (`db/models.py:203`); OOS AUC 0.509 vs 0.508 shuffled (no edge) |
 | Bandit over primaries | `app/bandit/primary.py`, `app/bandit/service.py`; engine seam `primary_multiplier` (`engine.py:191`) | per-primary size multiplier | **OFF** — `primaryWeightMode="off"` (`db/models.py:239`); no production caller passes a multiplier |
-| AI exit judge (Jev) | `app/live/exit_judge.py` | close / hold / extend an open trade | **OFF** — `exitJudgeMode="off"` (`db/models.py:180`) |
+| AI exit judge (Jev) | `app/live/exit_judge.py` | close / hold / extend an open trade. The hard **loss floor** (`exitJudgeLossFloorR` −0.5 R) is enforced *before* the judge fallback, so a gateway outage never disables it; a floor close records `closeReason="loss-floor"`. Not applied when `exitJudgeMode="off"` | **OFF** — `exitJudgeMode="off"` (`db/models.py:180`) |
 
 **Invariant:** every optional layer defaults to *today's behaviour*, so a default-path run is
 byte-identical to the pre-feature behaviour. This is stated per-knob in `db/models.py:194-239`
@@ -126,9 +126,9 @@ rules, the risk gates, or the SL/TP spine.
 |---|---|---|---|
 | `StrategyParams.version` | `params.py:69` (default `"1"`) | **schema marker only** — it does *not* select behaviour | It is persisted in the run sidecar (`runner.py:1026`). Bump it only when the *meaning* of a field changes, not for a default flip. |
 | Exhaustion gates F6/F8 | `require_new_low_bars`, `require_new_high_bars`, `max_consecutive_higher_lows`, `max_consecutive_lower_highs`, `min_distance_from_extreme_atr`, `reject_near_level_entries` — `params.py:126-131`, all `None`/`False` | **experimental, default-off** | Sweep results say every variant *reduces* net PnL and OOS mean (`docs/handoffs/strategy-improvement-handoff.md`, "Phase 2 — detector-filter sweep"). Keep off. |
-| Long-book / session knobs | `allow_longs=True` (`params.py:156`), `blocked_hours_utc=()` (`:157`), `session_rsi_bands=()` (`:158`) | **experimental, behaviour-preserving defaults** | P3-3 policy: *accept and document the short bias, do not change defaults* (`params.py:146-155`). |
-| Regime gate | `regime_gate_enabled=False` (`params.py:178`) | **experimental, default-off** | Validated negative at scale (`docs/plans/2026-10-18-live-fixes-and-winrate.md` §7.1). |
-| Counter-trend path | `counter_trend_enabled=False` (`params.py:195`) | **experimental, default-off** | Only meaningful together with `require_new_*` (`detector.py:284-300`). |
+| Long-book / session knobs | `allow_longs=True` (`params.py:158`), `blocked_hours_utc=()` (`:159`), `session_rsi_bands=()` (`:160`) — `allow_longs` is overlaid **per scan** from `RiskConfig.allowLongs` (default **true**, toggle in Settings `RiskEditor.tsx`) | **experimental, behaviour-preserving defaults** | P3-3 policy: *accept and document the short bias, do not change defaults* (`params.py:146-155`). |
+| Regime gate | `regime_gate_enabled=False` (`params.py:180`) | **experimental, default-off** | Validated negative at scale (`docs/plans/2026-10-18-live-fixes-and-winrate.md` §7.1). |
+| Counter-trend path | `counter_trend_enabled=False` (`params.py:197`) — overlaid **per scan** from `RiskConfig.counterTrendEnabled` (default **false**, toggle in Settings `RiskEditor.tsx`) | **experimental, default-off** | Works without `require_new_*`: the exhaustion window falls back to `atr_period` when unset, so flipping the switch is never a silent no-op (`detector.py:297-316`). |
 | Exit-shape levers | `break_even_at_r=None` (`:91`), `partial_tp_fraction=None` (`:92`), `partial_tp_at_r=None` (`:93`) | **experimental, default-off** | Break-even was the *worst* variant in every sweep; partial TP had the best raw net but weaker DSR (handoff, "Phase 3 — exit redesign"). |
 | Time stop | `time_stop_bars=16` (`params.py:100`) — **ON**; `time_stop_hold_min_r=None` (`:109`), `time_stop_extended_bars=None` (`:110`) | base rule **shipped**; conditional extension **experimental, off** | Option C result: `0.5R/32` missed the full-history DD gate by 0.06pp and the neighbourhood is unstable ⇒ keep unconditional ts16 (`docs/plans/2026-10-18-live-fixes-and-winrate.md` §6). |
 | `BacktestParams` | `runner.py:166-185` — `riskPct`, `kellyFraction`, `sessionWindows`, `biasTimeframe` (must be `H4`), `entryTimeframe` (must be `M15`), `trailingStop`, `dateFrom/dateTo`, `atrPeriod`, `autoBackfill`, `method` | **per-run input, not a strategy version** | The sweeps hold these fixed and vary only `StrategyParams`: e.g. `sweep_detector_filters.py:310-321` (`riskPct=1.0`, `atrPeriod=14`, all 4 sessions). `atrPeriod` overrides `StrategyParams.atr_period` for that run only (`runner.py:969-972`). |
@@ -155,15 +155,22 @@ returns `forming-bar` (`detector.py:320`).
    The M15 close must be within **0.25 × ATR** of a level (inclusive) ⇒ else `no-level-touch`.
    With `reject_near_level_entries=True` only *tested* swings count (≥2 spanning bars,
    `levels.py:35`, `levels.py:106-110`).
-5. **Long-book gate**: `allow_longs=False` ⇒ `long-disabled` (`detector.py:338-341`).
+5. **Long-book gate**: `allow_longs=False` blocks a **long-bias setup** with `long-disabled`
+   (`detector.py:406-411`) — placed after the level check (so `no-level-touch` stays the more
+   specific reason) and after the counter-trend branch (a counter-trend short is not suppressed);
+   it still precedes the RSI/rejection failure reasons. Live overlays it per scan from
+   `RiskConfig.allowLongs`.
 6. **RSI zone** (`detector.py:342-347`): long **45–70**, short **30–55**, inclusive
    (`params.py:74-77`). A `SessionRsiBand` for the trigger bar's session replaces one side
    (`detector.py:140-160`).
 7. **Rejection candle** (`candles.py:13-32`): bullish = lower wick ≥ **0.40 × range** and close in
    the top half of the range; bearish mirrors it. Needs RSI **and** the candle.
-8. **Counter-trend path** (only if `counter_trend_enabled`): a counter-bias bar may fire instead
-   of `wrong-bias` when the trend's extreme stopped extending ⇒ reason `counter-trend-structure`
-   (`detector.py:361-390`).
+8. **Counter-trend path** (only if `counter_trend_enabled`; evaluated *before* the `long-disabled`
+   gate and the `wrong-bias` veto, `detector.py:374-405`): a counter-bias bar may fire instead
+   of `wrong-bias` when the trend's extreme stopped extending ⇒ reason `counter-trend-structure`.
+   Its exhaustion window uses `require_new_low_bars`/`require_new_high_bars` and falls back to
+   `atr_period` when they are unset, so the switch works on the default knob set
+   (`detector.py:297-316`).
 9. **Exhaustion gates** (only for a trend-aligned candidate; each inert unless its knob is set,
    `detector.py:396-407`): `too-close-to-extreme` → `no-new-extreme` → `structure-reversal`.
 10. **Regime gate** (last gate, only if `regime_gate_enabled`, `detector.py:412-431`):
@@ -193,7 +200,7 @@ engine, the trailing calculator, the Kelly calculator, the session classifier.
 | What | Live | Backtest | Pitfall |
 |---|---|---|---|
 | Risk config resolution | per **trade** / per **setup** (throttled read, `main.py:1025-1047`) | frozen at **run start** (`runner.py:973-990`) | An operator edit applies to the next live trade, never mid-run. |
-| `StrategyParams` | resolved **once at wiring** (`main.py:754`, `main.py:997`; `resolve_strategy_params` `main.py:204`) | per run, via the runner's `strategy_params` argument | Detector knob changes need a **backend restart**. Note `ConfigService` is built without a `StrategyParamsRepository` (`main.py:1266`), so `get_strategy_params()` returns `StrategyParams()` defaults — the persisted `config` doc `_id="strategy_params"` is **never written nor read in production**. |
+| `StrategyParams` | resolved **once at wiring** (`resolve_strategy_params` `main.py:206`, wired `main.py:1019`) **+ two per-scan switches**: `allow_longs` / `counter_trend_enabled` are overlaid per scan from `RiskConfig` by `LiveScheduler._resolve_strategy_params` (`scheduler.py:795-813`, read off the throttled 30 s risk cell — lands on the next M15 close, ≤~35 s after a save) | per run, via the runner's `strategy_params` argument | Every *other* detector knob change needs a **backend restart**. Note `ConfigService` is built without a `StrategyParamsRepository` (`main.py:1320`), so `get_strategy_params()` returns `StrategyParams()` defaults — the persisted `config` doc `_id="strategy_params"` is **never written nor read in production**. |
 | Scheduler/lifecycle cutoffs | once at wiring (`lifecycle_config_from_risk` `main.py:219`; `scheduler_cutoffs_from_risk` `main.py:243`) | per run | Trailing / weekend-flatten / Friday-cutoff edits need a **restart**. |
 | Time stop | `LifecycleConfig.time_stop_bars` (`main.py:235`) counting **actual closed M15 bars** (`live/lifecycle.py:923`) | `roll_sim_position` counting closed bars (`bt_strategy.py:296`, `bt_strategy.py:711-713`) | A daily 21:00–22:00 bar gap makes a clock-bar count fire ~4 bars early; live counts real bars. |
 | SL/TP geometry source | live `RiskConfig` (`scheduler.py:573-578`) | run risk config (`runner.py:973-988`) | If the stored config differs from the run config, the two **legitimately** differ. |
@@ -208,7 +215,7 @@ engine, the trailing calculator, the Kelly calculator, the session classifier.
 
 | Store | What | Written by |
 |---|---|---|
-| Mongo `backtest_runs` (`db/collections.py:23`) | one doc per run: `params` (incl. `method`), the `strategyParams` sidecar (`runner.py:1025-1059`), `costs`, `provenance.method` (`runner.py:1118`), equity/drawdown curves, trades | `app/backtest/runner.py:1022-1074` |
+| Mongo `backtest_runs` (`db/collections.py:23`) | one doc per run: `params` (incl. `method`), the `strategyParams` sidecar (`runner.py:1025-1062`, incl. `allowLongs` and `counterTrendEnabled` so a flipped switch is reproducible from the run), `costs`, `provenance.method` (`runner.py:1118`), equity/drawdown curves, trades | `app/backtest/runner.py:1022-1074` |
 | Mongo `setup_decisions` (`db/collections.py:27`) | one row per M15 **live scan** (setup or no-setup) + the trade outcome | `app/live/decisions.py`, `DecisionDoc` (`db/models.py:400`) |
 | Mongo `primary_weights` (`db/collections.py:26`) | bandit singleton (weights, outcomes, params) | `app/bandit/service.py:239`; monthly driver `scripts/bandit_refresh.py` |
 | Mongo `trades` (`db/models.py:395-397`) | live trades, with the `method` tag | live order path |
@@ -237,8 +244,9 @@ engine, the trailing calculator, the Kelly calculator, the session classifier.
    measured on the full history (`2024-02-20..2026-10-08`) with CPCV/PBO/DSR. A default flip
    without that evidence breaks both the evidence base and live/backtest parity.
 4. **Respect the config-resolution granularity** (§6): risk config = next trade; detector params
-   and scheduler cutoffs = restart. A live test that "did not take effect" is usually this, not a
-   bug.
+   and scheduler cutoffs = restart — except `RiskConfig.allowLongs` / `counterTrendEnabled`, which
+   feed `StrategyParams` **per scan** (next M15 close). A live test that "did not take effect" is
+   usually this, not a bug.
 5. **Keep new logic in the pure modules** (`app/strategy/`, `app/risk/`) — no MT5 / Mongo /
    FastAPI / Backtrader imports. That purity is what makes backtest and live share one
    implementation, and it is enforced by the parity tests.

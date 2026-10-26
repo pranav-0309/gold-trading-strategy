@@ -1056,6 +1056,11 @@ class BacktestRunner:
                     }
                     for band in resolved_sparams.session_rsi_bands
                 ],
+                # Detector switch exposed in Settings: records this run's value
+                # (always the default for API-launched runs, which resolve
+                # StrategyParams(atr_period=...)) and does not mirror the live
+                # RiskConfig.
+                "counterTrendEnabled": resolved_sparams.counter_trend_enabled,
             },
             costs={
                 "spreadUsd": resolved_costs.spread_usd,

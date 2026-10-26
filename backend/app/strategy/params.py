@@ -134,8 +134,10 @@ class StrategyParams:
     #: exactly (longs allowed, no hour block, no session RSI override), so the
     #: live/backtest parity invariant holds unless a sweep explicitly opts in.
     #:
-    #: ``allow_longs``: when ``False`` the detector blocks long-bias setups with
-    #: reason ``long-disabled`` (shorts untouched). ``blocked_hours_utc``: UTC
+    #: ``allow_longs``: when ``False`` the detector blocks long-bias *setups*
+    #: with reason ``long-disabled`` (short bias untouched). A counter-trend
+    #: short taken off a long bias is not a long-bias setup, so it is not
+    #: suppressed. ``blocked_hours_utc``: UTC
     #: hours (0–23) in which **new entries** are blocked; enforced in the
     #: backtest entry gate only (see :mod:`app.backtest.bt_strategy`) — live
     #: parity keeps ``StrategyParams()`` defaults, and this knob is not wired

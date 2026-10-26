@@ -26,7 +26,7 @@ from typing import Any, Protocol
 
 from app.backtest.warmup import required_fetch_start
 from app.broker.base import Bar
-from app.market.history_gaps import find_missing_intervals
+from app.market.history_gaps import find_missing_intervals, find_overlaps
 from app.strategy.params import StrategyParams
 from app.timeframes import TIMEFRAME_SECONDS, Timeframe
 
@@ -120,6 +120,17 @@ class HistoryBackfillService:
             report.fetch_from[tf] = fetch_start
             existing = await self._ohlc.get_times(symbol, tf, fetch_start, end_s)
             reused = len(existing)
+            overlaps = find_overlaps(existing, TIMEFRAME_SECONDS[tf])
+            if overlaps:
+                logger.warning(
+                    "Stored history has overlapping bars (multiple grid anchors)",
+                    extra={
+                        "symbol": symbol,
+                        "timeframe": tf,
+                        "count": len(overlaps),
+                        "first": overlaps[0],
+                    },
+                )
             missing = find_missing_intervals(
                 existing, fetch_start, end_s, TIMEFRAME_SECONDS[tf]
             )

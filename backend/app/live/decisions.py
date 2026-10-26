@@ -67,6 +67,7 @@ class DecisionLog:
                 regime=ctx.get("regime"),
                 distanceFromExtremeAtr=ctx.get("distance_from_extreme_atr"),
                 rsi=ctx.get("rsi"),
+                touchedLevel=ctx.get("touchedLevel"),
                 traded=bool(ctx.get("traded", False)),
                 tradeId=ctx.get("trade_id"),
             )

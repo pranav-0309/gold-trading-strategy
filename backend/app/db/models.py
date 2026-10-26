@@ -194,6 +194,13 @@ class RiskConfig(ContractModel):
     #: direction entries are always allowed. Additive-with-default so stored
     #: configs validate unchanged.
     sameDirectionLossCooldownMinutes: int = Field(default=20, ge=0, le=120)
+    #: Detector long-book switch. When false a long-bias setup is blocked with
+    #: reason ``long-disabled``. Resolved per setup, so a UI save applies to the
+    #: next scan (no restart).
+    allowLongs: bool = True
+    #: Enables the detector's counter-trend structure-break path (fade a trend
+    #: once its extreme stops extending). Resolved per setup, like ``allowLongs``.
+    counterTrendEnabled: bool = False
     trailingStopEnabled: bool
     #: Broker's last Friday M15 bar is 20:45 UTC and the market is closed by
     #: 21:00, so the flatten must fire *before* 21:00. 20:30 leaves one closed
@@ -316,6 +323,8 @@ DEFAULT_RISK_CONFIG = RiskConfig(
     # gold passed $3k. The old value conflated "max position" with "max risk".
     maxPositionPct=150,
     strategyMethod="detector_only",
+    allowLongs=True,
+    counterTrendEnabled=False,
 )
 
 
@@ -470,6 +479,9 @@ class DecisionDoc(ContractModel):
     regime: str | None = None
     distanceFromExtremeAtr: float | None = None
     rsi: float | None = None
+    #: H1 level the trigger close touched (the setup's why); additive-with-
+    #: default so pre-existing rows validate unchanged.
+    touchedLevel: float | None = None
     traded: bool = False
     tradeId: str | None = None
     outcome: str | None = None

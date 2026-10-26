@@ -776,6 +776,12 @@ async def _wire_live_loop(
             # hands over epoch MILLISECONDS (PositionData.time_ms).
             return await ohlc_repo.get_range(symbol, "M15", from_ms // 1000, to_ms // 1000)
 
+        async def _persist_polled_bars(timeframe: Timeframe, bars: Sequence[Bar]) -> None:
+            # MT5 is the single H4 writer; M5/M15/H1 come from the tick aggregator.
+            if timeframe != "H4":
+                return
+            await ohlc_repo.upsert_bars(gold, "H4", list(bars))
+
         gold_spec = (
             symbol_registry.get_spec(gold) if symbol_registry.has(gold) else broker.spec_for(gold)
         )
@@ -1017,6 +1023,7 @@ async def _wire_live_loop(
             tick_fn=_tick_fn,
             equity=engine,
             stored_bars_fn=parity_cache.read if settings.parity_check_enabled else None,
+            bars_sink_fn=_persist_polled_bars,
             on_parity_mismatch=_on_parity_mismatch,
             forecast_fn=_forecast_fn,
             decision_log=decision_log,
@@ -1075,18 +1082,26 @@ async def _wire_live_loop(
             ):
                 return
             try:
-                account = await broker.account_info()
-                positions = await broker.positions()
                 risk = await config_service.get()
-                snap = await runtime.snapshot()
             except Exception:
-                logger.warning("Gate-probe refresh failed; probe keeps last-good", exc_info=True)
+                # Operator config must land even when the broker is unhealthy:
+                # this read is independent of account/positions/snapshot.
+                logger.warning(
+                    "Gate-probe config read failed; probe keeps last-good", exc_info=True
+                )
                 return
             # P2-1: the method + risk-config cells refresh on this same
             # throttled read — one Mongo round-trip, not three (review F4/F5).
             method_cell["value"] = getattr(risk, "strategyMethod", DEFAULT_STRATEGY_METHOD)
             risk_config_cell["value"] = risk
             exit_judge_settings_cell["value"] = risk
+            try:
+                account = await broker.account_info()
+                positions = await broker.positions()
+                snap = await runtime.snapshot()
+            except Exception:
+                logger.warning("Gate-probe refresh failed; probe keeps last-good", exc_info=True)
+                return
             probe_spec: SymbolSpec | None = None
             if symbol_registry.has(gold):
                 probe_spec = symbol_registry.get_spec(gold)

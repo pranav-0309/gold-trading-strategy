@@ -29,9 +29,9 @@ Bump the row(s) you re-checked against code as part of your change.
 |---|---|
 | [`architecture.md`](architecture.md) | 2026-10-26 |
 | [`strategy.md`](strategy.md) | 2026-10-26 |
-| [`backtesting.md`](backtesting.md) | 2026-10-25 |
+| [`backtesting.md`](backtesting.md) | 2026-10-26 |
 | [`data-and-api.md`](data-and-api.md) | 2026-10-26 |
-| [`workflows.md`](workflows.md) | 2026-10-25 |
+| [`workflows.md`](workflows.md) | 2026-10-26 |
 | [`glossary.md`](glossary.md) | 2026-10-26 |
 | [`updating-guide.md`](updating-guide.md) | 2026-10-25 |
 
@@ -81,7 +81,8 @@ Bump the row(s) you re-checked against code as part of your change.
    `regime_gate_enabled=False`, `metaFilterMode="off"`, `primaryWeightMode="off"`) without a
    full-history sweep that clears the gates in [`backtesting.md`](backtesting.md) §4.
 6. **Config timing is split.** Risk config applies to the next trade; detector params, scheduler
-   cutoffs and lifecycle trailing/weekend values need a backend restart.
+   cutoffs and lifecycle trailing/weekend values need a backend restart — except the two switches
+   mapped from `RiskConfig.allowLongs` / `counterTrendEnabled`, which apply per scan (next M15 close).
 7. **Contract first.** `frontend/src/api/contract.ts` is the only frontend type source; server DTO
    changes must be additive and reflected there in the same change.
 8. **Frozen docs.** Do not rewrite the post-mortem, the handoff findings log, or dated research to

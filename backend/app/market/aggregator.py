@@ -11,13 +11,16 @@ Semantics
   forming M1 bar, and higher timeframes sum the volumes of their M1 bars.
 * **Base and derived timeframes.** Every timeframe folds the tick directly
   (open = first tick in the bucket, high = max, low = min, close = last tick,
-  volume = tick count). Folding M5/M15/H1/H4 from the same ticks that build M1
+  volume = tick count). Folding M5/M15/H1 from the same ticks that build M1
   yields exactly the values that aggregating completed M1 bars would, but the
   forming bar tracks the live quote between M1 closes instead of jumping once
   a minute - which is what the chart's live candle needs.
+* **H4 is broker-owned.** MT5 anchors H4 to *server* midnight, which after the
+  UTC conversion is a different grid; the aggregator does not produce H4 at
+  all, so the ``ticks_ohlc`` H4 series has exactly one writer.
 * **Boundaries.** A bar closes the moment a tick lands in a newer bucket for
   that timeframe. Buckets nest, so one tick can close several at once, and the
-  returned list is ordered M1, M5, M15, H1, H4.
+  returned list is ordered M1, M5, M15, H1.
 * **Gaps.** On a weekend or data gap the aggregator closes only the forming bars
   whose bucket has ended and then opens the new bucket. Empty buckets are skipped:
   the aggregator never synthesises a zero-volume bar for a period with no ticks.
@@ -36,7 +39,9 @@ from app.broker.base import Bar, TickData
 from app.timeframes import TIMEFRAME_SECONDS, Timeframe
 
 _BASE_TIMEFRAME: Timeframe = "M1"
-_ALL_TIMEFRAMES: tuple[Timeframe, ...] = ("M1", "M5", "M15", "H1", "H4")
+# No "H4": MT5 is the single H4 writer, on its server-anchored grid. Aggregating
+# a UTC-epoch bucket here would interleave a second, incompatible H4 series.
+_ALL_TIMEFRAMES: tuple[Timeframe, ...] = ("M1", "M5", "M15", "H1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +77,7 @@ def _update_bar(bar: Bar, price: float) -> Bar:
 
 
 class BarAggregator:
-    """Aggregate ticks into M1 bars and derive M5/M15/H1/H4 from completed M1 bars.
+    """Aggregate ticks into M1 bars and derive M5/M15/H1 from completed M1 bars.
 
     State is independent per symbol and bounded to one forming bar plus the last
     completed bar per timeframe. The class is not thread-safe; callers serialise
@@ -91,8 +96,8 @@ class BarAggregator:
         returns an empty list. A tick in the current bucket of a timeframe
         updates its high/low/close and volume; a tick in a newer bucket closes
         that forming bar and opens the new one. Buckets nest, so one tick can
-        close M1/M5/M15/H1/H4 together - the returned list is ordered
-        M1, M5, M15, H1, H4. A tick in an older bucket than M1 is discarded and
+        close M1/M5/M15/H1 together - the returned list is ordered
+        M1, M5, M15, H1. A tick in an older bucket than M1 is discarded and
         counted; every other timeframe advances with the same tick.
         """
         symbol = tick.symbol

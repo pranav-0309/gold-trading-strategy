@@ -57,7 +57,7 @@ async def warm_up(
     client: BrokerClient,
     symbol: str,
     *,
-    timeframes: Sequence[Timeframe] = ("M1", "M5", "M15", "H1", "H4"),
+    timeframes: Sequence[Timeframe] = ("M1", "M5", "M15", "H1"),
     m1_lookback: int = 240,
 ) -> dict[Timeframe, int]:
     """Seed ``aggregator`` from recent M1 history and return completed-bar counts.

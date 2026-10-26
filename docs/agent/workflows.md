@@ -75,7 +75,7 @@ Four homes, four resolution times — pick the right one.
 
 | Home | Owns | Resolved | Default ships in |
 |---|---|---|---|
-| `StrategyParams` (`app/strategy/params.py:66`) | detector + exit-shape knobs | **once at wiring** (live) → **restart**; per run (backtest) | `params.py` field defaults |
+| `StrategyParams` (`app/strategy/params.py:66`) | detector + exit-shape knobs | **once at wiring** (live) → **restart**; **exception:** `allow_longs` / `counter_trend_enabled` overlay per scan from `RiskConfig.allowLongs` / `counterTrendEnabled` (`LiveScheduler._resolve_strategy_params`, next M15 close — no restart); per run (backtest) | `params.py` field defaults |
 | `BacktestParams` (`app/backtest/runner.py:166`) | per-run input (risk %, kelly, sessions, dates, `method`) | per run | `runner.py:169-185` |
 | `RiskConfig` (`app/db/models.py`) | operator knobs (caps, trailing, weekend, cutoffs) | **per trade** (live) — next trade | `DEFAULT_RISK_CONFIG` + `PUT /api/risk-config` |
 | `Settings` (`app/settings.py`) | env knobs (poll cadence, slippage budget, watchdog thresholds) | **at boot** → restart | `backend/.env` + `settings.py` |
@@ -83,11 +83,11 @@ Four homes, four resolution times — pick the right one.
 - New knobs default to **today's behaviour** — the repo invariant (`params.py:111-115`).
 - Never re-declare `WEEKEND_FLAT` / `FRIDAY_CUTOFF` in `Settings`; read `RiskConfig` (`settings.py:291-293`).
 - `atr_period` has ONE source: `StrategyParams.atr_period` (`params.py:82`); `RiskConfig.atrPeriod` was deleted.
-- Live params come from `resolve_strategy_params()` (`main.py:204`) → `ConfigService.get_strategy_params()`; **that repo is not wired** (`main.py:1266`), so live always runs `StrategyParams()` defaults — persisting the singleton is a separate, explicit change.
+- Live params come from `resolve_strategy_params()` (`main.py:206`) → `ConfigService.get_strategy_params()`; **that repo is not wired** (`main.py:1320`), so live always runs `StrategyParams()` defaults — persisting the singleton is a separate, explicit change.
 - `StrategyParams` is hashed into every run (`runner.py:259-281`) — any knob change changes the hash and defeats dedup.
 
 **Persistence:** the resolved instance is written as the `strategyParams` sidecar on the run doc
-(`runner.py:1025-1059`); `params` holds `BacktestParams` verbatim, `provenance.method` the method
+(`runner.py:1025-1062`); `params` holds `BacktestParams` verbatim, `provenance.method` the method
 (`runner.py:1118`). **Frontend surfacing** (only if an operator must edit it): add the field to
 `frontend/src/api/contract.ts` (`RiskConfig` at `:319`) → `api/real/rest.ts` → `store/*.ts` → the
 component; backend route `backend/app/api/routes_config.py:57`.
@@ -135,7 +135,7 @@ baseline's `out_of_sample`, or the gain exists in one window only.
 |---|---|
 | `RiskConfig` edit via the API | **No** — resolved per trade |
 | `Settings` / `.env` edit | **Yes** |
-| `StrategyParams` edit | **Yes** (resolved at wiring, `main.py:997`) |
+| `StrategyParams` edit | **Yes** (resolved at wiring, `main.py:1019`) — except the two switches mapped from `RiskConfig.allowLongs` / `counterTrendEnabled`, which apply per scan (next M15 close, no restart) |
 | Scheduler cutoffs, trailing, weekend-flat | **Yes** (`main.py:219`, `:243`) |
 
 **Safety rails (never remove):** single-flight on backtests and pipeline runs (409 is a feature) ·
@@ -208,7 +208,7 @@ collide. `fake_broker` (`:40-50`) needs symbols registered explicitly. `asyncio_
 | `ruff` failure | `backend/pyproject.toml:32-43` | line-length 100, py312, MT5 import alias `mt5`. `uv run ruff format app`, then re-check |
 | Frontend blank / old API URL after `.env` edit, or `npm run build` type error | Vite bakes env at start; `tsc -b` is strict | Restart `npm run dev`; fix the reported file:line — a `contract.ts` change ripples to every importer |
 | Login `401` with the right password | `backend/.env` / `CORS_ORIGINS` | Fix `.env`, **restart the backend** (env is read at boot) |
-| A live change "did not take effect" | resolution timing | Risk config = next trade; detector params + scheduler/lifecycle cutoffs = **restart** (`main.py:674-679`) |
+| A live change "did not take effect" | resolution timing | Risk config = next trade; detector params + scheduler/lifecycle cutoffs = **restart** (`main.py:690-696`) — except `allowLongs`/`counterTrendEnabled`, which apply per scan |
 | Loop is quiet | by design | Rollover 21:00–22:00 GMT, Friday cutoff, news windows, 3–15 setups/day are normal. Check `GET /api/loop/status` and `setup_decisions` reasons |
 
 ## 11. Do-not-touch list

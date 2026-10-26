@@ -87,9 +87,11 @@ Reason vocabulary: ``forming-bar``, ``insufficient-data``, ``neutral-bias``
 Long-book / session knobs (post-mortem §4.4, remediation P3-3), all inert at
 their defaults:
 
-* ``allow_longs=False`` blocks a long-bias candidate (level touched) with
-  ``long-disabled``; short bias is untouched. Placed after the level check so
-  ``no-level-touch`` stays the more specific reason.
+* ``allow_longs=False`` blocks long-bias *setups* with ``long-disabled``; short
+  bias is untouched, and a counter-trend short taken off a long bias is not a
+  long-bias setup so it still fires. Placed after the level check so
+  ``no-level-touch`` stays the more specific reason, and after the counter-trend
+  branch so the fade is decided first.
 * ``session_rsi_bands`` replaces a ``(session, side)`` RSI zone for the
   trigger bar's session (classified with the same UTC-hour classifier the
   backtest/live session gate uses). Only the confirmation zone is affected.
@@ -135,6 +137,9 @@ class DetectorResult:
     setup: Setup | None
     reasons: tuple[str, ...]
     atr: float | None
+    #: Trigger-bar RSI read-out for the audit log (setup_decisions.rsi); None
+    #: on paths that return before the confirmation stage computes it.
+    rsi: float | None = None
 
 
 def _rsi_zones(
@@ -234,10 +239,8 @@ def _too_close_to_extreme(
     return distance <= mult * atr + _EPS
 
 
-def _no_new_extreme(
-    direction: Direction, m15: BarSeries, trigger_idx: int, params: StrategyParams
-) -> bool:
-    """Block a setup when the extreme stopped extending (failed-low/high rule).
+def _no_new_extreme_bars(direction: Direction, m15: BarSeries, trigger_idx: int, bars: int) -> bool:
+    """Block a setup when the extreme stopped extending over ``bars`` bars.
 
     A short is allowed while the newest of the last ``bars + 1`` bars is the
     lowest (the trigger undercut its M predecessors); otherwise it is allowed
@@ -245,8 +248,8 @@ def _no_new_extreme(
     last ``bars`` undercut its own prior-``bars`` lows. When neither holds the
     move has stopped making lows → blocked.
     """
-    bars = params.require_new_low_bars if direction == "short" else params.require_new_high_bars
-    if bars is None:
+    if trigger_idx <= bars:
+        # Too few bars behind the trigger to prove exhaustion: no evidence.
         return False
     extreme_idx = (
         min(range(max(0, trigger_idx - bars), trigger_idx + 1), key=lambda i: m15[i].low)
@@ -259,6 +262,16 @@ def _no_new_extreme(
         _made_new_extreme(direction, m15, j, bars)
         for j in range(max(bars, trigger_idx - bars), trigger_idx)
     )
+
+
+def _no_new_extreme(
+    direction: Direction, m15: BarSeries, trigger_idx: int, params: StrategyParams
+) -> bool:
+    """Block a setup when the extreme stopped extending (failed-low/high rule)."""
+    bars = params.require_new_low_bars if direction == "short" else params.require_new_high_bars
+    if bars is None:
+        return False
+    return _no_new_extreme_bars(direction, m15, trigger_idx, bars)
 
 
 def _structure_reversal(
@@ -290,14 +303,17 @@ def _counter_trend_structure(
     failed-high for shorts" is the trend-direction exhaustion confirmation, so
     this delegates to the existing failed-extreme rule ``_no_new_extreme`` on
     ``bias``: a long bias is exhausted when its high stopped making new highs; a
-    short bias when its low stopped making new lows. Only meaningful when the
-    matching ``require_new_low_bars`` / ``require_new_high_bars`` window is set
-    (otherwise ``_no_new_extreme`` is inert and the counter-trend path never
-    fires). The §1.3 regime / ``>=X×ATR`` clauses are handled elsewhere: the
-    regime gate is a separate detector stage and the tighter stop is a risk-layer
-    concern the pure detector does not own.
+    short bias when its low stopped making new lows. An unset
+    ``require_new_low_bars`` / ``require_new_high_bars`` window falls back to
+    ``atr_period`` so the switch is functional on the default knob set. The §1.3
+    regime / ``>=X×ATR`` clauses are handled elsewhere: the regime gate is a
+    separate detector stage and the tighter stop is a risk-layer concern the
+    pure detector does not own.
     """
-    return _no_new_extreme(bias, m15, trigger_idx, params)
+    bars = params.require_new_low_bars if bias == "short" else params.require_new_high_bars
+    if bars is None:
+        bars = params.atr_period
+    return _no_new_extreme_bars(bias, m15, trigger_idx, bars)
 
 
 def evaluate(
@@ -335,10 +351,6 @@ def evaluate(
     touched = _touched_level(price, h1, atr_trigger, resolved)
     if touched is None:
         return DetectorResult(bias=bias, setup=None, reasons=("no-level-touch",), atr=atr_trigger)
-    if bias == "long" and not resolved.allow_longs:
-        # Long book gated off (post-mortem §4.4): report the specific reason
-        # rather than falling through to a misleading RSI/rejection failure.
-        return DetectorResult(bias=bias, setup=None, reasons=("long-disabled",), atr=atr_trigger)
     long_zone, short_zone = _rsi_zones(trigger.time, resolved)
     long_min, long_max = long_zone
     short_min, short_max = short_zone
@@ -386,8 +398,19 @@ def evaluate(
                     setup=setup,
                     reasons=("counter-trend-structure",),
                     atr=atr_trigger,
+                    rsi=rsi_last,
                 )
-        return DetectorResult(bias=bias, setup=None, reasons=("wrong-bias",), atr=atr_trigger)
+        return DetectorResult(
+            bias=bias, setup=None, reasons=("wrong-bias",), atr=atr_trigger, rsi=rsi_last
+        )
+    if bias == "long" and not resolved.allow_longs:
+        # Long book gated off (post-mortem §4.4): block the long-bias setup
+        # itself, after the counter-trend branch so a fade (a short, not a long
+        # setup) is unaffected, and report the specific reason rather than
+        # falling through to a misleading RSI/rejection failure.
+        return DetectorResult(
+            bias=bias, setup=None, reasons=("long-disabled",), atr=atr_trigger, rsi=rsi_last
+        )
     if aligned_ok:
         trigger_idx = len(m15) - 1
         # Exhaustion/reversal gates: only reachable for a trend-aligned bar
@@ -395,15 +418,23 @@ def evaluate(
         # mask a counter-trend (``wrong-bias``) or confirmation failure.
         if _too_close_to_extreme(bias, m15, trigger_idx, atr_trigger, resolved):
             return DetectorResult(
-                bias=bias, setup=None, reasons=("too-close-to-extreme",), atr=atr_trigger
+                bias=bias,
+                setup=None,
+                reasons=("too-close-to-extreme",),
+                atr=atr_trigger,
+                rsi=rsi_last,
             )
         if _no_new_extreme(bias, m15, trigger_idx, resolved):
             return DetectorResult(
-                bias=bias, setup=None, reasons=("no-new-extreme",), atr=atr_trigger
+                bias=bias, setup=None, reasons=("no-new-extreme",), atr=atr_trigger, rsi=rsi_last
             )
         if _structure_reversal(bias, m15, trigger_idx, resolved):
             return DetectorResult(
-                bias=bias, setup=None, reasons=("structure-reversal",), atr=atr_trigger
+                bias=bias,
+                setup=None,
+                reasons=("structure-reversal",),
+                atr=atr_trigger,
+                rsi=rsi_last,
             )
         # Regime gate (Phase 2): LAST gate before emitting a setup, so a
         # counter-trend bar still reports ``wrong-bias`` and the exhaustion
@@ -415,7 +446,7 @@ def evaluate(
             )
             if regime_result.regime is regime.Regime.HIGH_VOL_EVENT:
                 return DetectorResult(
-                    bias=bias, setup=None, reasons=("regime-event",), atr=atr_trigger
+                    bias=bias, setup=None, reasons=("regime-event",), atr=atr_trigger, rsi=rsi_last
                 )
             # A RANGE carrying ``insufficient-data`` is a too-short H4 window,
             # not chop: it must be INERT (fall through to emit the setup), so
@@ -427,7 +458,7 @@ def evaluate(
                 and regime_result.detail != "insufficient-data"
             ):
                 return DetectorResult(
-                    bias=bias, setup=None, reasons=("regime-range",), atr=atr_trigger
+                    bias=bias, setup=None, reasons=("regime-range",), atr=atr_trigger, rsi=rsi_last
                 )
         setup = Setup(
             direction=bias,
@@ -437,14 +468,18 @@ def evaluate(
             reasons=("setup-ok",),
             touched_level=touched,
         )
-        return DetectorResult(bias=bias, setup=setup, reasons=("setup-ok",), atr=atr_trigger)
+        return DetectorResult(
+            bias=bias, setup=setup, reasons=("setup-ok",), atr=atr_trigger, rsi=rsi_last
+        )
     failures: list[str] = []
     aligned_rsi, aligned_rej = (long_rsi, long_rej) if bias == "long" else (short_rsi, short_rej)
     if not aligned_rsi:
         failures.append("rsi-zone-fail")
     if not aligned_rej:
         failures.append("no-rejection")
-    return DetectorResult(bias=bias, setup=None, reasons=tuple(failures), atr=atr_trigger)
+    return DetectorResult(
+        bias=bias, setup=None, reasons=tuple(failures), atr=atr_trigger, rsi=rsi_last
+    )
 
 
 __all__ = ["Bias", "DetectorResult", "Direction", "Setup", "evaluate"]

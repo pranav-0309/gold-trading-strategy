@@ -63,7 +63,9 @@ Selection rule (non-negotiable): **pick by the OOS distribution, never by peak P
 
 **Bars.** `_load_bars` (`runner.py:1161-1184`) reads `ticks_ohlc` via `OhlcRepository.get_range` for **H4 + H1 + M15** only. The fetch window extends backwards per timeframe via `required_fetch_start` (`warmup.py:70-84`): `start_s - warmup_bars[tf] * tf_seconds - 4 days` (the 4 days cover the weekend). Warm-up counts: H4 `max(ema_slow+1, regime floor)`, H1 `level_lookback`, M15 `max(rsi_period, atr_period)+1` (`warmup.py:31-58`). Only M15 at/after `dateFrom` is **evaluated**; H1/H4 stay whole for context (`runner.py:1298`). With `autoBackfill`, `HistoryBackfillService` fetches only the *missing* intervals from the broker (cache-only without a broker) and reports `truncated`/`errors` in provenance (`runner.py:1223-1260`).
 
-**StrategyParams.** `GoldStrategy._on_bar` (`bt_strategy.py:554-856`) runs once per M15 close, assembles trailing H4/H1/M15 windows and calls outward — it never re-implements logic: `detector.evaluate` → `risk.engine.evaluate` (sizing + 6 gates) → `risk.trailing.compute_trailing_stop` (via `roll_sim_position`) → `risk.session.should_flatten`. `StrategyParams` (`backend/app/strategy/params.py:65-195`) holds the behaviour knobs (exit shape, exhaustion filters, `allow_longs`, `blocked_hours_utc`, `session_rsi_bands`, `regime_gate_enabled`, `counter_trend_enabled`); `risk_config` holds the risk knobs. `atr_period` has exactly one source of truth (`StrategyParams.atr_period`, default 14) — `RiskConfig.atrPeriod` was removed (`backend/app/db/models.py:128-134`).
+**Closed-bar windows (re-baseline warning).** `GoldStrategy._on_bar` advances its H4/H1 windows only over bars that have fully closed by the trigger M15 close — `open + timeframe <= M15 open + 900 s` (`_closed_upto`, `bt_strategy.py:179-189`), so a still-forming H4/H1 bar never leaks its unclosed close (future price) into the detector; the M15 window ends at the trigger bar itself. Before this fix (2026-10-26) the forming bar leaked, so historical runs over-read the H4/H1 trend (~15% of H4 instants disagreed with live). **Every pre-2026-10-26 backtest/sweep result was produced with that leak and must be re-baselined before being used to justify a default.** The parity oracle in `backend/tests/test_backtest_parity.py` applies the same closed-bar rule (its direct window assembly, `:200`) and carries a leak-detecting fixture: `_wed_leak_series` (`:140`) + `test_parity_h4_decoy_bar_opening_at_trigger_hidden` (`:485`).
+
+**StrategyParams.** `GoldStrategy._on_bar` (`bt_strategy.py:568-872`) runs once per M15 close, assembles trailing H4/H1/M15 windows and calls outward — it never re-implements logic: `detector.evaluate` → `risk.engine.evaluate` (sizing + 6 gates) → `risk.trailing.compute_trailing_stop` (via `roll_sim_position`) → `risk.session.should_flatten`. `StrategyParams` (`backend/app/strategy/params.py:65-311`) holds the behaviour knobs (exit shape, exhaustion filters, `allow_longs`, `blocked_hours_utc`, `session_rsi_bands`, `regime_gate_enabled`, `counter_trend_enabled`); `risk_config` holds the risk knobs. `atr_period` has exactly one source of truth (`StrategyParams.atr_period`, default 14) — `RiskConfig.atrPeriod` was removed (`backend/app/db/models.py:128-134`).
 
 **Methods.** `method` + an index-aligned `forecast_directions` tuple reach the strategy (`adapter.py:138-197`, `bt_strategy.py:516-552`). `multi_agent` and `detector_only` are the legacy engine (detector direction *is* the trade — the parity baseline); `fixed_fusion` runs the deterministic fusion rule with proxy seats (detector bias = technical, calendar = macro, forecast stream = forecast); `forecaster_only` takes direction from the TimesFM terminal path. **No LLM is ever called inside a backtest** (`bt_strategy.py:56-58`).
 
@@ -136,7 +138,7 @@ All of it lives in the **pure** module `backend/app/backtest/validation.py` (num
 | Live drills | `run_pipeline_once.py` | One real pipeline run on the latest detector flag | Mongo + history; **needs `AI_GATEWAY_API_KEY`** | stdout + the normal pipeline run docs | `uv run python scripts/run_pipeline_once.py --equity 100000` |
 | Live drills | `verify_env.py` | Python/Node/MT5/terminal sanity check | none | stdout | `uv run python scripts/verify_env.py` |
 
-**One-off migrations** (idempotent, dry-run by default): `fix_broker_time_offset.py` (shift pre-fix broker-server bars to UTC), `fix_risk_config_floor.py` (raise stored `maxPositionPct` to the code default), `migrate_risk_config.py` (release the old notional ceiling, drop stale `atrPeriod`), `migrate_weekend_config.py` (flatten before the broker's 21:00 UTC Friday close), `migrate_exit_judge.py` (enable the bounded Jev exit judge).
+**One-off migrations** (idempotent, dry-run by default): `fix_broker_time_offset.py` (shift pre-fix broker-server bars to UTC), `fix_risk_config_floor.py` (raise stored `maxPositionPct` to the code default), `migrate_risk_config.py` (release the old notional ceiling, drop stale `atrPeriod`), `migrate_weekend_config.py` (flatten before the broker's 21:00 UTC Friday close), `migrate_exit_judge.py` (enable the bounded Jev exit judge), `purge_aggregator_h4.py` (delete the tick-aggregator's UTC-epoch-grid H4 rows — the dry run at 2026-10-26 counted **~121 gold / ~118 `USDX.` contaminating rows** that still need `--apply` + a re-backfill of the purged range; refuses `--apply` when the server offset is 4h-aligned; **pre-migration H4 rows are indistinguishable from broker rows and cannot be repaired by this script** — handle those manually if they surface).
 
 ---
 
@@ -147,7 +149,7 @@ All of it lives in the **pure** module `backend/app/backtest/validation.py` (num
 | Field | Content |
 |---|---|
 | `params` | the `BacktestParams` exactly as received (camelCase) |
-| `strategyParams` | the resolved `StrategyParams` sidecar (ema/rsi/level/atr/risk-reward/exit-shape/filters/session bands) — `runner.py:1025-1059` |
+| `strategyParams` | the resolved `StrategyParams` sidecar (ema/rsi/level/atr/risk-reward/exit-shape/filters/session bands + `allowLongs`/`counterTrendEnabled`) — `runner.py:1025-1062` |
 | `costs` | `{spreadUsd, slippageUsdPerSide, commissionUsdPerSide}` actually used |
 | `blockedWindows` | explicit no-trade windows |
 | `provenance` | `method`, `decision_core`/`fusion_proxies` (fixed_fusion), bar counts + `maxTime` per timeframe, `historyFrom`/`historyTo`, `fetchFrom` (warm-up window), `backfill` report, `config_hash`, `duplicate_of`, `holdout`, `oos`, `phase` during backfill |
@@ -167,9 +169,10 @@ All of it lives in the **pure** module `backend/app/backtest/validation.py` (num
 
 | Parity test | Pins |
 |---|---|
-| `backend/tests/test_backtest_parity.py:421` `test_parity_wednesday_setup_and_sizing` | direct per-bar window assembly vs the Backtrader path produce **identical** `DecisionRecord`s bar-for-bar |
-| `backend/tests/test_backtest_parity.py:440` `test_parity_friday_flatten_closes_sim` | the weekend flatten fires identically on both paths |
-| `backend/tests/test_backtest_parity.py:479` `test_backtrader_imports_are_isolated_to_adapter_and_strategy` | **only** `adapter.py` and `bt_strategy.py` may import `backtrader` (plan §4 hard rule) |
+| `backend/tests/test_backtest_parity.py:448` `test_parity_wednesday_setup_and_sizing` | direct per-bar window assembly vs the Backtrader path produce **identical** `DecisionRecord`s bar-for-bar |
+| `backend/tests/test_backtest_parity.py:467` `test_parity_friday_flatten_closes_sim` | the weekend flatten fires identically on both paths |
+| `backend/tests/test_backtest_parity.py:485` `test_parity_h4_decoy_bar_opening_at_trigger_hidden` | H4/H1 bars enter the window **only once closed** by the trigger M15 close (`_closed_upto`, `bt_strategy.py:179`); the old open-time rule would leak the forming bar's close into the detector |
+| `backend/tests/test_backtest_parity.py:540` `test_backtrader_imports_are_isolated_to_adapter_and_strategy` | **only** `adapter.py` and `bt_strategy.py` may import `backtrader` (plan §4 hard rule) |
 | `backend/tests/test_live_parity.py:212-379` | per-rule live↔backtest parity: regime gate, exhaustion gate, structure-reversal gate, level gate, counter-trend path |
 | `backend/tests/test_exit_variants.py` | exit-shape levers (break-even, partial TP, R bookkeeping) |
 | `backend/tests/test_backtest_wiring.py` | Kelly sizing from simulated closes, gates 1-4 threading, session windows, trailed-stop exit booking, one shared breakeven basis |
@@ -187,6 +190,7 @@ All of it lives in the **pure** module `backend/app/backtest/validation.py` (num
 | Backtest falls back to `default_gold_spec()`; live reads the real broker spec | `runner.py:196-212` | Contract size (1 lot = 100 oz) is the fact that matters |
 | Risk gate 1 (kill-switch / manual pause) is structurally N/A in simulation — passed as `paused=False` | `bt_strategy.py:661-664` | Kept explicit so the call mirrors live |
 | `blocked_hours_utc` is enforced by the **backtest** entry gate only; live is not wired | `sweep_sessions.py:36-39` | Promoting it is a separate, explicit decision |
+| MAE/MFE windows are **not identical**: the backtest measures over `[signal-bar open, exit-bar open]`; live (`lifecycle._excursions`) over the M15 bars overlapping `[entry wall-time, exit wall-time]` (start floored to the M15 boundary, a boundary exit excludes the following bar) so the backtest starts one M15 bar earlier — for the same geometry **live MAE/MFE sit slightly lower** | `runner.py:704`; `live/lifecycle.py:1585-1637` | Do not diff them row-for-row |
 | Backtest sizes on live *simulated* equity (base + realized + open mark) and the run's own Kelly window; the live spot-check sizes on flat equity | `bt_strategy.py:585`, `live_spot_check.py:19-22` | Expected, non-fatal diff in the spot-check |
 | `forecaster_only` needs an injected forecast stream; live calls TimesFM for real | `runner.py:954-962` | Backtests never call an LLM |
 

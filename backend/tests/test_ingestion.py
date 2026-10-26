@@ -420,3 +420,26 @@ async def test_persist_happy_path_writes_each_group_once(pipeline_env: SimpleNam
     assert stats.bars_written == 2
     assert stats.dropped_bars == 0
     assert stats.dropped_batches == 0
+
+
+async def test_persist_never_writes_an_aggregator_h4_bar(pipeline_env: SimpleNamespace) -> None:
+    """MT5 owns H4; the aggregator must not emit a competing, persistable H4 bar."""
+    ticks_repo = _RecordingTickRepository()
+    ohlc = _RecordingOhlcRepository()
+    aggregator = BarAggregator()
+    pipeline = _make_pipeline(
+        pipeline_env, tick_repo=ticks_repo, ohlc_repo=ohlc, aggregator=aggregator
+    )
+
+    boundary = 1_700_006_400  # aligned to M1/M5/M15/H1/H4
+    drained = [
+        TickData(symbol=GOLD, epoch_ms=(boundary - 60) * 1000, bid=2000.0, ask=2000.5),
+        TickData(symbol=GOLD, epoch_ms=boundary * 1000, bid=2001.0, ask=2001.5),
+    ]
+    completed = [item for tick in drained for item in aggregator.add_tick(tick)]
+
+    assert {item.timeframe for item in completed} == {"M1", "M5", "M15", "H1"}
+    await pipeline._persist(drained, completed)
+
+    assert ohlc.bars(GOLD, "H1")  # the higher timeframes are still written
+    assert all(timeframe != "H4" for _, timeframe in ohlc.writes)

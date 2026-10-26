@@ -306,13 +306,12 @@ def apply_decision(
     bounds: ExitBounds,
 ) -> JudgeResult:
     """Apply the hard bounds to one Jev answer (pure, no IO)."""
+    # The hard loss floor is a model-independent risk stop, applied from bar 1 even without a judge.
+    if r_now is not None and r_now < bounds.loss_floor_r:
+        return "close"
     if decision is None:
         return "fallback"
     if bars_held >= bounds.max_bars:
-        return "close"
-    # The hard loss floor is a risk stop, not an early-close decision: it
-    # applies from bar 1 even though close_now needs ``min_bars``.
-    if r_now is not None and r_now < bounds.loss_floor_r:
         return "close"
     if bars_held < bounds.min_bars:
         return "hold"

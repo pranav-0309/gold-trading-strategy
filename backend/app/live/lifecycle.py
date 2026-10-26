@@ -79,7 +79,7 @@ TradeOutcome = Literal["win", "loss", "breakeven"]
 #: Optional M15 bar reader: ``(symbol, from_ms, to_ms) -> bars`` for MAE/MFE.
 BarsReader = Callable[[str, int, int], Awaitable[Sequence[Bar]]]
 
-#: M15 bar length in milliseconds — the tick of the live time-stop counter.
+#: M15 bar length in milliseconds — the time-stop tick and the MAE/MFE overlap test.
 M15_MS = 15 * 60 * 1000
 
 
@@ -674,6 +674,7 @@ class LifecycleManager:
                 current_leg, now_ms, current_price, bars_held=bars_held
             )
             judge_closed = False
+            floor_closed = False
             settings = (
                 self._exit_judge_settings_fn()
                 if self._exit_judge_settings_fn is not None
@@ -720,6 +721,7 @@ class LifecycleManager:
                 if decision is not None:
                     self._last_exit_decision[ticket] = decision
                 bounds = self._exit_bounds(settings)
+                floor_closed = r_now is not None and r_now < bounds.loss_floor_r
                 judged = apply_decision(
                     decision, bars_held=bars_held, r_now=r_now, bounds=bounds
                 )
@@ -824,7 +826,11 @@ class LifecycleManager:
                     prices,
                     now_ms=now_ms,
                     actor="loop",
-                    close_reason="exit-judge" if judge_closed else "time-stop",
+                    close_reason=(
+                        ("loss-floor" if floor_closed else "exit-judge")
+                        if judge_closed
+                        else "time-stop"
+                    ),
                     legs=open_map,
                 )
                 time_closed.extend(closed)
@@ -1587,24 +1593,36 @@ class LifecycleManager:
         from_ms: int,
         to_ms: int,
     ) -> tuple[float, float]:
-        """Return ``(mfe, mae)`` in USD over the entry→exit M15 bar window.
+        """Return ``(mfe, mae)`` in USD over bars overlapping ``[entry, exit]``.
 
-        Mirrors the backtest (``backtest/runner.py``): for a long
-        ``mfe = max(highs) − entry`` and ``mae = entry − min(lows)``, short
-        mirrored, times ``notional = lots * contract_size``. Without a bar
-        reader, a failed read, or an unresolvable contract size the pair is
+        The window is the M15 bars whose span ``[open, open + M15)`` overlaps
+        the live entry→exit span, ``from_ms`` floored to its M15 boundary; a
+        trade exiting exactly on a boundary does not count the next bar. The
+        backtest (``backtest/runner.py``) starts one M15 bar earlier — at its
+        signal bar's OPEN — so for the same geometry live MAE/MFE sit slightly
+        lower. For a long ``mfe = max(highs) − entry`` and
+        ``mae = entry − min(lows)``, short mirrored, times
+        ``notional = lots * contract_size``. Without a bar reader, a failed
+        read, an inverted window, or an unresolvable contract size the pair is
         ``(0.0, 0.0)`` — the close path never raises.
         """
         if self._bars_fn is None or self._contract_size is None:
             return 0.0, 0.0
+        if to_ms < from_ms:
+            return 0.0, 0.0
+        start_ms = (from_ms // M15_MS) * M15_MS
         try:
-            bars = await self._bars_fn(symbol, from_ms, to_ms)
+            bars = await self._bars_fn(symbol, start_ms, to_ms)
         except Exception:
             logger.warning(
                 "MAE/MFE bar read failed; recording 0.0",
                 extra=log_extra(ticket=ticket),
             )
             return 0.0, 0.0
+        last_ms = max(to_ms - 1, from_ms)
+        bars = [
+            bar for bar in bars if bar.time * 1000 + M15_MS > from_ms and bar.time * 1000 <= last_ms
+        ]
         if not bars:
             return 0.0, 0.0
         notional = lots * self._contract_size

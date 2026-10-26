@@ -69,7 +69,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Literal, Protocol, TypeGuard
 from uuid import uuid4
@@ -669,6 +669,7 @@ class LiveScheduler:
         broadcaster: EventPublisher | None = None,
         parity_tracker: ParityTracker | None = None,
         stored_bars_fn: Callable[[Timeframe], Sequence[Bar]] | None = None,
+        bars_sink_fn: Callable[[Timeframe, Sequence[Bar]], Awaitable[None]] | None = None,
         on_parity_mismatch: Callable[[ParityResult], Awaitable[None]] | None = None,
         method_fn: Callable[[], str] | None = None,
         risk_config_fn: Callable[[], Any] | None = None,
@@ -704,9 +705,9 @@ class LiveScheduler:
         else:
             self._parity = ParityTracker(halt_after=self._config.parity_halt_after)
         self._stored_bars_fn = stored_bars_fn
+        self._bars_sink_fn = bars_sink_fn
         self._on_parity_mismatch = on_parity_mismatch
         self._method_fn = method_fn if method_fn is not None else (lambda: DEFAULT_STRATEGY_METHOD)
-        self._risk_config_fn = risk_config_fn
         self._risk_config_fn = risk_config_fn
         self._forecast_fn = forecast_fn
         self._forecast_threshold_pct = forecast_threshold_pct
@@ -790,6 +791,26 @@ class LiveScheduler:
         except Exception:
             logger.warning("Risk-config resolve failed; using strategy defaults", exc_info=True)
             return None
+
+    def _resolve_strategy_params(self) -> StrategyParams:
+        """Return ``_params`` with the detector switches from the live ``RiskConfig``.
+
+        Resolved once per scan so an operator save applies to the next setup
+        without a restart. Never raises: a resolver fault falls back to the
+        base ``StrategyParams``.
+        """
+        risk = self._resolve_risk_config()
+        if risk is None:
+            return self._params
+        try:
+            return replace(
+                self._params,
+                allow_longs=bool(risk.allowLongs),
+                counter_trend_enabled=bool(risk.counterTrendEnabled),
+            )
+        except Exception:
+            logger.warning("Strategy-param resolve failed; using strategy defaults", exc_info=True)
+            return self._params
 
     def status(self) -> LoopStatus:
         """Return the status-payload snapshot (skip counts included)."""
@@ -892,12 +913,31 @@ class LiveScheduler:
             except BrokerError as exc:
                 _note(exc)  # unknown taxonomy faults also backoff-and-continue
                 continue
+            prior_anchor = self._bars.last_closed_time(timeframe)
             outcome = self._bars.update(timeframe, polled)
             window = self._windows[timeframe]
             window.extend(outcome.newly_closed)
             del window[: max(0, len(window) - self._config.window_bars)]
             if timeframe == "M15":
                 m15_newly = outcome.newly_closed
+            # A gap cycle promotes nothing but advances ``last_closed_time``
+            # past the hole, so this closed prefix is the only chance to
+            # persist those bars — otherwise the hole is permanent. The status
+            # stays "gap" on the duplicate polls that follow, so only the poll
+            # that moved the anchor re-sends the prefix.
+            gapped = outcome.status == "gap" and outcome.last_closed_time != prior_anchor
+            sink_bars = outcome.closed if gapped else outcome.newly_closed
+            if sink_bars and self._bars_sink_fn is not None:
+                try:
+                    await self._bars_sink_fn(timeframe, sink_bars)
+                except Exception as exc:
+                    # Persistence is a side effect of the poll: a fault must
+                    # never crash the cycle or block trading.
+                    notes.append(f"persist: {timeframe} sink failed at cycle {cycle}: {exc}")
+                    logger.warning(
+                        "Bar sink failed",
+                        extra=log_extra(cycle=cycle, timeframe=timeframe, error=str(exc)),
+                    )
             if outcome.status == "gap":
                 notes.append(f"gap: {timeframe} closed-bar gap at cycle {cycle}")
 
@@ -1094,12 +1134,13 @@ class LiveScheduler:
         h4_window = list(self._windows["H4"])
         h1_window = list(self._windows["H1"])
         m15_window = list(self._windows["M15"])
+        params = self._resolve_strategy_params()
         try:
             result = self._detector(
                 h4_window,
                 h1_window,
                 m15_window,
-                self._params,
+                params,
                 m15_forming=False,
                 event_windows=tuple(
                     (int(w.start.timestamp()), int(w.end.timestamp())) for w in blocked_windows
@@ -1117,7 +1158,7 @@ class LiveScheduler:
                 reason="detector-failed",
                 detail=f"detector raised: {exc}",
             )
-        self._scan_context.update({"bias": result.bias, "atr": result.atr})
+        self._scan_context.update({"bias": result.bias, "atr": result.atr, "rsi": result.rsi})
         if result.setup is None:
             return await self._record(
                 cycle=cycle,
@@ -1137,6 +1178,7 @@ class LiveScheduler:
                 "direction": setup.direction,
                 "trigger_price": setup.trigger_price,
                 "atr": setup.atr_at_trigger,
+                "touchedLevel": setup.touched_level,
                 "session": session_for_timestamp(trigger_ms),
             }
         )
@@ -1191,6 +1233,7 @@ class LiveScheduler:
                 setup=setup,
                 m15_window=m15_window,
                 method=method,
+                params=params,
             )
         if method == "forecaster_only":
             return await self._scan_forecaster_only(
@@ -1202,6 +1245,7 @@ class LiveScheduler:
                 h1_window=h1_window,
                 m15_window=m15_window,
                 method=method,
+                params=params,
             )
 
         bias: Literal["bullish", "bearish"] = (
@@ -1404,6 +1448,7 @@ class LiveScheduler:
         setup: Setup,
         m15_window: Sequence[Bar],
         method: str,
+        params: StrategyParams,
     ) -> DecisionRecord:
         """``detector_only`` path: the detector setup IS the trade, no LLMs.
 
@@ -1418,7 +1463,7 @@ class LiveScheduler:
             setup_id=setup_id,
             run_id=run_id,
             setup=setup,
-            params=self._params,
+            params=params,
             session=self._config.session,
             method=method,
             risk_config=self._resolve_risk_config(),
@@ -1479,6 +1524,7 @@ class LiveScheduler:
         h1_window: Sequence[Bar],
         m15_window: Sequence[Bar],
         method: str,
+        params: StrategyParams,
     ) -> DecisionRecord:
         """``forecaster_only`` path: TimesFM terminal path vs a fixed threshold.
 
@@ -1500,7 +1546,7 @@ class LiveScheduler:
                 detail="no forecast_fn wired for forecaster_only",
             )
         try:
-            forecast = await self._forecast_fn(h4_window, h1_window, m15_window, self._params)
+            forecast = await self._forecast_fn(h4_window, h1_window, m15_window, params)
         except Exception as exc:  # fail-closed: a forecast fault never trades
             logger.warning(
                 "Forecaster-only forecast failed",
@@ -1550,7 +1596,7 @@ class LiveScheduler:
             setup_id=setup_id,
             run_id=run_id,
             setup=setup,
-            params=self._params,
+            params=params,
             session=self._config.session,
             method=method,
             risk_config=self._resolve_risk_config(),

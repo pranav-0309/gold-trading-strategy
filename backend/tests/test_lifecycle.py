@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Literal
 
 import pytest
@@ -148,6 +149,10 @@ def _bars(*, high: float, low: float, from_ms: int, to_ms: int) -> list[Bar]:
         Bar(time=from_ms // 1000, open=ENTRY, high=high, low=low, close=ENTRY, volume=1),
         Bar(time=to_ms // 1000, open=ENTRY, high=high, low=low, close=ENTRY, volume=1),
     ]
+
+
+def _m15_bar(time_ms: int, *, high: float, low: float) -> Bar:
+    return Bar(time=time_ms // 1000, open=ENTRY, high=high, low=low, close=ENTRY, volume=1)
 
 
 def _manager_with_bars(
@@ -790,6 +795,124 @@ async def test_deal_close_with_bars_records_mfe_mae_and_r_multiple() -> None:
     assert leg["rMultiple"] == 2.0
 
 
+async def test_one_bar_trade_restores_the_entry_bar_excursions() -> None:
+    """Regression: a trade inside one M15 bar used to read zero bars."""
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    entry_ms = NOW + 2_000  # two seconds into the NOW bar
+    exit_ms = NOW + 60_000  # still inside that same bar
+    await store.record_open(
+        "301",
+        symbol=GOLD,
+        direction="long",
+        lots=1.0,
+        entry=ENTRY,
+        sl=LONG_SL,
+        tp=LONG_TP,
+        opened_at_ms=entry_ms,
+        session="london",
+    )
+    broker.open_positions = []
+    broker.deals = [_deal(301, price=ENTRY + 6.0, profit=600.0, time_ms=exit_ms)]
+
+    series = [
+        _m15_bar(NOW - M15_MS, high=ENTRY + 50.0, low=ENTRY - 50.0),
+        _m15_bar(NOW, high=ENTRY + 5.0, low=ENTRY - 2.0),
+        _m15_bar(NOW + M15_MS, high=ENTRY + 99.0, low=ENTRY - 99.0),
+    ]
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        start, end = from_ms // 1000, to_ms // 1000
+        return [bar for bar in series if start <= bar.time <= end]
+
+    manager = _manager_with_bars(store, broker, bars_fn)
+
+    await manager.run_cycle(prices=_prices(ENTRY + 6.0), now_ms=exit_ms, now_utc=_wednesday_noon())
+
+    leg = await store.get_by_ticket("301")
+    assert leg is not None
+    # Only the NOW bar overlaps [entry, exit]: mfe = 5 * 100, mae = 2 * 100.
+    assert leg["mfe"] == 500.0
+    assert leg["mae"] == 200.0
+
+
+async def test_multi_bar_trade_excludes_bars_starting_after_exit() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    entry_ms = NOW + 2_000
+    exit_ms = NOW + M15_MS + 60_000  # one minute into the second bar
+    await store.record_open(
+        "302",
+        symbol=GOLD,
+        direction="long",
+        lots=1.0,
+        entry=ENTRY,
+        sl=LONG_SL,
+        tp=LONG_TP,
+        opened_at_ms=entry_ms,
+        session="london",
+    )
+    broker.open_positions = []
+    broker.deals = [_deal(302, price=ENTRY + 6.0, profit=600.0, time_ms=exit_ms)]
+
+    series = [
+        _m15_bar(NOW, high=ENTRY + 5.0, low=ENTRY - 2.0),
+        _m15_bar(NOW + M15_MS, high=ENTRY + 9.0, low=ENTRY - 6.0),
+        _m15_bar(NOW + 2 * M15_MS, high=ENTRY + 99.0, low=ENTRY - 99.0),
+    ]
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return list(series)
+
+    manager = _manager_with_bars(store, broker, bars_fn)
+
+    await manager.run_cycle(prices=_prices(ENTRY + 6.0), now_ms=exit_ms, now_utc=_wednesday_noon())
+
+    leg = await store.get_by_ticket("302")
+    assert leg is not None
+    # Two overlapping bars only: mfe = 9 * 100, mae = 6 * 100 (the bar at
+    # NOW + 2 * M15 opens after the exit and must not count).
+    assert leg["mfe"] == 900.0
+    assert leg["mae"] == 600.0
+
+
+async def test_excursion_excludes_the_bar_starting_on_the_exit_boundary() -> None:
+    """An exit exactly on an M15 boundary must not pull in the next bar."""
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    entry_ms = NOW + 2_000
+    exit_ms = NOW + M15_MS  # exactly the second bar's open
+    await store.record_open(
+        "303",
+        symbol=GOLD,
+        direction="long",
+        lots=1.0,
+        entry=ENTRY,
+        sl=LONG_SL,
+        tp=LONG_TP,
+        opened_at_ms=entry_ms,
+        session="london",
+    )
+    broker.open_positions = []
+    broker.deals = [_deal(303, price=ENTRY + 6.0, profit=600.0, time_ms=exit_ms)]
+
+    series = [
+        _m15_bar(NOW, high=ENTRY + 5.0, low=ENTRY - 2.0),
+        _m15_bar(NOW + M15_MS, high=ENTRY + 9.0, low=ENTRY - 6.0),
+        _m15_bar(NOW + 2 * M15_MS, high=ENTRY + 99.0, low=ENTRY - 99.0),
+    ]
+
+    async def bars_fn(symbol: str, from_ms: int, to_ms: int) -> list[Bar]:
+        return list(series)
+
+    manager = _manager_with_bars(store, broker, bars_fn)
+
+    await manager.run_cycle(prices=_prices(ENTRY + 6.0), now_ms=exit_ms, now_utc=_wednesday_noon())
+
+    leg = await store.get_by_ticket("303")
+    assert leg is not None
+    # The bar opening at the exit boundary is not part of the trade.
+    assert leg["mfe"] == 500.0
+    assert leg["mae"] == 200.0
+
+
 async def test_flatten_with_bars_records_mfe_mae_and_r_multiple() -> None:
     store, broker = InMemoryTradeStore(), FakeBroker()
     await _seed_open(store, "201")
@@ -1387,3 +1510,86 @@ async def test_time_stop_empty_bar_window_falls_back_once(
         assert await manager._time_stop_due(leg, NOW) is True
         assert await manager._time_stop_due(leg, NOW) is True
     assert caplog.text.count("Time-stop bar window empty") == 1
+
+
+# ---------------------------------------------------------------------------
+# Exit judge: a model-free loss-floor close is not Jev's call
+# ---------------------------------------------------------------------------
+
+
+class _NoneJudge:
+    """ExitJudge double: gateway down, so every call returns no decision."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def decide(self, state: object) -> None:
+        self.calls += 1
+        return None
+
+
+async def _open_judge_position(store: InMemoryTradeStore, broker: FakeBroker) -> None:
+    """Two closed M15 bars at NOW: inside the judge window, before the base stop."""
+    await store.record_open(
+        "101",
+        symbol=GOLD,
+        direction="long",
+        lots=1.0,
+        entry=ENTRY,
+        sl=LONG_SL,
+        tp=LONG_TP,
+        opened_at_ms=NOW - 2 * M15_MS,
+        session="london",
+        setup_id="setup-1",
+    )
+    broker.open_positions = [_position(101)]
+
+
+def _judge_manager(
+    store: InMemoryTradeStore, broker: FakeBroker, judge: _NoneJudge, *, mode: str
+) -> LifecycleManager:
+    return LifecycleManager(
+        store,
+        broker,
+        config=LifecycleConfig(trailing_enabled=False, time_stop_bars=16),
+        exit_judge=judge,
+        exit_judge_settings_fn=lambda: SimpleNamespace(exitJudgeMode=mode),
+    )
+
+
+async def test_live_judge_none_below_loss_floor_closes_as_loss_floor() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _open_judge_position(store, broker)
+    judge = _NoneJudge()
+    manager = _judge_manager(store, broker, judge, mode="live")
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY - 1.8),  # -0.6R, under the -0.5R floor
+        now_ms=NOW,
+        now_utc=_wednesday_noon(),
+    )
+
+    assert judge.calls == 1
+    assert result.time_closed == ("101",)
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["closeReason"] == "loss-floor"
+
+
+async def test_shadow_judge_none_below_loss_floor_does_not_close() -> None:
+    store, broker = InMemoryTradeStore(), FakeBroker()
+    await _open_judge_position(store, broker)
+    judge = _NoneJudge()
+    manager = _judge_manager(store, broker, judge, mode="shadow")
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY - 1.8),
+        now_ms=NOW,
+        now_utc=_wednesday_noon(),
+    )
+
+    assert judge.calls == 1
+    assert result.time_closed == ()
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["status"] == "open"

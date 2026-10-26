@@ -53,4 +53,27 @@ def find_missing_intervals(
     return missing
 
 
-__all__ = ["find_missing_intervals"]
+def find_overlaps(
+    existing_times_sorted: list[int],
+    tf_seconds: int,
+) -> list[tuple[int, int]]:
+    """Return consecutive ``(prev, next)`` pairs spaced closer than one timeframe.
+
+    This is the mirror of the hole rule in :func:`find_missing_intervals`: two
+    producers writing one timeframe on different grid anchors interleave bars,
+    so a spacing below ``tf_seconds`` is an overlap signal, not a broker gap.
+    A clean single-writer grid yields ``[]``. A zero diff is skipped: duplicate
+    timestamps cannot occur today (``ticks_ohlc`` has a unique ``(symbol,
+    timeframe, time)`` index), so a repeat is not a second grid.
+    """
+    if tf_seconds <= 0:
+        raise ValueError(f"tf_seconds must be > 0, got {tf_seconds}")
+    times = sorted(existing_times_sorted)
+    return [
+        (prev, nxt)
+        for prev, nxt in zip(times, times[1:], strict=False)
+        if 0 < nxt - prev < tf_seconds
+    ]
+
+
+__all__ = ["find_missing_intervals", "find_overlaps"]

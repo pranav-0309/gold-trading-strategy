@@ -44,6 +44,8 @@ class PollOutcome:
     forming: Bar | None
     status: PollStatus
     last_closed_time: int | None
+    #: Every closed bar in the poll (the poll minus the forming bar).
+    closed: tuple[Bar, ...] = ()
 
 
 @dataclass(slots=True)
@@ -86,7 +88,8 @@ def update_poll_state(state: TimeframePollState, polled: Sequence[Bar]) -> PollO
     treating them as one would starve the window until it refilled bar by bar.
     """
     if not polled:
-        return PollOutcome(state.timeframe, (), None, state.status, state.last_closed_time)
+        return PollOutcome(state.timeframe, (), None, state.status, state.last_closed_time, ())
+
     chain = _deduped_chain(polled)
     forming = chain[-1]
     closed = chain[:-1]
@@ -99,8 +102,15 @@ def update_poll_state(state: TimeframePollState, polled: Sequence[Bar]) -> PollO
         if closed:
             state.status = "synced"
             state.last_closed_time = closed[-1].time
-            return PollOutcome(state.timeframe, tuple(closed), forming, "synced", closed[-1].time)
-        return PollOutcome(state.timeframe, (), forming, state.status, None)
+            return PollOutcome(
+                state.timeframe,
+                tuple(closed),
+                forming,
+                "synced",
+                closed[-1].time,
+                tuple(closed),
+            )
+        return PollOutcome(state.timeframe, (), forming, state.status, None, ())
     step = timeframe_seconds(state.timeframe)
     observed = {bar.time for bar in chain}
     start = anchor + step
@@ -113,17 +123,21 @@ def update_poll_state(state: TimeframePollState, polled: Sequence[Bar]) -> PollO
         slot += step
     if not any(bar.time > anchor for bar in closed):
         # Duplicate or stale poll: nothing new to promote, keep status.
-        return PollOutcome(state.timeframe, (), forming, state.status, anchor)
+        return PollOutcome(state.timeframe, (), forming, state.status, anchor, tuple(closed))
     if missing:
         # Skipped slot: pause this timeframe for one cycle, advance past the hole.
         state.status = "gap"
         state.last_closed_time = closed[-1].time if closed else anchor
-        return PollOutcome(state.timeframe, (), forming, "gap", state.last_closed_time)
+        return PollOutcome(
+            state.timeframe, (), forming, "gap", state.last_closed_time, tuple(closed)
+        )
     newly = tuple(bar for bar in closed if bar.time > anchor)
     state.status = "synced"
     if newly:
         state.last_closed_time = newly[-1].time
-    return PollOutcome(state.timeframe, newly, forming, "synced", state.last_closed_time)
+    return PollOutcome(
+        state.timeframe, newly, forming, "synced", state.last_closed_time, tuple(closed)
+    )
 
 
 class BarTracker:
