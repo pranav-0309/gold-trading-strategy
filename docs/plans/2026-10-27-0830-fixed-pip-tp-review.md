@@ -1,10 +1,9 @@
 # Plan — Session transition: 08:30 broker entry, live Jev direction judge, fixed-pip target
 
 **Date:** 2026-10-27
-**Status:** §9.1–§9.4 implemented 2026-10-27 (config fields, pip geometry, live entry judge, judge
-attribution, ST legs excluded from the exit judge, broker-clock boot check, partial-close
-reconcile, forward-test report, reproducible study); §9.5 (live config write + restart) pending.
-Live from trade 1 (demo account), no shadow phase.
+**Status:** §9.1–§9.5 done 2026-10-27. Code shipped and the live demo config applied through the
+audited `ConfigService` (08:30 / 09:15 / TP 872 / SL 300 / judge live, `minBodyAtr 0.0`). Live from
+trade 1 (demo account), no shadow phase.
 **Scope:** one `session_transition` entry per day at 08:30 broker (05:30 UTC) on `XAUUSD-VIP`; demo account.
 **Related:** [`2026-10-25-session-transition-0630.md`](2026-10-25-session-transition-0630.md),
 [`docs/agent/strategy.md`](../agent/strategy.md),
@@ -343,6 +342,8 @@ judge decided.
 ## 8. Forward test protocol
 
 - **Pre-register** §6.1 before the first live entry; record the date in this file when done.
+  **Pre-registered and applied 2026-10-27 18:35 UTC**, before any live ST entry (the two existing
+  `setup_decisions` rows are skips from the retired 05:30 config; `trades` holds no ST row).
 - **Sample:** 30 trades minimum before any judgement (≈14 weeks at ~2.2/week). A week or ten trades
   says nothing — that is what the 60/120/381 checkpoints are for.
 - **Continue if:** full-target rate ≥ 30% at 120 trades, mean net pips > 0, and no trade exceeds
@@ -432,7 +433,7 @@ which is §4.3's `300 fixed` row exactly, year split included (−74 / −9 pips
 variant of the same command measures 19.8% / −20 pips on n=222 — the filter, not a code path; the
 shipped config is `minBodyAtr = 0.0`.
 
-### 9.5 Live config write (one Mongo update) and restart
+### 9.5 Live config write (one Mongo update) and restart — **done 2026-10-27 18:35 UTC**
 
 ```js
 // config/_id = "risk"
@@ -452,6 +453,12 @@ sessionTransition = {
 **Restart the backend after the write** — scheduler cutoffs and lifecycle trailing resolve once at
 wiring, so a hot config edit does not move the 09:15 exit.
 
+**As built:** applied with `backend/scripts/apply_st_0830_config.py` (dry-run by default, writes
+through the audited `ConfigService`, refuses while `trailingStopEnabled` is true, idempotent). The
+write is in `config_versions` with the reason recorded above; the backend was reloaded afterwards
+and `/api/risk-config` serves exactly this block with the loop `running` and no open legs. The
+remaining `slAtrMultiple: 0.75` is inert while `slPips` is set — it is left at the operator's value.
+
 ---
 
 ## 10. Open items
@@ -462,9 +469,10 @@ wiring, so a hot config edit does not move the 09:15 exit.
 - **Calendar gate:** 08:30–09:15 may fall inside the red-news blackout on CPI/NFP/FOMC days. If it
   does, the judge never fires on exactly the days that matter most. Recommendation: block (current
   behaviour, evidence-supported) and log the blocked day so the sample says what it excludes.
-- **Slot conflict:** ST and the core strategy can both want a position at 08:30. `maxPositionsPerSymbol`
-  decides; confirm the live value before wiring, or a risk gate will silently drop the judge's trade
-  and the log will look like `NO_TRADE`.
+- **Slot conflict:** ST and the core strategy can both want a position at 08:30.
+  `maxPositionsPerSymbol` decides — **resolved 2026-10-27: it is `null`, no cap**, so no risk gate
+  silently drops the judge's trade. If that ever changes, re-check: a dropped trade looks like
+  `NO_TRADE` in the log.
 - **Pip definition:** "1 pip = $0.01" is VT's quoting convention, not a market standard. All figures
   here are in that unit: 872 pips = $8.72/oz, i.e. $8.72 per 0.01 lot. Small in dollars however large
   it looks in pips.
@@ -494,10 +502,11 @@ the `[4]` table splits by year. The walk-forward direction model, the OCO bracke
 numbers came from read-only probes over the same M5/M15 store and are **still not in `scripts/`** —
 treat only those three as re-derivable by re-deriving, not by trusting a file.
 
-Live state on 2026-10-27, read from Mongo `config/_id="risk"`: `sessionTransition =
-{05:30, 06:45, 0.4, 0.75, TP 2.0, notifySkips true}`, `trailingStopEnabled=false`,
-`exitJudgeMode=live`, `exitJudgeModel=typesafe-ai/jev-1.14.0`, `exitJudgeLossFloorR=-1.0`,
-`riskPerTradePct=0.5`. **None of §6.1 is applied yet.**
+Live state on 2026-10-27 18:35 UTC, read back from Mongo `config/_id="risk"` after the write:
+`sessionTransition = {08:30, 09:15, 0.0, TP 872, SL 300, takeProfitR null, entryJudgeMode live,
+notifySkips true}`, `trailingStopEnabled=false`, `exitJudgeMode=live`,
+`exitJudgeModel=typesafe-ai/jev-1.14.0`, `exitJudgeLossFloorR=-1.0`, `riskPerTradePct=0.5`,
+`maxPositionsPerSymbol=null` (no cap). The 09.5 write is audited in `config_versions`.
 
 ### 11.1 Superseded decisions (do not re-apply)
 
