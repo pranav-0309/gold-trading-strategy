@@ -1,10 +1,10 @@
 # Plan — Session transition: 08:30 broker entry, live Jev direction judge, fixed-pip target
 
 **Date:** 2026-10-27
-**Status:** §9.1–§9.3 implemented 2026-10-27 (config fields, pip geometry, live entry judge, judge
+**Status:** §9.1–§9.4 implemented 2026-10-27 (config fields, pip geometry, live entry judge, judge
 attribution, ST legs excluded from the exit judge, broker-clock boot check, partial-close
-reconcile, forward-test report); §9.4–§9.5 pending. Live from trade 1 (demo account), no shadow
-phase.
+reconcile, forward-test report, reproducible study); §9.5 (live config write + restart) pending.
+Live from trade 1 (demo account), no shadow phase.
 **Scope:** one `session_transition` entry per day at 08:30 broker (05:30 UTC) on `XAUUSD-VIP`; demo account.
 **Related:** [`2026-10-25-session-transition-0630.md`](2026-10-25-session-transition-0630.md),
 [`docs/agent/strategy.md`](../agent/strategy.md),
@@ -73,7 +73,9 @@ track record.
 ## 4. What the data says
 
 In-sample 2025-04-23 → 2026-10-27, `XAUUSD-VIP` M5/M15 from the local store, repo cost model
-(`spread 0.30` + `slippage 0.08/side` + commission = **48 pips round trip**, 1 pip = $0.01).
+(`app/backtest/costs.py` defaults: spread $0.275 + slippage $0.10/side + no measured commission =
+**$0.475 ≈ 48 pips** round trip; 1 pip = $0.01). Earlier drafts of this line wrote "spread 0.30 +
+0.08/side + commission", which summed to 0.46 — the figures below use the code, not that prose.
 
 ### 4.1 The 872-pip average move (the number this plan is built on)
 
@@ -409,11 +411,26 @@ the reader's own break-even.
 Note: the exit-judge exclusion that would otherwise give ST legs a fourth exit was shipped in
 §9.1, not here.
 
-### 9.4 Keep the study honest
+### 9.4 Keep the study honest — **done 2026-10-27**
 
 | File | What it needs |
 |---|---|
 | `backend/scripts/session_transition_study.py` | add `--entry 08:30 --exit 09:15` to the documented examples, and a **pip-based TP mode** (today it only supports `--rr`) so §4.3 reproduces from a clean checkout instead of a throwaway script |
+
+**As built:** `--sl-pips` / `--tp-pips` (mutually exclusive with `--sl` / `--rr`, 1 pip = $0.01),
+the simulation now carries price distances and reports the full-target and any-profit rates, and a
+`[0]` block summarises the shipped structure against its own 29.7% break-even. Reproduced
+2026-10-27:
+
+```
+--entry 08:30 --exit 09:15 --sl-pips 300 --tp-pips 872 --min-body 0 --to 2026-10-27
+[0] TP 872 / SL 300 / exit 09:15 | min_body=0
+    n=388  full-TP=17.0% (break-even 29.7% at 48 pips cost)  any-profit=32.7%  mean=-39 pips (-0.129R)
+```
+
+which is §4.3's `300 fixed` row exactly, year split included (−74 / −9 pips). The `--min-body 0.4`
+variant of the same command measures 19.8% / −20 pips on n=222 — the filter, not a code path; the
+shipped config is `minBodyAtr = 0.0`.
 
 ### 9.5 Live config write (one Mongo update) and restart
 
@@ -461,18 +478,21 @@ wiring, so a hot config edit does not move the 09:15 exit.
 From `backend/`:
 
 ```powershell
-# the structure this plan uses (08:30 anchor, 09:15 exit)
-uv run python scripts/session_transition_study.py --entry 08:30 --exit 09:15 --min-body 0.4 --to 2026-10-27
-# the retired 05:30 / 07:45 variant, for the carried-over evidence in §4.7
+# the structure this plan uses (08:30 anchor, 09:15 exit) — §4.3's 300-pip stop row
+uv run python scripts/session_transition_study.py --entry 08:30 --exit 09:15 --sl-pips 300 --tp-pips 872 --min-body 0 --to 2026-10-27
+# the shipped live config, including the body filter that is set to 0.0 live
+uv run python scripts/session_transition_study.py --entry 08:30 --exit 09:15 --sl-pips 300 --tp-pips 872 --min-body 0.4 --to 2026-10-27
+# the retired 05:30 / 07:45 variant, for the carried-over evidence with an ATR stop and 2R target
 uv run python scripts/session_transition_study.py --entry 05:30 --exit 07:45 --min-body 0.4 --to 2026-10-27
 # the original 06:30 anchor used by the 2026-10-25 design
 uv run python scripts/session_transition_study.py --entry 06:30 --exit 07:45 --min-body 0.4 --to 2026-10-27
 ```
 
-The 872-pip tables, the walk-forward direction model, the bracket and the SL-lock numbers came from
-read-only probes over the same M5/M15 store (no MT5, no network) and are **not yet in `scripts/`** —
-item §9.4. Until they are, treat them as reproducible only by re-deriving from the store, not by
-trusting a file.
+The 872-pip tables reproduce from the script (§9.4, done): the `[0]` block prints n, the
+full-target rate against the break-even, the any-profit rate and the mean in both pips and R, and
+the `[4]` table splits by year. The walk-forward direction model, the OCO bracket and the SL-lock
+numbers came from read-only probes over the same M5/M15 store and are **still not in `scripts/`** —
+treat only those three as re-derivable by re-deriving, not by trusting a file.
 
 Live state on 2026-10-27, read from Mongo `config/_id="risk"`: `sessionTransition =
 {05:30, 06:45, 0.4, 0.75, TP 2.0, notifySkips true}`, `trailingStopEnabled=false`,

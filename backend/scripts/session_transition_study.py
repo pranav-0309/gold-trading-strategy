@@ -7,14 +7,24 @@ Mongo only: no MT5, no Backtrader, no network. Reproduces §3/§12 of
   06:30 broker, i.e. 03:30 UTC on a UTC+3 broker clock);
 - body = ``close(second bar) - open(first bar)``; direction = ``sign(body)``;
   skipped when ``|body| < min_body * ATR(14, M15)``;
-- entry = close of the second bar; stop = ``sl * ATR``; optional TP at ``rr`` R;
+- entry = close of the second bar; stop = ``sl * ATR`` or ``sl_pips`` (1 pip =
+  $0.01); optional TP at ``rr`` R or ``tp_pips``;
 - hard time exit at the configured broker HH:MM (market, last bar's close);
-- net R uses the repo cost model (``CostConfig`` defaults);
+- net R uses the repo cost model (``CostConfig`` defaults), plus mean net pips
+  when the stop is a fixed pip distance;
 - intrabar stops and TPs are assumed filled exactly at their level (no gap slippage).
 
 Run from ``backend/``::
 
-    uv run python scripts/session_transition_study.py --from 2025-04-23 --to 2026-10-23
+    # the structure shipped by the 2026-10-27 plan: TP 872 / stop 300 / exit 09:15,
+    # body filter OFF (minBodyAtr = 0.0) -- this is §4.3's 300-pip row:
+    # n=388, 17.0% full-TP, -39 pips/trade
+    uv run python scripts/session_transition_study.py --entry 08:30 --exit 09:15 \
+        --sl-pips 300 --tp-pips 872 --min-body 0 --to 2026-10-27
+    # the legacy 0.4 body filter on the same structure gives n=222, 19.8%, -20 pips
+    uv run python scripts/session_transition_study.py --entry 08:30 --exit 09:15 \
+        --sl-pips 300 --tp-pips 872 --min-body 0.4 --to 2026-10-27
+    # the original ATR-stop / R-target modes still work unchanged
     uv run python scripts/session_transition_study.py --min-body 0.3 --sl 1.0 --rr 2
 """
 
@@ -37,7 +47,7 @@ from app.backtest.costs import CostConfig, round_trip_price_cost
 from app.broker.base import Bar
 from app.db.client import close_db, connect_db, get_database
 from app.db.repositories import OhlcRepository
-from app.session_transition.strategy import minutes_of_day
+from app.session_transition.strategy import PIP_PRICE, minutes_of_day
 from app.settings import get_settings
 from app.strategy.indicators import atr as wilder_atr
 
@@ -66,12 +76,20 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--entry", default="06:30", help="Signal-window start, broker HH:MM.")
     parser.add_argument("--exit", default="07:45", help="Time exit, broker HH:MM.")
     parser.add_argument("--min-body", dest="min_body", type=float, default=0.4, help="x ATR.")
-    parser.add_argument("--sl", type=float, default=0.75, help="Stop distance in ATR.")
-    parser.add_argument(
+    stop = parser.add_mutually_exclusive_group()
+    stop.add_argument("--sl", type=float, default=0.75, help="Stop distance in ATR.")
+    stop.add_argument(
+        "--sl-pips", dest="sl_pips", type=int, default=None, help="Stop distance in pips."
+    )
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument(
         "--rr",
         type=float,
         default=2.0,
         help="Take profit in R for the TP variant; 0 = no TP.",
+    )
+    target.add_argument(
+        "--tp-pips", dest="tp_pips", type=int, default=None, help="Take profit in pips."
     )
     return parser.parse_args()
 
@@ -115,15 +133,19 @@ def _simulate_trade(
     *,
     entry: float,
     sl_dist: float,
+    tp_dist: float | None,
     direction: str,
-    rr: float,
     entry_epoch: int,
     exit_epoch: int,
-) -> float | None:
-    """Walk the M5 bars to the exit and return the net R (SL first on ties)."""
+) -> tuple[float, bool] | None:
+    """Walk the M5 bars to the exit; return ``(net R, full target hit)``.
+
+    SL first on ties; the time exit returns the last close with ``hit_tp=False``.
+    ``tp_dist=None`` means no target.
+    """
     sign = 1.0 if direction == "long" else -1.0
     sl = entry - sign * sl_dist
-    tp = entry + sign * rr * sl_dist if rr > 0 else None
+    tp = entry + sign * tp_dist if tp_dist is not None else None
     last_close: float | None = None
     for epoch in range(entry_epoch, exit_epoch, M5_SECONDS):
         bar = m5.get(epoch)
@@ -133,12 +155,14 @@ def _simulate_trade(
         hit_sl = bar.low <= sl if direction == "long" else bar.high >= sl
         hit_tp = tp is not None and (bar.high >= tp if direction == "long" else bar.low <= tp)
         if hit_sl:  # conservative: stop wins when both are inside the same bar
-            return (sl - entry) * sign / sl_dist - COST / sl_dist
+            return (sl - entry) * sign / sl_dist - COST / sl_dist, False
         if hit_tp:
-            return rr - COST / sl_dist
+            # R from the distance, not the level: keeps the old --rr maths bit-identical
+            assert tp_dist is not None
+            return tp_dist / sl_dist - COST / sl_dist, True
     if last_close is None:
         return None
-    return ((last_close - entry) * sign - COST) / sl_dist
+    return ((last_close - entry) * sign - COST) / sl_dist, False
 
 
 def _trades(
@@ -150,10 +174,12 @@ def _trades(
     min_body: float,
     sl_atr: float,
     rr: float,
+    sl_pips: int | None = None,
+    tp_pips: int | None = None,
     reverse: bool = False,
-) -> list[tuple[int, float]]:
-    """One net-R observation per signal day that clears the body filter."""
-    out: list[tuple[int, float]] = []
+) -> list[tuple[int, float, bool]]:
+    """One ``(epoch, net R, hit full target)`` observation per filtered signal day."""
+    out: list[tuple[int, float, bool]] = []
     for window_start, exit_epoch in pairs:
         first = m5.get(window_start)
         second = m5.get(window_start + M5_SECONDS)
@@ -172,27 +198,37 @@ def _trades(
         entry_epoch = window_start + ENTRY_DELAY_SECONDS
         if entry_epoch >= exit_epoch:
             continue
-        net_r = _simulate_trade(
+        sl_dist = sl_pips * PIP_PRICE if sl_pips is not None else sl_atr * atr_value
+        if tp_pips is not None:
+            tp_dist: float | None = tp_pips * PIP_PRICE
+        elif rr > 0:
+            tp_dist = rr * sl_dist
+        else:
+            tp_dist = None
+        result = _simulate_trade(
             m5,
             entry=entry,
-            sl_dist=sl_atr * atr_value,
+            sl_dist=sl_dist,
+            tp_dist=tp_dist,
             direction=direction,
-            rr=rr,
             entry_epoch=entry_epoch,
             exit_epoch=exit_epoch,
         )
-        if net_r is not None:
-            out.append((entry_epoch, net_r))
+        if result is not None:
+            net_r, hit_tp = result
+            out.append((entry_epoch, net_r, hit_tp))
     return out
 
 
-def _year_mean(trades: Sequence[tuple[int, float]], year: int) -> float:
-    values = [r for epoch, r in trades if datetime.fromtimestamp(epoch, UTC).year == year]
+def _year_mean(trades: Sequence[tuple[int, float, bool]], year: int) -> float:
+    values = [r for epoch, r, _ in trades if datetime.fromtimestamp(epoch, UTC).year == year]
     return statistics.fmean(values) if values else math.nan
 
 
-def _metrics(trades: Sequence[tuple[int, float]]) -> dict[str, float]:
-    rs = [r for _, r in trades]
+def _metrics(
+    trades: Sequence[tuple[int, float, bool]], sl_pips: int | None = None
+) -> dict[str, float]:
+    rs = [r for _, r, _ in trades]
     n = len(rs)
     mean = statistics.fmean(rs) if rs else math.nan
     t_stat = math.nan
@@ -209,6 +245,9 @@ def _metrics(trades: Sequence[tuple[int, float]]) -> dict[str, float]:
         "t": t_stat,
         "y2025": _year_mean(trades, 2025),
         "y2026": _year_mean(trades, 2026),
+        "full_tp": sum(1 for _, _, hit in trades if hit) / n if n else 0.0,
+        "any_profit": sum(1 for r in rs if r > 0) / n if n else 0.0,
+        "mean_pips": mean * sl_pips if sl_pips is not None else math.nan,
     }
 
 
@@ -227,10 +266,17 @@ def _t(value: float) -> str:
     return "  n/a" if math.isnan(value) else f"{value:+.2f}"
 
 
+def _pct(value: float) -> str:
+    return f"{value * 100:.1f}%"
+
+
 def _line(label: str, stats: dict[str, float]) -> str:
+    pips = "" if math.isnan(stats["mean_pips"]) else f" = {stats['mean_pips']:+.0f} pips"
     return (
-        f"{label:<34} n={int(stats['n']):>3}  mean={_r(stats['mean'])}  PF={_pf(stats['pf'])}  "
-        f"t={_t(stats['t'])}  2025 {_r(stats['y2025'])}  2026 {_r(stats['y2026'])}"
+        f"{label:<34} n={int(stats['n']):>3}  mean={_r(stats['mean'])}{pips}  "
+        f"PF={_pf(stats['pf'])}  t={_t(stats['t'])}  "
+        f"2025 {_r(stats['y2025'])}  2026 {_r(stats['y2026'])}  "
+        f"full-TP={_pct(stats['full_tp'])}  any-profit={_pct(stats['any_profit'])}"
     )
 
 
@@ -249,6 +295,17 @@ async def main_async(args: argparse.Namespace) -> int:
     if args.sl <= 0 or args.rr < 0 or args.min_body < 0:
         print("Bad argument: --sl must be > 0 and --min-body/--rr must be >= 0")
         return 1
+    if args.sl_pips is not None and args.sl_pips <= 0:
+        print(f"Bad argument: --sl-pips must be > 0, got {args.sl_pips}")
+        return 1
+    if args.tp_pips is not None and args.tp_pips <= 0:
+        print(f"Bad argument: --tp-pips must be > 0, got {args.tp_pips} (0 = no target is --rr 0)")
+        return 1
+    if args.tp_pips is not None and args.sl_pips is None:
+        print(
+            "warning: --tp-pips on an ATR-scaled stop (--sl) is the volatility bet the plan "
+            "rejects (plan 4.3: worst day -4,746 vs -348 pips); use --sl-pips for a fixed stop."
+        )
     if exit_minutes <= entry_minutes + 10:
         print(
             f"Bad argument: --exit {args.exit} must be more than 10 minutes after "
@@ -307,48 +364,96 @@ async def main_async(args: argparse.Namespace) -> int:
             f"M5 bars {len(m5)} | signal days {signal_days} | cost {COST:.3f} price/trade\n"
         )
 
-        print(f"[1] Exit timing | anchor {anchor_hhmm} UTC | unfiltered, then filtered")
-        tp_label = f"1.0/{args.rr:g}R"
-        header = (
-            f"{'exit':<7} {'0.75/0':>10} {'1.0/0':>10} {tp_label:>10}  |"
-            f"{'filt 0.75/0':>18}{'filt 0.75/2R':>18}"
-        )
-        print(header)
-        print("-" * len(header))
-        for exit_hhmm in EXIT_TABLE:
-            exit_minutes_row = minutes_of_day(exit_hhmm)
-            row_pairs = list(
-                zip(
-                    entry_ts,
-                    _day_epochs(day_from, day_to, exit_minutes_row - offset * 60),
-                    strict=True,
-                )
+        if args.sl_pips is not None and args.tp_pips is not None:
+            shipped_trades = _trades(
+                pairs,
+                m5_by_time,
+                atr_times,
+                atr_values,
+                min_body=args.min_body,
+                sl_atr=args.sl,
+                rr=args.rr,
+                sl_pips=args.sl_pips,
+                tp_pips=args.tp_pips,
             )
+            shipped = _metrics(shipped_trades, sl_pips=args.sl_pips)
+            cost_pips = COST / PIP_PRICE
+            break_even = (args.sl_pips + cost_pips) / (args.sl_pips + args.tp_pips)
+            mean_pips = (
+                "n/a" if math.isnan(shipped["mean_pips"]) else f"{shipped['mean_pips']:+.0f} pips"
+            )
+            worst_pips = (
+                f"{min(r for _, r, _ in shipped_trades) * args.sl_pips:+.0f} pips"
+                if shipped_trades
+                else "n/a"
+            )
+            print(
+                f"[0] Fixed-pip structure | TP {args.tp_pips} / SL {args.sl_pips} / "
+                f"exit {args.exit} | min_body={args.min_body:g}"
+            )
+            print(
+                f"    n={int(shipped['n'])}  full-TP={_pct(shipped['full_tp'])} "
+                f"(break-even {_pct(break_even)} at {cost_pips:.0f} pips cost)  "
+                f"any-profit={_pct(shipped['any_profit'])}  "
+                f"mean={mean_pips} ({_r(shipped['mean'])})  worst trade={worst_pips}"
+            )
+            print()
 
-            def run(sl_atr: float, rr: float, min_body: float, p=row_pairs):
-                return _metrics(
-                    _trades(
-                        p,
-                        m5_by_time,
-                        atr_times,
-                        atr_values,
-                        min_body=min_body,
-                        sl_atr=sl_atr,
-                        rr=rr,
+        # EXIT_TABLE is pinned to the retired 07:15-07:45 broker exits; with a later
+        # anchor every cell would be n/a, which reads as "no data" rather than "exit
+        # precedes the entry". Say so instead.
+        first_exit = minutes_of_day(EXIT_TABLE[0])
+        if first_exit <= entry_minutes + 10:
+            print(
+                f"[1] Exit timing | skipped: the pinned broker exits "
+                f"{', '.join(EXIT_TABLE)} are at or before the {args.entry} entry\n"
+            )
+        else:
+            print(
+                f"[1] Exit timing | anchor {anchor_hhmm} UTC | exits in BROKER time | "
+                "unfiltered, then filtered"
+            )
+            tp_label = f"1.0/{args.rr:g}R"
+            header = (
+                f"{'exit':<7} {'0.75/0':>10} {'1.0/0':>10} {tp_label:>10}  |"
+                f"{'filt 0.75/0':>18}{'filt 0.75/2R':>18}"
+            )
+            print(header)
+            print("-" * len(header))
+            for exit_hhmm in EXIT_TABLE:
+                exit_minutes_row = minutes_of_day(exit_hhmm)
+                row_pairs = list(
+                    zip(
+                        entry_ts,
+                        _day_epochs(day_from, day_to, exit_minutes_row - offset * 60),
+                        strict=True,
                     )
                 )
 
-            bare = run(0.75, 0.0, 0.0)
-            wide = run(1.0, 0.0, 0.0)
-            wide_tp = run(1.0, args.rr, 0.0)
-            filt = run(0.75, 0.0, args.min_body)
-            filt_tp = run(0.75, 2.0, args.min_body)
-            print(
-                f"{exit_hhmm:<7} {_r(bare['mean']):>10} {_r(wide['mean']):>10} "
-                f"{_r(wide_tp['mean']):>10}  |{_r(filt['mean']):>12} (n={int(filt['n'])}/"
-                f"{int(bare['n'])}){_r(filt_tp['mean']):>8} (n={int(filt_tp['n'])})"
-            )
-        print()
+                def run(sl_atr: float, rr: float, min_body: float, p=row_pairs):
+                    return _metrics(
+                        _trades(
+                            p,
+                            m5_by_time,
+                            atr_times,
+                            atr_values,
+                            min_body=min_body,
+                            sl_atr=sl_atr,
+                            rr=rr,
+                        )
+                    )
+
+                bare = run(0.75, 0.0, 0.0)
+                wide = run(1.0, 0.0, 0.0)
+                wide_tp = run(1.0, args.rr, 0.0)
+                filt = run(0.75, 0.0, args.min_body)
+                filt_tp = run(0.75, 2.0, args.min_body)
+                print(
+                    f"{exit_hhmm:<7} {_r(bare['mean']):>10} {_r(wide['mean']):>10} "
+                    f"{_r(wide_tp['mean']):>10}  |{_r(filt['mean']):>12} (n={int(filt['n'])}/"
+                    f"{int(bare['n'])}){_r(filt_tp['mean']):>8} (n={int(filt_tp['n'])})"
+                )
+            print()
 
         print(
             f"[2] Body filter | anchor {anchor_hhmm} UTC | exit {args.exit} | sl=0.75 | rr=0\n"
@@ -381,7 +486,9 @@ async def main_async(args: argparse.Namespace) -> int:
                 min_body=args.min_body,
                 sl_atr=args.sl,
                 rr=0.0,
-            )
+                sl_pips=args.sl_pips,
+            ),
+            sl_pips=args.sl_pips,
         )
         with_tp = _metrics(
             _trades(
@@ -392,11 +499,18 @@ async def main_async(args: argparse.Namespace) -> int:
                 min_body=args.min_body,
                 sl_atr=args.sl,
                 rr=args.rr,
-            )
+                sl_pips=args.sl_pips,
+                tp_pips=args.tp_pips,
+            ),
+            sl_pips=args.sl_pips,
         )
-        print(f"[3] Recommended variant | min_body={args.min_body:g} sl={args.sl:g} rr=0")
+        stop_label = (
+            f"sl={args.sl_pips} pips" if args.sl_pips is not None else f"sl={args.sl:g}xATR"
+        )
+        target_label = f"tp={args.tp_pips} pips" if args.tp_pips is not None else f"rr={args.rr:g}"
+        print(f"[3] Recommended variant | min_body={args.min_body:g} {stop_label} no target")
         print(f"    {_line(f'exit {args.exit}', recommended)}\n")
-        print(f"[4] Same variant with rr={args.rr:g}")
+        print(f"[4] Same variant with {target_label}")
         print(f"    {_line(f'exit {args.exit}', with_tp)}\n")
 
         hold_minutes = exit_minutes - entry_minutes
