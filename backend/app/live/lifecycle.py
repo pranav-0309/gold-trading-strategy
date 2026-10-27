@@ -415,8 +415,7 @@ class LifecycleConfig:
             raise ValueError(f"tp_giveback_r must be > 0 when set, got {self.tp_giveback_r}")
         if self.time_stop_hold_min_r is not None and self.time_stop_hold_min_r < 0.0:
             raise ValueError(
-                "time_stop_hold_min_r must be >= 0 when set, got "
-                f"{self.time_stop_hold_min_r}"
+                f"time_stop_hold_min_r must be >= 0 when set, got {self.time_stop_hold_min_r}"
             )
         if (self.time_stop_hold_min_r is None) != (self.time_stop_extended_bars is None):
             raise ValueError(
@@ -632,9 +631,7 @@ class LifecycleManager:
                 unknown_exits=tuple(unknown_exits),
                 kill_closed=tuple(kill_closed),
             )
-            await self._maybe_emit_positions(
-                result, broker_by_ticket, prices, equity=equity
-            )
+            await self._maybe_emit_positions(result, broker_by_ticket, prices, equity=equity)
             return result
 
         if should_flatten(now_utc, flat_time=self._flat_time()):
@@ -652,9 +649,7 @@ class LifecycleManager:
                 unknown_exits=tuple(unknown_exits),
                 weekend_closed=tuple(weekend_closed),
             )
-            await self._maybe_emit_positions(
-                result, broker_by_ticket, prices, equity=equity
-            )
+            await self._maybe_emit_positions(result, broker_by_ticket, prices, equity=equity)
             return result
 
         modified: list[str] = []
@@ -676,9 +671,7 @@ class LifecycleManager:
             judge_closed = False
             floor_closed = False
             settings = (
-                self._exit_judge_settings_fn()
-                if self._exit_judge_settings_fn is not None
-                else None
+                self._exit_judge_settings_fn() if self._exit_judge_settings_fn is not None else None
             )
             mode = getattr(settings, "exitJudgeMode", "off") if settings is not None else "off"
             max_bars = int(getattr(settings, "exitJudgeMaxBars", 32))
@@ -696,6 +689,8 @@ class LifecycleManager:
             if (
                 mode in ("shadow", "live")
                 and self._exit_judge is not None
+                # ST legs exit only at TP / SL / the strategy's own time exit.
+                and current_leg.get("method") != ST_METHOD
                 and current_price is not None
                 and bars_held is not None
                 and 0 < bars_held <= max_bars
@@ -722,9 +717,7 @@ class LifecycleManager:
                     self._last_exit_decision[ticket] = decision
                 bounds = self._exit_bounds(settings)
                 floor_closed = r_now is not None and r_now < bounds.loss_floor_r
-                judged = apply_decision(
-                    decision, bars_held=bars_held, r_now=r_now, bounds=bounds
-                )
+                judged = apply_decision(decision, bars_held=bars_held, r_now=r_now, bounds=bounds)
                 if self._judge_usage_fn is not None:
                     try:
                         await self._judge_usage_fn(
@@ -778,9 +771,7 @@ class LifecycleManager:
                         r_now=r_now,
                         action=None if decision is None else decision.action,
                         confidence=None if decision is None else decision.confidence,
-                        hold_probability=(
-                            None if decision is None else decision.hold_probability
-                        ),
+                        hold_probability=(None if decision is None else decision.hold_probability),
                         close_probability=(
                             None if decision is None else decision.close_probability
                         ),
@@ -913,9 +904,7 @@ class LifecycleManager:
                 if broker_position is not None:
                     pnl = float(broker_position.profit) + float(broker_position.swap)
                 positions.append(
-                    leg_to_contract_position(
-                        leg, current_price=current, pnl=pnl, equity=equity
-                    )
+                    leg_to_contract_position(leg, current_price=current, pnl=pnl, equity=equity)
                 )
             positions.sort(key=lambda item: str(item.get("id", "")))
             emit_position_update(self._broadcaster, positions)
@@ -927,9 +916,7 @@ class LifecycleManager:
         token = self._config.weekend_flat_time.split()
         return token[0] if token else "20:30"
 
-    async def _time_stop_bars_held(
-        self, leg: Mapping[str, Any], now_ms: int
-    ) -> int | None:
+    async def _time_stop_bars_held(self, leg: Mapping[str, Any], now_ms: int) -> int | None:
         """Return the actual closed M15 bars since ``openedAt``.
 
         Counts closed bars from the stored-bar reader instead of M15 clock
@@ -988,8 +975,7 @@ class LifecycleManager:
         actual_bars = sum(
             1
             for bar in bars
-            if bar.time * 1000 >= opened_raw
-            and bar.time * 1000 + M15_MS <= now_ms
+            if bar.time * 1000 >= opened_raw and bar.time * 1000 + M15_MS <= now_ms
         )
         self._time_stop_fallback_warned.discard(ticket)
         return actual_bars
@@ -1025,11 +1011,7 @@ class LifecycleManager:
     ) -> tuple[bool, int, float | None, bool]:
         """Return ``(close, bars_held, r_now, mark_extended)`` for P2-1."""
         base = self._config.time_stop_bars
-        bars = (
-            bars_held
-            if bars_held is not None
-            else await self._time_stop_bars_held(leg, now_ms)
-        )
+        bars = bars_held if bars_held is not None else await self._time_stop_bars_held(leg, now_ms)
         if base is None or bars is None:
             return (False, 0, None, False)
         ticket = str(leg.get("ticket", ""))
@@ -1041,18 +1023,11 @@ class LifecycleManager:
             return (False, bars, r_now, False)
         hold = self._config.time_stop_hold_min_r
         extended = self._config.time_stop_extended_bars
-        if (
-            hold is not None
-            and extended is not None
-            and r_now is not None
-            and r_now >= hold
-        ):
+        if hold is not None and extended is not None and r_now is not None and r_now >= hold:
             return (False, bars, r_now, True)
         return (True, bars, r_now, False)
 
-    async def _bars_window(
-        self, leg: Mapping[str, Any], now_ms: int
-    ) -> Sequence[Bar]:
+    async def _bars_window(self, leg: Mapping[str, Any], now_ms: int) -> Sequence[Bar]:
         """Read the leg's **closed** M15 window for the judge state; never raises."""
         opened = leg.get("openedAt")
         symbol = leg.get("symbol")
@@ -1068,9 +1043,7 @@ class LifecycleManager:
             bars = await self._bars_fn(symbol, opened, now_ms)
         except Exception:
             return ()
-        return tuple(
-            bar for bar in bars if bar.time * 1000 + M15_MS <= now_ms
-        )
+        return tuple(bar for bar in bars if bar.time * 1000 + M15_MS <= now_ms)
 
     def _exit_bounds(self, settings: Any | None) -> ExitBounds:
         """Build the hard bounds from the live RiskConfig (defaults when unset)."""
@@ -1295,9 +1268,7 @@ class LifecycleManager:
                 done = await self._broker.close_position(position.ticket)
             except BrokerError as exc:
                 if weekend:
-                    self._flatten_retry_at[ticket] = (
-                        now_ms + self._config.flatten_retry_backoff_ms
-                    )
+                    self._flatten_retry_at[ticket] = now_ms + self._config.flatten_retry_backoff_ms
                 logger.warning(
                     "Flatten close failed; position stays managed for retry",
                     extra=log_extra(ticket=ticket, error=str(exc)),
@@ -1401,9 +1372,7 @@ class LifecycleManager:
                     self._config.time_stop_bars if close_reason == "time-stop" else None
                 ),
                 time_stop_r=r_multiple if close_reason == "time-stop" else None,
-                jev_hold_probability=(
-                    decision.hold_probability if decision is not None else None
-                ),
+                jev_hold_probability=(decision.hold_probability if decision is not None else None),
             )
         except Exception:
             logger.warning(
@@ -1636,9 +1605,7 @@ class LifecycleManager:
             mfe, mae = max(0.0, entry - lows), max(0.0, highs - entry)
         return mfe * notional, mae * notional
 
-    def _r_multiple(
-        self, *, entry: float, sl: float | None, lots: float, pnl: float
-    ) -> float:
+    def _r_multiple(self, *, entry: float, sl: float | None, lots: float, pnl: float) -> float:
         """Return ``pnl / risk_usd``; ``0.0`` when risk is unknowable.
 
         ``sl`` is the entry-time stop (see :func:`_entry_sl`) — never the

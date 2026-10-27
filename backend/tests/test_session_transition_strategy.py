@@ -9,6 +9,7 @@ The two M5 signal bars therefore open at ``entry_ts_utc - 10 min`` and
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta, timezone
+from typing import Literal
 
 import pytest
 from pydantic import ValidationError
@@ -23,6 +24,7 @@ from app.session_transition import (
     decide_signal,
     minutes_of_day,
 )
+from app.session_transition.strategy import PIP_PRICE
 
 BROKER_DAY = date(2026, 10, 26)
 OFFSET_HOURS = 3
@@ -59,6 +61,7 @@ def _decide(
     mid: float = MID,
     entry_ts: datetime = ENTRY_TS,
     cfg: SessionTransitionConfig | None = None,
+    direction: Literal["long", "short"] | None = None,
 ) -> Signal | Skip:
     return decide_signal(
         bars_m5=_signal_bars(body) if bars is None else bars,
@@ -66,6 +69,7 @@ def _decide(
         mid=mid,
         entry_ts_utc=entry_ts,
         cfg=cfg if cfg is not None else SessionTransitionConfig(),
+        direction=direction,
     )
 
 
@@ -264,6 +268,62 @@ class TestDecideSignal:
 
 
 # ---------------------------------------------------------------------------
+# Judge direction override + fixed-pip geometry
+# ---------------------------------------------------------------------------
+
+
+class TestJudgeDirectionAndPips:
+    @pytest.mark.parametrize(
+        ("direction", "expected"),
+        [
+            ("long", (3997.00, 4000.00, 4008.72)),
+            ("short", (4003.00, 4000.00, 3991.28)),
+        ],
+    )
+    def test_pip_geometry(
+        self,
+        direction: Literal["long", "short"],
+        expected: tuple[float, float, float],
+    ) -> None:
+        cfg = SessionTransitionConfig(slPips=300, takeProfitPips=872)
+        signal = _signal(_decide(mid=4000.0, cfg=cfg, direction=direction))
+        assert (signal.sl, signal.entry, signal.tp) == pytest.approx(expected)
+        assert signal.sl_distance == pytest.approx(3.0)
+        assert signal.sl_distance == pytest.approx(300 * PIP_PRICE)
+
+    def test_take_profit_pips_beats_take_profit_r(self) -> None:
+        # 2R on a 3.0 stop would be +6.00; the fixed 872 pips wins.
+        cfg = SessionTransitionConfig(slPips=300, takeProfitPips=872, takeProfitR=2.0)
+        assert _signal(_decide(mid=4000.0, cfg=cfg)).tp == pytest.approx(4008.72)
+
+    def test_sl_pips_beats_sl_atr_multiple(self) -> None:
+        # 2.0 ATR with ATR=2.0 would be a 4.0 stop; the fixed 300 pips wins.
+        cfg = SessionTransitionConfig(slPips=300, slAtrMultiple=2.0)
+        signal = _signal(_decide(mid=4000.0, cfg=cfg))
+        assert signal.sl_distance == pytest.approx(3.0)
+        assert signal.sl == pytest.approx(3997.0)
+
+    def test_no_target_when_neither_pip_nor_r_is_set(self) -> None:
+        cfg = SessionTransitionConfig(takeProfitPips=None, takeProfitR=None)
+        assert _signal(_decide(body=2.0, cfg=cfg)).tp == 0.0
+        assert _signal(_decide(body=-2.0, cfg=cfg)).tp == 0.0
+
+    @pytest.mark.parametrize("direction", ["long", "short"])
+    def test_judge_direction_skips_the_body_filter(
+        self, direction: Literal["long", "short"]
+    ) -> None:
+        # minBodyAtr=0.4 would skip a zero body; the judge replaces that filter.
+        cfg = SessionTransitionConfig(minBodyAtr=0.4)
+        signal = _signal(_decide(body=0.0, cfg=cfg, direction=direction))
+        assert signal.direction == direction
+        assert signal.body == 0.0
+
+    def test_judge_direction_still_rejects_bad_atr(self) -> None:
+        result = _decide(atr=0.0, direction="long")
+        assert _skip_reason(result) == "bad-atr"
+
+
+# ---------------------------------------------------------------------------
 # Config model
 # ---------------------------------------------------------------------------
 
@@ -274,6 +334,7 @@ class TestSessionTransitionConfig:
         assert cfg.enabled is False
         assert (cfg.entryTimeBroker, cfg.exitTimeBroker) == ("06:30", "07:45")
         assert (cfg.minBodyAtr, cfg.slAtrMultiple, cfg.takeProfitR) == (0.4, 0.75, 2.0)
+        assert (cfg.slPips, cfg.takeProfitPips, cfg.entryJudgeMode) == (None, None, "off")
         assert cfg.notifySkips is True
 
     @pytest.mark.parametrize("bad", ["6:30", "24:00", "06:60", "0630", ""])
@@ -377,7 +438,10 @@ class TestRiskConfigRoundTrip:
             "exitTimeBroker",
             "minBodyAtr",
             "slAtrMultiple",
+            "slPips",
             "takeProfitR",
+            "takeProfitPips",
+            "entryJudgeMode",
             "notifySkips",
         }
 

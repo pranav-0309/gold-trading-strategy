@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -208,3 +209,31 @@ async def test_st_flatten_loss_does_not_arm_cooldown() -> None:
 
 async def test_core_flatten_loss_arms_cooldown() -> None:
     await _assert_flatten_cooldown(None, stamped=NOW)
+
+
+class _CountingExitJudge:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def decide(self, state: object) -> None:
+        self.calls += 1
+        return None
+
+
+async def test_st_leg_never_reaches_the_live_exit_judge() -> None:
+    for method, expected in ((ST_METHOD, 0), (None, 1)):
+        store, broker = InMemoryTradeStore(), FakeBroker()
+        await _seed_open(store, "301", method=method)
+        broker.open_positions = [_position(301, profit=0.0)]
+        judge = _CountingExitJudge()
+        manager = LifecycleManager(
+            store,
+            broker,
+            config=LifecycleConfig(time_stop_bars=16),
+            exit_judge=judge,
+            exit_judge_settings_fn=lambda: SimpleNamespace(exitJudgeMode="live"),
+        )
+
+        await manager.run_cycle(prices=_prices(ENTRY + 2.0), now_ms=NOW, now_utc=_wednesday_noon())
+
+        assert judge.calls == expected

@@ -104,6 +104,7 @@ from app.services.account import AccountService
 from app.services.broadcaster import Broadcaster
 from app.services.config_service import ConfigService
 from app.services.runtime_state import RuntimeStateService
+from app.session_transition.judge import build_entry_judge
 from app.session_transition.runner import SessionTransitionRunner
 from app.session_transition.strategy import ST_METHOD
 from app.settings import Settings, get_settings
@@ -709,6 +710,7 @@ async def _wire_live_loop(
         decision_log = DecisionLog(DecisionRepository(db))
         cooldown = LossCooldown()
         exit_judge = build_exit_judge(settings)
+        entry_judge = build_entry_judge(settings)
         ohlc_repo = OhlcRepository(db)
         equity_writer = EquityCurveRepository(db)
         llm_usage = LlmUsageRepository(db)
@@ -1050,6 +1052,7 @@ async def _wire_live_loop(
             paused_fn=lambda: runtime.system_state == "paused",
             loop_ok_fn=lambda: scheduler.status().state == "running",
             offset_hours=settings.mt5_server_utc_offset_hours,
+            judge=entry_judge,
         )
 
         async def _st_supervisor() -> None:

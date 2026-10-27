@@ -322,7 +322,12 @@ export interface AgentRunFilter {
 // Risk config
 // ---------------------------------------------------------------------------
 
-/** Opt-in 06:30-broker momentum strategy. Off by default; additive block. */
+/**
+ * Opt-in session-transition momentum strategy. Off by default; additive block.
+ * The anchor is configurable (no longer hard-wired to 06:30): the live setup
+ * enters at 08:30 broker (05:30 UTC), TP 872 pips, SL 300 pips, 09:15 exit —
+ * whichever of TP/stop/exit fires first.
+ */
 export interface SessionTransitionConfig {
   enabled: boolean;
   /** "HH:MM", broker server clock — the signal window opens here. */
@@ -333,8 +338,14 @@ export interface SessionTransitionConfig {
   minBodyAtr: number;
   /** Stop loss distance as a multiple of ATR(14, M15). */
   slAtrMultiple: number;
+  /** Fixed stop distance in pips (1 pip = $0.01). Set = replaces slAtrMultiple. */
+  slPips?: number | null;
+  /** Fixed take-profit in pips. Takes precedence over takeProfitR. */
+  takeProfitPips?: number | null;
   /** Early-exit take profit in R; null = time exit only. */
   takeProfitR?: number | null;
+  /** Jev entry judge decides the side; 'off' = the 10-minute body rule. */
+  entryJudgeMode?: 'off' | 'live';
   /** Telegram skip notices. */
   notifySkips: boolean;
 }
@@ -395,7 +406,10 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
     exitTimeBroker: '07:45',
     minBodyAtr: 0.4,
     slAtrMultiple: 0.75,
+    slPips: null,
+    takeProfitPips: null,
     takeProfitR: 2,
+    entryJudgeMode: 'off',
     notifySkips: true,
   },
 };

@@ -1,7 +1,9 @@
 # Plan — Session transition: 08:30 broker entry, live Jev direction judge, fixed-pip target
 
 **Date:** 2026-10-27
-**Status:** Plan ready — **no code or config changed yet.** Live from trade 1 (demo account), no shadow phase.
+**Status:** §9.1 implemented 2026-10-27 (config fields, pip geometry, live entry judge, judge
+attribution, ST legs excluded from the exit judge); §9.2–§9.5 pending. Live from trade 1 (demo
+account), no shadow phase.
 **Scope:** one `session_transition` entry per day at 08:30 broker (05:30 UTC) on `XAUUSD-VIP`; demo account.
 **Related:** [`2026-10-25-session-transition-0630.md`](2026-10-25-session-transition-0630.md),
 [`docs/agent/strategy.md`](../agent/strategy.md),
@@ -242,17 +244,23 @@ baseline. Written here so no later result is judged against a friendlier bar.
 
 - Positioned as an **entry judge** — a separate use of the model from the existing exit path, not
   a change to it.
-- Inputs, all available at 08:30: last 12 M5 bars and the 00:00–08:30 range, ATR(14, M15) and its
-  20-day percentile, previous-day close and previous US-session return, DXY + US 10y direction over
-  the same window, minutes to the next red-calendar event, day of week. Nothing after 08:40. Same
-  feature set as §4.4 so the judge and the baseline stay comparable.
+- Inputs, all available at 08:30: the last 12 closed M5 bars and the 00:00–08:30 range, ATR(14, M15)
+  and net change, last 1 h / 4 h returns, minutes to the time exit, day of week. Nothing after
+  08:40. Same feature set as §4.4 so the judge and the baseline stay comparable.
+  **As built (2026-10-27):** `build_entry_state` sends the bar-derived subset only. Deliberately
+  not wired: DXY / US-10y direction (needs a second feed inside the runner), minutes to the next
+  red-calendar event (the calendar gate has already blocked those days before the judge is
+  consulted — see §10), and the 20-day ATR percentile (needs a 20-day bar read at entry). ATR
+  itself is still an input, so the volatility context is not absent, just coarser.
 - Output, strictly: `LONG | SHORT | NO_TRADE` + confidence 0–1 + one-line reason. No sizing, no
-  stop, no target.
-- Pinned model version, temperature 0, prompt text hashed into the `setup_decisions` row, so every
-  trade is re-derivable. `NO_TRADE` is a first-class answer — expected often (41% of days never
-  reach even a 300-pip barrier).
+  stop, no target. The answer replaces **both** the side and the `minBodyAtr` filter.
+- Pinned model version, `ENTRY_PROMPT_HASH` over the question text *and* the model id, written to
+  the `setup_decisions` row as `entryJudgePromptHash` (with mode, direction, confidence, reason
+  and the model actually reported by the gateway), so every trade is re-derivable. `NO_TRADE` is a
+  first-class answer — expected often (41% of days never reach even a 300-pip barrier).
 - Timeout or unparseable output → `NO_TRADE`, **never** a default side. A silent fallback to "long"
-  is how a judge quietly becomes a coin flip with extra steps.
+  is how a judge quietly becomes a coin flip with extra steps. A missing gateway key, an exception
+  and an unexpected action string all skip the day as `judge-unavailable`.
 
 ### 6.3 Exits — and the answer on mid-trade stops
 
@@ -344,9 +352,9 @@ judge decided.
 
 ---
 
-## 9. Implementation checklist (not started)
+## 9. Implementation checklist
 
-### 9.1 The strategy and the judge
+### 9.1 The strategy and the judge — **done 2026-10-27**
 
 | File | What it needs |
 |---|---|
@@ -354,6 +362,16 @@ judge decided.
 | `backend/app/session_transition/strategy.py` | `decide_signal` owns the direction today; the judge must replace the direction, with `NO_TRADE` → `Skip("judge-no-trade")`. Stop/target distances become pip-based; stop wins a same-bar tie. Keep the deterministic path intact for study parity |
 | `backend/app/session_transition/runner.py` | build the judge input from bars closed at 08:30; one call per day; timeout/unparseable → `NO_TRADE`; a TP fill is terminal for the day |
 | `backend/app/live/exit_judge.py` (~301) | reuse `apply_decision` parsing/bounds and the timeout discipline for the entry call — same strict JSON contract |
+
+**As built:** the judge lives in `backend/app/session_transition/judge.py` (`JevEntryJudge`,
+`build_entry_state`, `entry_prompt_hash`); `exit_judge.py` only gave up its HTTP call as
+`post_systemone` so both judges share the transport/timeout discipline. `NO_TRADE` → skip gate
+`judge-no-trade`; missing key / exception / unparseable / unexpected action → `judge-unavailable`.
+The judge's answer is persisted on `setup_decisions` (`entryJudge*` fields) via `DecisionLog`.
+ST legs are now excluded from the live **exit** judge (`method != ST_METHOD`), so §6.3's three
+exits are true. Judge model id: the entry judge reuses `exit_judge_model` /
+`exit_judge_base_url` / `exit_judge_timeout_s`; the model actually used is recorded per row, so a
+setting change is visible retroactively (prompt hash covers the model id too).
 
 ### 9.2 Clock hardening (carried over, still needed)
 

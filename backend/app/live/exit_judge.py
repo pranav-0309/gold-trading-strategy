@@ -71,6 +71,50 @@ class ExitJudge(Protocol):
         ...
 
 
+async def post_systemone(
+    *,
+    api_key: str | None,
+    base_url: str,
+    model: str,
+    timeout_s: float,
+    payload: Mapping[str, Any],
+    transport: httpx.AsyncBaseTransport | None = None,
+    log_label: str = "Jev exit judge",
+) -> dict[str, Any] | None:
+    """POST one fully built payload to ``/v1/systemone``; any failure returns None."""
+    if not api_key:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s, transport=transport) as client:
+            response = await client.post(
+                f"{base_url.rstrip('/')}/v1/systemone",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+    except Exception as exc:
+        logger.warning(
+            f"{log_label} call failed",
+            extra=log_extra(error=type(exc).__name__, model=model),
+            exc_info=True,
+        )
+        return None
+    if response.status_code != 200:
+        logger.warning(
+            f"{log_label} HTTP error",
+            extra=log_extra(status=response.status_code, model=model),
+        )
+        return None
+    try:
+        body = response.json()
+    except Exception:
+        logger.warning(f"{log_label} response malformed", exc_info=True)
+        return None
+    return body if isinstance(body, dict) else None
+
+
 class JevExitJudge:
     """HTTP client for TypeSafe System One through the Vercel AI Gateway."""
 
@@ -120,33 +164,17 @@ class JevExitJudge:
             },
         }
         started = time.perf_counter()
-        try:
-            async with httpx.AsyncClient(
-                timeout=self._timeout_s, transport=self._transport
-            ) as client:
-                response = await client.post(
-                    f"{self._base_url}/v1/systemone",
-                    headers={
-                        "Authorization": f"Bearer {self._api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
-        except Exception as exc:
-            logger.warning(
-                "Jev exit judge call failed",
-                extra=log_extra(error=type(exc).__name__),
-                exc_info=True,
-            )
-            return None
-        if response.status_code != 200:
-            logger.warning(
-                "Jev exit judge HTTP error",
-                extra=log_extra(status=response.status_code),
-            )
+        body = await post_systemone(
+            api_key=self._api_key,
+            base_url=self._base_url,
+            model=self._model,
+            timeout_s=self._timeout_s,
+            payload=payload,
+            transport=self._transport,
+        )
+        if body is None:
             return None
         try:
-            body = response.json()
             answers = body.get("answers") or {}
             hold = answers.get("hold") or {}
             action = answers.get("action") or {}
@@ -376,4 +404,5 @@ __all__ = [
     "build_exit_judge",
     "build_state",
     "deterministic_action",
+    "post_systemone",
 ]

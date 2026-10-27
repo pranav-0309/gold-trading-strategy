@@ -8,6 +8,7 @@ Clock convention under test: ``entryTimeBroker`` is the signal-window START
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -17,6 +18,7 @@ from app.broker.base import Bar, BrokerError, PositionData
 from app.broker.fake import FakeBroker
 from app.db.models import DEFAULT_RISK_CONFIG, RiskConfig, SessionTransitionConfig
 from app.live.orders import OrderOutcome, OrderProposal
+from app.session_transition.judge import EntryAction, EntryDecision
 from app.session_transition.runner import SessionTransitionRunner
 from app.session_transition.strategy import ST_METHOD
 
@@ -167,17 +169,45 @@ class _Decisions:
         self.rows.append(kwargs)
 
 
+class _Judge:
+    """Stub entry judge: records the states it saw, returns a scripted answer."""
+
+    def __init__(self, answer: EntryDecision | None = None, error: Exception | None = None) -> None:
+        self.answer = answer
+        self.error = error
+        self.states: list[dict[str, Any]] = []
+
+    async def decide(self, state: Mapping[str, Any]) -> EntryDecision | None:
+        self.states.append(dict(state))
+        if self.error is not None:
+            raise self.error
+        return self.answer
+
+
+def _decision(action: EntryAction, confidence: float = 0.7, reason: str = "trend") -> EntryDecision:
+    return EntryDecision(
+        action=action,
+        confidence=confidence,
+        reason=reason,
+        model="typesafe-ai/jev-1.14.0",
+        prompt_hash="abc123",
+        latency_ms=1.0,
+        cost_usd=0.0,
+    )
+
+
 def _runner(
     broker: FakeBroker,
     store: _Store,
     *,
     cfg: RiskConfig | None = None,
-    tick: tuple[float, float] | None = (3300.0, 3300.0),
+    tick: tuple[float, float] | None | Callable[[], tuple[float, float] | None] = (3300.0, 3300.0),
     notifier: _Notifier | None = None,
     decisions: _Decisions | None = None,
     paused: bool = False,
     loop_ok: bool = True,
     trade_calls: list[tuple[OrderProposal, float]] | None = None,
+    judge: Any = None,
 ) -> tuple[SessionTransitionRunner, list[tuple[OrderProposal, float]]]:
     calls = trade_calls if trade_calls is not None else []
 
@@ -198,7 +228,7 @@ def _runner(
         broker=broker,
         symbol=GOLD,
         trade_fn=trade_fn,
-        tick_fn=lambda: tick,
+        tick_fn=tick if callable(tick) else lambda: tick,
         store=store,
         config_fn=lambda: _config() if cfg is None else cfg,
         notifier=notifier,
@@ -206,6 +236,7 @@ def _runner(
         paused_fn=lambda: paused,
         loop_ok_fn=lambda: loop_ok,
         offset_hours=OFFSET_HOURS,
+        judge=judge,
         poll_s=5.0,
     )
     return runner, calls
@@ -494,3 +525,174 @@ async def test_filled_decision_links_the_setup_id() -> None:
     assert row["setup_id"] == "ST@2026-10-26"
     assert row["reason"] == "st-filled"
     assert row["context"]["traded"] is True
+
+
+# ---------------------------------------------------------------------------
+# Entry judge
+# ---------------------------------------------------------------------------
+
+
+def _judged_config(**overrides: Any) -> RiskConfig:
+    """Judge decides the side; pip geometry; body filter would otherwise skip."""
+    base: dict[str, Any] = {
+        "entryJudgeMode": "live",
+        "minBodyAtr": 0.4,
+        "slPips": 300,
+        "takeProfitPips": 872,
+    }
+    base.update(overrides)
+    return _config(**base)
+
+
+async def test_live_judge_long_uses_pip_geometry_without_the_body_filter() -> None:
+    judge = _Judge(_decision("long"))
+    broker = _broker(body=0.0)  # flat body: the deterministic rule would skip
+    runner, calls = _runner(broker, _Store(), cfg=_judged_config(), judge=judge)
+    await runner._step(_at(3, 40, 5))
+
+    assert len(judge.states) == 1
+    assert len(calls) == 1
+    proposal, mid = calls[0]
+    assert mid == 3300.0
+    assert proposal.direction == "long"
+    assert proposal.sl == pytest.approx(3300.0 - 3.00)
+    assert proposal.tp == pytest.approx(3300.0 + 8.72)
+
+
+async def test_live_judge_short_mirrors_the_geometry() -> None:
+    judge = _Judge(_decision("short"))
+    broker = _broker(body=0.0)
+    runner, calls = _runner(broker, _Store(), cfg=_judged_config(), judge=judge)
+    await runner._step(_at(3, 40, 5))
+
+    assert len(calls) == 1
+    proposal, _ = calls[0]
+    assert proposal.direction == "short"
+    assert proposal.sl == pytest.approx(3300.0 + 3.00)
+    assert proposal.tp == pytest.approx(3300.0 - 8.72)
+
+
+async def test_live_judge_no_trade_skips_once_and_never_rejudges() -> None:
+    decisions = _Decisions()
+    judge = _Judge(_decision("no_trade", confidence=0.3, reason="chop"))
+    runner, calls = _runner(
+        _broker(body=0.0), _Store(), cfg=_judged_config(), judge=judge, decisions=decisions
+    )
+    await runner._step(_at(3, 40, 5))
+    await runner._step(_at(3, 40, 10))
+
+    assert calls == []
+    assert len(judge.states) == 1
+    assert len(decisions.rows) == 1
+    row = decisions.rows[0]
+    assert row["reason"] == "st-skip"
+    assert row["gate"] == "judge-no-trade"
+    assert row["detail"] == "confidence=0.30 chop"
+    judge_row = row["judge"]
+    assert row["context"]["traded"] is False  # core keys intact; judge is its own field
+    assert judge_row["mode"] == "live"
+    assert judge_row["direction"] == "no_trade"
+    assert judge_row["confidence"] == 0.3
+    assert judge_row["reason"] == "chop"
+    assert judge_row["model"] == "typesafe-ai/jev-1.14.0"
+    assert judge_row["promptHash"] == "abc123"
+
+
+async def test_live_judge_none_skips_as_unavailable() -> None:
+    decisions = _Decisions()
+    judge = _Judge(None)
+    runner, calls = _runner(
+        _broker(body=0.0), _Store(), cfg=_judged_config(), judge=judge, decisions=decisions
+    )
+    await runner._step(_at(3, 40, 5))
+
+    assert calls == []
+    assert len(decisions.rows) == 1
+    assert decisions.rows[0]["gate"] == "judge-unavailable"
+    assert decisions.rows[0]["detail"] == "entry judge returned no decision"
+    assert decisions.rows[0]["context"]["traded"] is False
+
+
+async def test_live_judge_missing_judge_skips_as_unavailable() -> None:
+    decisions = _Decisions()
+    runner, calls = _runner(
+        _broker(body=0.0), _Store(), cfg=_judged_config(), judge=None, decisions=decisions
+    )
+    await runner._step(_at(3, 40, 5))
+
+    assert calls == []
+    assert len(decisions.rows) == 1
+    assert decisions.rows[0]["gate"] == "judge-unavailable"
+    assert decisions.rows[0]["detail"] == "entry judge not configured"
+
+
+async def test_live_judge_exception_skips_as_unavailable() -> None:
+    decisions = _Decisions()
+    judge = _Judge(error=RuntimeError("judge down"))
+    runner, calls = _runner(
+        _broker(body=0.0), _Store(), cfg=_judged_config(), judge=judge, decisions=decisions
+    )
+    await runner._step(_at(3, 40, 5))
+
+    assert calls == []
+    assert len(decisions.rows) == 1
+    assert decisions.rows[0]["gate"] == "judge-unavailable"
+    assert decisions.rows[0]["context"]["traded"] is False
+    assert runner._handled_date == BROKER_DAY
+
+
+async def test_judge_off_never_calls_the_judge_and_keeps_the_body_rule() -> None:
+    decisions = _Decisions()
+    judge = _Judge(_decision("long"))
+    cfg = _judged_config(entryJudgeMode="off")
+    runner, calls = _runner(_broker(body=0.0), _Store(), cfg=cfg, judge=judge, decisions=decisions)
+    await runner._step(_at(3, 40, 5))
+
+    assert judge.states == []
+    assert calls == []
+    assert len(decisions.rows) == 1
+    assert decisions.rows[0]["reason"] == "st-skip"
+    assert decisions.rows[0]["gate"] == "flat-open"
+    assert decisions.rows[0]["judge"] is None
+
+
+async def test_live_judge_re_reads_the_quote_after_the_call_for_the_proposal() -> None:
+    quotes = [(3300.0, 3300.0), (3305.0, 3305.0)]
+    judge = _Judge(_decision("long"))
+    runner, calls = _runner(
+        _broker(body=0.0), _Store(), cfg=_judged_config(), judge=judge, tick=lambda: quotes.pop(0)
+    )
+    await runner._step(_at(3, 40, 5))
+
+    assert judge.states[0]["current_price"] == 3300.0  # the judge saw the pre-call mid
+    proposal, mid = calls[0]
+    assert mid == 3305.0
+    assert proposal.entry == pytest.approx(3305.0)
+    assert proposal.sl == pytest.approx(3305.0 - 3.00)
+    assert proposal.tp == pytest.approx(3305.0 + 8.72)
+
+
+async def test_live_judge_unexpected_action_skips_as_unavailable() -> None:
+    decisions = _Decisions()
+    judge = _Judge(_decision("flat"))
+    runner, calls = _runner(
+        _broker(body=0.0), _Store(), cfg=_judged_config(), judge=judge, decisions=decisions
+    )
+    await runner._step(_at(3, 40, 5))
+
+    assert calls == []
+    assert len(decisions.rows) == 1
+    assert decisions.rows[0]["gate"] == "judge-unavailable"
+    assert decisions.rows[0]["detail"] == "unexpected judge action flat"
+
+
+async def test_judge_state_contains_no_bar_closing_after_the_entry_instant() -> None:
+    judge = _Judge(_decision("long"))
+    runner, _ = _runner(_broker(body=0.0), _Store(), cfg=_judged_config(), judge=judge)
+    await runner._step(_at(3, 40, 5))
+
+    state = judge.states[0]
+    entry_epoch = _epoch(_at(3, 40))
+    assert state["recent_bars"]
+    assert all(bar["t"] + 300 <= entry_epoch for bar in state["recent_bars"])
+    assert state["minutes_to_exit"] == 65  # 03:40 UTC entry -> 04:45 UTC exit

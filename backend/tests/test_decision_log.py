@@ -70,6 +70,56 @@ async def test_record_merges_scan_context() -> None:
     assert doc.tradeId == "777"
 
 
+async def test_record_carries_the_entry_judge_fields() -> None:
+    repo = FakeRepo()
+    log = DecisionLog(repo)
+    judge = {
+        "mode": "live",
+        "direction": "no_trade",
+        "confidence": 0.3,
+        "reason": "chop",
+        "model": "typesafe-ai/jev-1.14.0",
+        "promptHash": "abc123",
+    }
+
+    await log.record(
+        cycle=0,
+        timestamp_ms=TS,
+        setup_id="ST@2026-10-27",
+        reason="st-skip",
+        gate="judge-no-trade",
+        context={"symbol": "XAUUSD-VIP", "traded": False},
+        judge=judge,
+    )
+    await log.record(
+        cycle=0,
+        timestamp_ms=TS + 1,
+        setup_id="ST@2026-10-28",
+        reason="st-filled",
+        context={"symbol": "XAUUSD-VIP", "traded": True},
+        judge={**judge, "direction": "long", "confidence": 0.7},
+    )
+    await log.record(cycle=1, timestamp_ms=TS + 2, setup_id="M15@1", reason="no-setup")
+
+    skip, filled, unjudged = repo.docs
+    assert (skip.entryJudgeMode, skip.entryJudgeDirection) == ("live", "no_trade")
+    assert skip.entryJudgeConfidence == 0.3
+    assert skip.entryJudgeReason == "chop"
+    assert skip.entryJudgeModel == "typesafe-ai/jev-1.14.0"
+    assert skip.entryJudgePromptHash == "abc123"
+    assert (filled.entryJudgeDirection, filled.entryJudgeConfidence) == ("long", 0.7)
+    assert filled.entryJudgePromptHash == "abc123"
+    for field in (
+        "entryJudgeMode",
+        "entryJudgeDirection",
+        "entryJudgeConfidence",
+        "entryJudgeReason",
+        "entryJudgeModel",
+        "entryJudgePromptHash",
+    ):
+        assert getattr(unjudged, field) is None
+
+
 async def test_record_without_setup_uses_a_synthetic_id() -> None:
     repo = FakeRepo()
     await DecisionLog(repo).record(
@@ -105,9 +155,7 @@ async def test_record_and_link_are_fail_open() -> None:
     log = DecisionLog(repo)
 
     await log.record(cycle=1, timestamp_ms=TS, setup_id="s", reason="no-setup")
-    await log.link_outcome(
-        "s", trade_id="1", outcome="win", r_multiple=2.0, mfe=10.0, mae=2.0
-    )
+    await log.link_outcome("s", trade_id="1", outcome="win", r_multiple=2.0, mfe=10.0, mae=2.0)
     # No exception escaped; the loop stays alive.
 
 

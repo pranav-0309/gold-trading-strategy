@@ -35,9 +35,11 @@ class DecisionLog:
         gate: str | None = None,
         detail: str | None = None,
         context: Mapping[str, Any] | None = None,
+        judge: Mapping[str, Any] | None = None,
     ) -> None:
         """Upsert one scan decision; a write failure never reaches the caller."""
         ctx = context or {}
+        entry_judge = judge or {}
         # A duplicate scan must not overwrite the original setup's fill/outcome
         # row; keep it as a separate audit event with a synthetic id.
         if reason == "setup-duplicate" and setup_id is not None:
@@ -70,6 +72,12 @@ class DecisionLog:
                 touchedLevel=ctx.get("touchedLevel"),
                 traded=bool(ctx.get("traded", False)),
                 tradeId=ctx.get("trade_id"),
+                entryJudgeMode=entry_judge.get("mode"),
+                entryJudgeDirection=entry_judge.get("direction"),
+                entryJudgeConfidence=entry_judge.get("confidence"),
+                entryJudgeReason=entry_judge.get("reason"),
+                entryJudgeModel=entry_judge.get("model"),
+                entryJudgePromptHash=entry_judge.get("promptHash"),
             )
             await self._repository.upsert(doc)
         except Exception:

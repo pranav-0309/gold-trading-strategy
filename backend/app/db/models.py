@@ -122,14 +122,25 @@ class ConfigVersion(ContractModel):
 
 
 class SessionTransitionConfig(ContractModel):
-    """Opt-in 06:30-broker momentum strategy. Off by default; additive."""
+    """Opt-in session-transition momentum strategy. Off by default; additive.
+
+    The entry is a configurable broker ``HH:MM`` window start (live anchor 08:30
+    broker, entry 10 minutes later), not a fixed 06:30 rule.
+    """
 
     enabled: bool = False
     entryTimeBroker: str = "06:30"  # HH:MM, broker server clock (signal window start)
     exitTimeBroker: str = "07:45"  # HH:MM, broker server clock (hard time exit)
     minBodyAtr: float = Field(default=0.4, ge=0.0, le=3.0)
     slAtrMultiple: float = Field(default=0.75, gt=0.1, le=5.0)
+    #: Fixed stop distance in pips (1 pip = $0.01); when set it replaces ``slAtrMultiple``.
+    slPips: int | None = Field(default=None, gt=0, le=100_000)
     takeProfitR: float | None = Field(default=2.0, gt=0.0, le=10.0)
+    #: Fixed take-profit distance in pips; when set it takes precedence over ``takeProfitR``.
+    takeProfitPips: int | None = Field(default=None, gt=0, le=100_000)
+    #: ``"live"`` = the Jev entry judge decides the side; ``"off"`` = the deterministic
+    #: 10-minute-body rule.
+    entryJudgeMode: Literal["off", "live"] = "off"
     notifySkips: bool = True
 
     @field_validator("entryTimeBroker", "exitTimeBroker")
@@ -491,6 +502,13 @@ class DecisionDoc(ContractModel):
     timeStopBars: int | None = None
     timeStopR: float | None = None
     jevHoldProbability: float | None = None
+    #: The session-transition entry judge's answer, so each trade is re-derivable.
+    entryJudgeMode: str | None = None
+    entryJudgeDirection: str | None = None
+    entryJudgeConfidence: float | None = None
+    entryJudgeReason: str | None = None
+    entryJudgeModel: str | None = None
+    entryJudgePromptHash: str | None = None
     closeReason: str | None = None
 
 
