@@ -77,8 +77,7 @@ Repo rules for coding agents live in [`../AGENTS.md`](../AGENTS.md). The agent-f
 | [`plans/macro-exa-calculator.md`](plans/macro-exa-calculator.md) | Agentic Exa macro tools + forecast calculator |
 | [`plans/2026-10-18-live-fixes-and-winrate.md`](plans/2026-10-18-live-fixes-and-winrate.md) | **Newest live-side evidence and shipping decisions** (ts16, rr=2.0, exit judge) |
 | [`plans/2026-10-25-session-transition-0630.md`](plans/2026-10-25-session-transition-0630.md) | **Second strategy, implemented** (Phases 1–4; demo rollout pending): 06:30-broker 10-min momentum, own slot, UI config, Telegram; Phase 0 evidence; reproduction check shows a thinner edge than first reported |
-| [`plans/2026-10-27-session-transition-skip-and-exit-review.md`](plans/2026-10-27-session-transition-skip-and-exit-review.md) | **Why the 2026-10-27 entry was skipped (and was right to be)**: flat-open filter diagnosis, fixed GMT+3 broker clock, exit/TP evidence, LLM-vs-rules verdict, pre-registered forward test |
-| [`plans/2026-10-27-0830-fixed-pip-tp-review.md`](plans/2026-10-27-0830-fixed-pip-tp-review.md) | **08:30-broker live entry judge (ready to implement)**: 872-pip average move, barrier arithmetic, walk-forward direction model (50.0%), TP 872 / SL 300 / 09:15-whichever-first measured at −39 pips, SL-lock EV table, manual MT5 close handling, kill rules |
+| [`plans/2026-10-27-0830-fixed-pip-tp-review.md`](plans/2026-10-27-0830-fixed-pip-tp-review.md) | **The single operative ST plan** (ready to implement): 08:30 entry, live Jev direction judge, TP 872 / SL 300 / 09:15-whichever-first; the 872-pip evidence, barrier arithmetic, 50.0% walk-forward direction result, SL-lock and bracket rejections, fixed GMT+3 clock facts, 2026-10-27 skip record, manual MT5 handling, kill rules |
 
 ## Handoffs (`docs/handoffs/`)
 

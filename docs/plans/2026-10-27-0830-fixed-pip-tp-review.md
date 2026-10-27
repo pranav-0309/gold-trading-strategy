@@ -1,198 +1,169 @@
-# Plan — 08:30-broker fixed-pip take-profit: measured, and why it cannot be "guaranteed"
+# Plan — Session transition: 08:30 broker entry, live Jev direction judge, fixed-pip target
 
 **Date:** 2026-10-27
-**Status:** Plan ready — no code or config changed yet. Live from trade 1 (demo account), no shadow phase.
-**Scope:** one entry per day at 08:30 broker (05:30 UTC) on `XAUUSD-VIP`; demo account
-**Related:** [`2026-10-27-session-transition-skip-and-exit-review.md`](2026-10-27-session-transition-skip-and-exit-review.md),
-[`2026-10-25-session-transition-0630.md`](2026-10-25-session-transition-0630.md),
+**Status:** Plan ready — **no code or config changed yet.** Live from trade 1 (demo account), no shadow phase.
+**Scope:** one `session_transition` entry per day at 08:30 broker (05:30 UTC) on `XAUUSD-VIP`; demo account.
+**Related:** [`2026-10-25-session-transition-0630.md`](2026-10-25-session-transition-0630.md),
+[`docs/agent/strategy.md`](../agent/strategy.md),
 [`docs/operations/broker-facts.md`](../operations/broker-facts.md)
 
-**Reproduce:** `backend/scripts/session_transition_study.py` for the anchor/exit tables;
-the 08:30 pip tables come from the same M5/M15 store (probe scripts `st_0830_pips.py`,
-`st_0830_v2.py`, `st_0830_v3.py`, `st_0830_v5.py`, kept in the temp workspace; lift to
-`backend/scripts/` if this is re-run).
+> This is the **only** operative plan for `session_transition`. It absorbs the 2026-10-27 skip/exit
+> review, whose detailed case narrative now lives in git history (`41214e9`); its dead parts — the
+> 05:30 anchor, the 07:45 exit, the shadow phase — are recorded in §13 so nobody re-applies them.
 
 ---
 
-## 1. The number you asked for
+## 1. Decision log
 
-Mean absolute move from the **08:30** price to the **09:15** price, broker clock, in pips
-(1 pip = $0.01, VT definition), n = 39 complete weekdays (2026-08-31 → 2026-10-27):
-
-| Statistic | Requested window | Full history (2025-04-23 → now, n=388) |
+| Date | Decision | Why |
 |---|---|---|
-| mean \|move\| | **872 pips** ($8.72/oz) | 841 pips |
+| 2026-10-25 | Strategy shipped: 06:30 broker, 10-min momentum, 0.4 ATR body filter | Phase 0 evidence, §11 |
+| 2026-10-26 | Anchor edited to 05:30 broker + 06:45 exit + 2R TP | **Wrong premise:** believed the broker clock followed UK DST. It does not (§2) |
+| 2026-10-27 | Skip on 2026-10-27 confirmed **correct**, not a bug | Body 0.383 ATR vs 0.400 threshold; the trade would have been −1R (§3) |
+| 2026-10-27 | Anchor settled at **08:30 broker**; entry 08:40 | Owner decision. Note §4.7: the same hour measures +0.004R on the old signal |
+| 2026-10-27 | **Live** Jev entry judge from trade 1, no shadow phase | Demo account, no capital at risk; shadow cannot produce fills or the real scheduler path (§6.2) |
+| 2026-10-27 | **Keep** the fixed pip target: TP 872 / time 09:15, whichever first | Owner decision, against §4.2–§4.3 evidence, accepted with the cost written down |
+| 2026-10-27 | **No** SL adjustment mid-trade | Every lock variant lowers EV (§4.6) |
+| 2026-10-27 | Stop is a fixed **300 pips**, not 0.75 x ATR | A fixed target with a volatility-scaled stop is a volatility bet: worst day −4,746 vs −348 (§4.3) |
+
+---
+
+## 2. Broker clock — fixed GMT+3, and why that matters
+
+- The server clock is **fixed UTC+3**, verified live on 2026-10-27 (04:55:51 UTC → tick time
+  07:55:50) and corroborated by 18 months of stored bars with **no 1-hour discontinuity** at
+  either the EU or US DST boundary. Stored bars are shifted onto the server clock in
+  `app/broker/mt5_worker.py`; the runner converts with `MT5_SERVER_UTC_OFFSET_HOURS=3`.
+- Therefore **08:30 broker = 05:30 UTC all year** = 06:30 UK summer / 05:30 UK winter = 09:30 UAE.
+  The UK changing clocks does not move this, and neither does the US.
+- The 2026-10-26 edit moved the anchor to 05:30 broker (= 02:30 UTC) because someone read the
+  original "06:30" as British local time. It is not: it is broker time. That edit is the reason
+  the 2026-10-27 signal window looked "early".
+- Only `WEEKEND_FLAT` / `FRIDAY_CUTOFF` live in `GMT`; never re-declare broker times as UK times.
+- §9.2 adds a boot check so a silent broker offset change cannot shift every window by an hour.
+
+---
+
+## 3. The 2026-10-27 skip (case record)
+
+| Item | Value |
+|---|---|
+| Config that day | `entryTimeBroker=05:30`, `exitTimeBroker=06:45`, `minBodyAtr=0.4`, `slAtrMultiple=0.75`, `takeProfitR=2.0` |
+| Signal window | 05:30–05:40 broker = 02:30–02:40 UTC |
+| `body = close(2nd) − open(1st)` | **−2.4899** |
+| ATR(14, M15) at cutoff | **6.5047** → threshold **2.6018** |
+| Filter | `abs(body) < 0.4 x ATR` → **0.383 < 0.400 ATR** → `Skip("flat-open")` |
+| Direction it would have taken | short, entry ~4012.8, stop ~4017.7 |
+| What price did | 06:35 broker high **4019.08** → stop out, **−1R** |
+| 06:45 close (counterfactual) | 4015.52 → −0.55R had the stop not fired first |
+
+The skip was a **saved loss**, not a missed profit. The "obvious" 06:00 low was only visible
+afterwards; no rule in the system predicted exiting there, and inventing one after the fact is
+how a losing week gets mistaken for a winning strategy.
+
+Live evidence: `setup_decisions` holds exactly **2** ST rows (2026-10-26, 2026-10-27), both
+`st-skip flat-open`; `trades` holds **0** ST trades. Everything below is forward testing, not a
+track record.
+
+---
+
+## 4. What the data says
+
+In-sample 2025-04-23 → 2026-10-27, `XAUUSD-VIP` M5/M15 from the local store, repo cost model
+(`spread 0.30` + `slippage 0.08/side` + commission = **48 pips round trip**, 1 pip = $0.01).
+
+### 4.1 The 872-pip average move (the number this plan is built on)
+
+08:30 → 09:15 broker, 39 complete weekdays (2026-08-31 → 2026-10-27):
+
+| Statistic | Requested window | Full history (n=388) |
+|---|---|---|
+| mean \|move\| | **872 pips** ($8.72/oz) | 841 |
 | median \|move\| | 789 | 555 |
 | p10 / p90 | 115 / 1,664 | 98 / 1,849 |
 | max | 2,565 | 9,640 |
-| signed mean | +126 (56% up days) | +25 (52% up days) |
+| signed mean | +126 (22/39 up = 56%) | +25 (52%) |
 | 45-min high-low range, mean | 1,696 | 1,656 |
-| max favourable up / down, mean | 934 / 762 | 793 / 863 |
+| mean favourable excursion up / down | 934 / 762 | 793 / 863 |
 
-Two sanity checks that the bar data is right: the range is **1.94x** the mean |move|, and a
-driftless walk predicts exactly 2x — and the mean |move| is **0.80 sigma** (sigma = 1,105
-pips), which is the textbook ratio. The numbers are trustworthy. **The use you want to make
-of them is not.**
+Two checks that the bars are right: range / mean-|move| = **1.94** where a driftless walk predicts
+exactly 2.0, and mean-|move| = **0.80 sigma** (sigma = 1,105). The statistics are sound.
 
-### 1.1 The average is not stable enough to hard-code anyway
+**Stability caveat:** monthly mean |move| runs 238 pips (2025-07) → 2,228 (2026-03), a 9.4x spread.
+A hard-coded 872 is calibrated to the current regime and will drift.
 
-Monthly mean |move|, same store: 238 pips (2025-07) → 2,228 pips (2026-03). A 9.4x spread.
-Any fixed TP calibrated on "the average" is mis-calibrated within weeks, and the whole
-strategy's P&L becomes a bet on volatility regime, not on direction.
+### 4.2 What a fixed barrier structurally costs
 
----
+Both sides are reachable at that size, so reaching it says nothing about direction:
 
-## 2. What an "average pips" take-profit structurally costs
-
-The target is kept by decision (§6.1). This section is the bill, measured, so the forward test
-is scored against the right number.
-
-**(a) Both sides get touched at that size, every day.** TP = 872 pips (the mean), no stop:
-
-| | P(price reaches +872 within 45 min) | P(reaches -872) | P(either) |
+| Target | P(price reaches +T in 45 min) | P(reaches −T) | P(either) |
 |---|---|---|---|
-| requested window | **0.46** | **0.36** | **0.79** |
+| 872 (the mean) | 0.46 | 0.36 | 0.79 |
+| 300 | 0.72 | 0.72 | 1.00 |
 
-A 46%/36% split on a 39-day sample is noise. The target being reachable tells you nothing
-about which way. At TP = 300 pips it is exactly symmetric: **0.72 up / 0.72 down**. That is
-the whole problem in one line.
+Driftless-walk arithmetic: with TP = SL = X, P(win) = 1/2 exactly, for any X, and break-even is
+`0.5 + cost/(2X)`. With TP 300 and cost 48 that is **58%**. TP 250 / SL 488 needs 66%. The whole
+question is whether direction beats 50/50.
 
-**(b) Hitting the TP often is not profit.** TP = 300 pips, no stop, time exit 09:15,
-entry 08:40 after the 10-minute body (n=383, cost 48 pips):
+### 4.3 The structure this plan actually uses: TP 872 + 300 stop + 09:15
 
-| TP (pips) | win rate | EV per trade |
-|---|---|---|
-| 150 | 81% | **−44 pips** |
-| 200 | 77% | −67 |
-| 250 | 72% | −66 |
-| 300 | 69% | −64 |
-| 400 | 62% | −68 |
-
-An 81% win rate that still loses money. The misses are not small: worst single day **−13,130
-pips** ($131/oz) — 50x the target. "Cash out at the average" has no bound on the other side.
-
-**(c) Add a normal stop and it gets worse, not better.** TP 250 with the shipped 0.75 x ATR
-stop (488 pips): win **35%**, EV **−219 pips** per trade. The barrier ratio 250:488 needs a
-**(488)/(250+488) = 66%** hit rate to break even; the signal delivers 35%.
-
-**(d) The maths, so it is not just this dataset.** TP = X, SL = X, driftless walk: P(win) is
-exactly 1/2 for any X (optional stopping). Break-even needs `0.5 + cost/(2X)`; at X = 300 and
-cost 48 that is **58%**. TP 250 / SL 488 needs 66%. Every version of the idea reduces to one
-question: *is direction better than 50/50?*
-
-### 2.1 The exact structure chosen on 2026-10-27: TP 872 + time exit, whichever first
-
-Fixed target 872 pips, hard time exit 09:15, stop variants, direction = 10-min body (the
-rule baseline the judge must beat), n=388, cost 48 pips:
+Fixed target 872, hard time exit 09:15 whichever comes first, direction = the deterministic
+10-minute body (the baseline the judge must beat), n=388:
 
 | Stop | full-TP rate | any-profit rate | EV/trade | worst day | 2025 / 2026 |
 |---|---|---|---|---|---|
-| **300 fixed** | **17.0%** | 33% | **−39** | **−348** | −74 / −9 |
+| **300 fixed** | **17.0%** | 33% | **−39 pips** | **−348** | −74 / −9 |
 | 436 fixed | 19.6% | 39% | −53 | −484 | −89 / −23 |
 | 600 fixed | 21.1% | 43% | −58 | −648 | −89 / −31 |
 | 872 fixed (1:1) | 22.7% | 48% | −61 | −920 | −81 / −44 |
-| 0.75 x ATR (mixed) | 22.4% | 44% | −47 | −4,746 | −57 / −38 |
+| 0.75 x ATR (mixed) | 22.4% | 44% | −47 | **−4,746** | −57 / −38 |
 | none | 23.5% | 50% | −71 | −13,167 | −72 / −70 |
 
-Break-even, from §6.4: a trade must reach the **full 872** on `(300 + 48) / 1172 = 29.7%` of days.
-The rule baseline manages **17.0%**. The judge's whole job is to close that gap — and the "33%
-win rate" in the same row is the trap: it counts 09:15 partials, not targets.
+Three readings:
 
-Two things fall out of this table:
+1. **Break-even is 29.7%** of trades reaching the full 872 — `(300 + 48) / 1172`. The rule baseline
+   manages **17.0%**. The judge's job is to close that gap.
+2. **The stop width barely moves EV; the target does.** Everything sits between −39 and −61 pips.
+3. **A fixed target with an ATR-scaled stop is a volatility bet.** At ATR $60 the stop is 4,500
+   pips against an 872 target that is unreachable — that is the −4,746 day. Fixed pips on both
+   sides cuts the tail 13x for a small EV gain.
 
-1. **The stop width barely matters; the target is what costs.** Every fixed-stop variant sits
-   between −39 and −61 pips. The target is ~0.8 sigma, so a symmetric barrier is a coin flip and
-   the cost is the whole loss.
-2. **A fixed pip target with an ATR-scaled stop is a volatility bet.** When ATR is $2 the stop is
-   150 pips; when ATR is $60 it is 4,500 pips against an 872-pip target, which is unreachable.
-   That is the source of the −4,746 worst day. Fixed pips on both sides is the coherent version
-   and cuts the tail 13x (−348 vs −4,746) for a small EV gain.
+Same structure but no stop at all, for completeness: TP 150/200/250/300/400 gives win rates
+81/77/72/69/62% at EV −44/−67/−66/−64/−68 pips. **A high win rate is not profit**; the misses pay
+the whole adverse move, worst single day −13,130 pips.
 
----
+### 4.4 Direction at 08:30 is not predictable from the price history
 
-## 3. Is direction better than 50/50 at 08:30 broker? No.
+Eleven features a chartist or an LLM would read at 08:30: position in the 00:00–08:30 range,
+distance to the overnight high/low, last M15 body, gap vs the previous 21:00 close, previous US
+session return, previous day's same-window return, vol regime (ATR/price), last 1h and 4h returns,
+day of week.
 
-Tested on 18 months (n = 382-388), entry strictly after the signal bar closes, repo cost model,
-no look-ahead:
-
-| Rule at 08:30 (prior bars only) | TP | win | EV/trade |
-|---|---|---|---|
-| previous M15 body | 200 | 76% | −158 pips |
-| previous M15 body | 300 | 68% | −160 |
-| previous M15 body | 500 | 57% | −197 |
-| Asian-range break (00:00-08:30) | 300 | — | negative |
-| gap vs previous day 09:15 | 300 | — | negative |
-
-| Rule at 08:40 (10-min body) | TP | win | EV/trade |
-|---|---|---|---|
-| 10-min body | 150 | 81% | −44 pips |
-| 10-min body | 300 | 69% | −64 |
-| 10-min body, body > 50% of range | 300 | 67% | −104 |
-| fade 10-min body | 250 | 51% | −454 |
-
-And with symmetric barriers (TP = SL = 300, 10-min body, entry 08:40): win **48%**, EV
-**−56 pips** = exactly minus the cost. With 0.75 x ATR stop and no TP, EV is +0.03R to +0.12R
-depending on the exit hour — inside the ±0.19R to +0.40R noise band that a 26-anchor placebo
-sweep already showed, so it is not evidence of an edge at this hour specifically.
-
-**Direction-free version (no forecast needed).** OCO bracket: buy-stop and sell-stop 50-150
-pips either side of the 08:30 open, whichever fills first, symmetric TP/SL, other side
-cancelled, honest one-bar confirmation fill (n=388):
-
-| trigger / TP=SL | win | EV/trade |
-|---|---|---|
-| 50 / 400 | 48% | −57 pips |
-| 100 / 400 | 49% | −56 |
-| 100 / 500 | 50% | −40 |
-| 150 / 300 | 49% | −49 |
-
-Identical at every combination, and the same or worse at placebo hours 02:30, 04:30, 10:30,
-12:30, 14:30, 16:30, 18:30 (−47 to −105 pips). **08:30 is not a special hour; the bracket is
-just paying the spread.** (An earlier pass showed +108 pips here — that was a same-bar
-trigger→TP fill artifact. It did not survive a one-bar confirmation.)
-
-### 3.1 Can *anything* known at 08:30 predict the direction? Measured: no.
-
-Eleven candidate features a chartist or an LLM would read off the chart at 08:30 — position
-inside the 00:00-08:30 range, distance to the overnight high/low, last M15 body, gap vs the
-previous 21:00 close, previous US-session return, previous day's same-window return, vol
-regime (ATR/price), last 1h and 4h return, day of week.
-
-**Walk-forward** (expanding window, train on every month before the test month, 383 days):
+**Walk-forward** (expanding window, train on all months before the test month, 383 days):
 
 | Test | Result |
 |---|---|
 | Directional accuracy, barrier days (n=234) | **50.0%** |
-| Single best feature (overnight-range position) | 55.6% ± 7.3pp at n=178 |
-| Logistic model, TP 300, no stop | −36 pips/trade (2025 +36, 2026 −99) |
-| Logistic model, TP 300 / SL 300 | −145 pips/trade |
+| Best single feature (overnight-range position) | 55.6% ± 7.3pp at n=178 |
+| Model, TP 300, no stop | −36 pips/trade (2025 +36, 2026 −99) |
+| Model, TP 300 / SL 300 | −145 pips/trade |
 | Always long / always short, TP 300 | −70 / −95 pips/trade |
 
-A single 2026 hold-out split first showed 67.9% on 84 barrier days. It was luck: the
-month-by-month walk-forward is 50.0%, and the model's own confidence buckets are not monotonic.
-**The direction is not in the price history.** That is the finding, not a modelling failure.
+A single 2026 hold-out first showed 67.9% on 84 days; the month-by-month walk-forward killed it,
+and the model's own confidence buckets are not monotonic. **This is the finding, not a modelling
+failure** — and it is why the judge must be logged and scored rather than admired.
 
----
+### 4.5 Direction-free alternatives are also negative
 
-## 4. What 08:30 broker actually is (context, not a veto)
+OCO bracket, buy-stop and sell-stop either side of the 08:30 open, honest one-bar confirmation
+fill, n=388: trigger/TP=SL of 50/400 → 48% win, −57 pips; 100/400 → 49%, −56; 100/500 → 50%, −40;
+150/300 → 49%, −49. Placebo hours 02:30, 04:30, 10:30, 12:30, 14:30, 16:30, 18:30 are the same or
+worse (−47 to −105). An earlier +108 reading was a same-bar trigger→TP fill artifact.
 
-Broker is fixed UTC+3, so 08:30 broker = **05:30 UTC** all year = 06:30 UK summer / 05:30 UK
-winter. London cash opens 07:00-08:00 UTC. So this is **90-150 minutes before the London open**,
-not 30-90. Published intraday gold work puts the variance minimum exactly there (Frei 2013;
-Vu 2026: widest hour 13:00-14:00 UTC, quietest 21:00-22:00). The "range you can tap" at 08:30
-is the pre-open drift, not the London impulse.
+### 4.6 The SL-lock idea: measured, and it lowers EV
 
-Published support for the rules that would have to carry the direction call is weak: Asian-range
-break picks the side ~50/50 and holds to the close ~55% (Forge, 1-min XAUUSD 2016-2026); a
-pre-registered London-breakout test on 169 days landed at +1.5 standard errors and was killed
-by its own rule. None of this is enough to overcome a 58% break-even.
-
----
-
-## 4b. The SL-lock idea ("at +100 pips, move the stop to +100")
-
-Measured, 08:30 broker, entry 08:40, direction = 10-min body, SL 0.75 x ATR, exit 09:15,
-n=388. `lock X` = once the trade is X pips in profit, the stop moves to entry + X:
+08:30 entry, 10-min body, SL 0.75 x ATR, exit 09:15, n=388. `lock X` = once +X pips in profit,
+stop moves to entry + X:
 
 | TP | lock off | lock 50 | lock 100 | lock 150 | lock 200 |
 |---|---|---|---|---|---|
@@ -201,202 +172,278 @@ n=388. `lock X` = once the trade is X pips in profit, the stop moves to entry + 
 | 872 | −47 | −51 | −46 | −47 | −48 |
 | none | **+16** | −51 | −46 | −47 | −48 |
 
-Win rate does exactly what you expect: 63% → **89%** (lock 50), 82% (lock 100), 76% (150),
-72% (200). Worst single day improves from −4,746 to −3,203 pips. And **EV falls in every
-single cell**, including the only one that was positive.
+Win rate does exactly what it promises: 63% → **89%** (lock 50), 82% (100), 76% (150), 72% (200);
+worst day improves −4,746 → −3,203. **EV falls in every cell.** Mean MFE is 934 pips, so a 100-pip
+giveback is touched on most winners: the lock sells the tail and buys frequency, and in a fixed
+target the tail *is* the profit. Same answer on a different anchor (+87 → −29 at lock 100).
 
-Why: the mean |move| is 872 pips and mean MFE is 934, so a 100-pip giveback gets touched on
-most winners. The lock sells the tail and buys frequency — and in a fixed-TP structure the
-tail *is* the profit. The same test on a different entry anchor gives the same answer (+87 → −29
-at lock 100), so this is not an artifact of the 08:30 hour.
+**Verdict: a risk tool, not an edge tool.** If drawdown matters more than expectancy later, revisit
+deliberately — never ship it as "profit protection".
 
-**Verdict:** the lock is a **risk tool, not an edge tool**. It is correct if you want a
-smoother equity curve and can pay ~0.5-1.0 pip/trade in expectancy for it; it is wrong if the
-goal is profit. Do not combine it with a 872-pip target — the target is almost never reached,
-so you are running a 100-pip system with a 872-pip label.
+### 4.7 Carried over from the retired 05:30 system (still binding on how we judge this one)
+
+| Finding | Number | Why it still matters |
+|---|---|---|
+| Exit length is the big lever | 06:45 exit +0.079R → 07:45 +0.310R (PF 1.52, t 2.21, n=168) | Capping winners early is the failure mode; it informed the 09:15 choice |
+| A 2R take-profit costs edge | 2.0R +0.144R vs none +0.310R; 3.0R +0.347R | Supports "no early cash-out" logic, and flags that our fixed target is a compromise |
+| The edge lives in the tail | 42% win, 32% ≥1R, 10% ≥3R, top 10 winners = 29% of gross | Any judge that cuts winners at +0.5R destroys it |
+| Body filter peak at 0.4 | 0.0 +0.076, 0.2 +0.163, 0.3 +0.260, **0.4 +0.310**, 0.5 +0.255, 0.6 +0.135 | We now set 0.0 because the judge decides (§6.1) — that is a deliberate, unmeasured trade-off |
+| Previous-M15 rule alone has no edge | −0.002R, n=381; as an AND-filter +0.548R but n=88, in-sample | Do not re-propose it as the direction engine |
+| **The anchor itself is noise** | 16-anchor sweep at fixed 125-min hold: −0.187 to +0.400, only 2 clear t>2. **05:30 UTC (= 08:30 broker) = +0.004R, t 0.03** | The chosen hour is an owner decision, not a measured edge. Recorded so the next result is not oversold |
+| Realistic shape | ~42% win, worst losing streak 6, ~2.2 trades/week | A five-day quiet stretch is normal, not a bug |
 
 ---
 
-## 5. Options
+## 5. Options considered
 
 | # | Option | Pros | Cons | Verdict |
 |---|---|---|---|---|
-| **A** | Fixed-pip TP at 08:30, direction from a rule (prev M15 body / 10-min body) | simple, one trade/day, matches the observed range | measured −44 to −219 pips/trade across every TP and rule; needed 58-66% win, delivered 34-48% | **Reject** |
-| **B** | Fixed-pip TP, no stop, hold until target hit | very high win rate (81%+); psychologically pleasant | unbounded tail: worst −13,130 pips = 50x target; one day erases a quarter; negative EV | **Reject** |
-| **C** | Direction-free OCO bracket at 08:30 | no forecast needed; removes the "get direction right" problem entirely | −40 to −65 pips/trade at every setting; no better than placebo hours | **Reject** |
-| **D** | LLM (Gemini/GPT/Opus/Kimi) as direction judge at 08:30 | can read news/regime context; cheap to try; not architecturally blocked | walk-forward on the same features a chartist would read = **50.0%**; cannot be backtested; needs **381 days** to distinguish 55% from 50% at 95% — 1.5 years at one trade/day, and 4,900 for 52%; an LLM's output is not reproducible, so the forward test cannot be re-run | **Rejected — not reproducible, so it can never be scored** |
-| **E** | Jev as entry/direction judge | can be used as an entry judge — the code restricts it, the model does not; already integrated, bounded output, reproducible (pinned version + hashed prompt) | same 50.0% information problem: it reads the same chart, and nothing in this repo has found an edge there | **Chosen — live (demo), min size, §6** |
-| **F** | SL-lock ("at +100 pips move stop to +100") | win rate 63% → 82-89%; worst day −4,746 → −3,203 pips | EV falls in every cell, including the only positive one (+16 → −46) | **Risk tool, not an edge — not used** |
-| **G** | No direction call: bracket, always-long, or don't trade | no model needed | bracket −40 to −65 pips/trade; always-long −70; not trading earns nothing | **Rejected** |
+| **A** | Fixed-pip TP, direction from a rule (prev M15 / 10-min body) | simple, one trade/day, matches the observed range | −44 to −219 pips/trade across every TP and rule; needs 58–66% win, delivers 34–48% | **Reject** |
+| **B** | Fixed TP, no stop, hold to target | 81%+ win rate | unbounded tail (−13,130 pips = 50x target), negative EV | **Reject** |
+| **C** | Direction-free OCO bracket | removes the direction problem | −40 to −65 pips at every setting; no better than placebo hours | **Reject** |
+| **D** | Chat LLM (Gemini/GPT/Opus/Kimi) as direction judge | can read news/regime; cheap | unreproducible, so it can never be scored; needs 381 trades to separate 55% from 50% | **Reject** |
+| **E** | **Jev as live entry judge**, pip target + time exit | reproducible (pinned version, temp 0, hashed prompt); already integrated; bounded output | no measured edge yet; the structure starts 39 pips/trade behind | **Chosen — §6** |
+| **F** | SL-lock / break-even move | win rate 63→89%, smaller worst day | EV down in every cell, including the only positive one | **Risk tool only — not used** |
+| **G** | Nothing: log 08:30 and don't trade | zero risk | no income, no fills, no scheduler evidence | **Rejected** (owner wants live) |
 
+Why the judge is Jev and not a chat model: reproducibility. A chat model's answer changes between
+runs even at temperature 0 across versions, so a forward test cannot be re-derived. Jev runs
+pinned, with a strict JSON contract, a timeout and a deterministic fallback. That is the only
+reason it is allowed in the order path.
 
 ---
 
-## 6. The plan — live entry judge, demo account, one trade/day
+## 6. The plan
 
-**Decision (2026-10-27): no shadow phase. The entry judge goes live on the demo account from
-the first trade.** The account holds no real capital, so "live" buys the one thing a shadow log
-cannot: real fills, real spread, real slippage, and the real scheduler path (bar timing,
-single-flight, calendar gate). It does **not** buy evidence — 30 demo trades prove nothing
-statistically, so the rules below are about *stopping bad ideas cheaply*, not about earning
-permission to start.
-
-**6.1 Entry — 08:30 broker**
+### 6.1 Configuration
 
 | Setting | Value | Why |
 |---|---|---|
-| `entryTimeBroker` | **`08:30`** | decided anchor; signal window = the two M5 bars 08:30-08:40, entry at the second bar's close |
+| `entryTimeBroker` | **`08:30`** | decided anchor; signal window = the two M5 bars 08:30–08:40, entry at the second bar's close |
 | `exitTimeBroker` | **`09:15`** | the window the 872-pip average was measured over; validator requires exit > entry + 10 min |
 | `takeProfitPips` | **`872`** | the measured mean move, kept by decision. Hit first → done for the day |
-| `slPips` | **`300`** | fixed 300 pips ($3.00/oz). Measured best of the stop variants and 13x smaller tail than 0.75xATR (§2.1) |
+| `slPips` | **`300`** | fixed 300 pips ($3.00/oz). Best measured stop variant, 13x smaller tail than 0.75xATR (§4.3) |
 | `takeProfitR` | blank | retired for this strategy; `takeProfitPips` takes precedence when both are set |
 | `minBodyAtr` | **`0.0`** | the judge decides; a second filter would make the result unattributable. `NO_TRADE` *is* the filter |
+| `notifySkips` | `true` | skips and `NO_TRADE` days should be visible, not silent |
 
 **Exit rule: TP 872 pips or 09:15, whichever comes first.** One trade per day; after the TP fills
-the runner does nothing until tomorrow. Within a single M5 bar that touches both levels, the
-**stop wins** — the conservative assumption the study already uses, and the only one that cannot
-flatter the result.
+the runner does nothing until tomorrow. Inside a single M5 bar that touches both levels the
+**stop wins** — conservative, and the same assumption the study uses.
 
-**This is a decision against the §2 evidence, deliberately.** With a rule-based direction the
-same structure measures **−39 pips/trade** (§2.1); the entry judge has to overcome ~39 pips of
-structural cost before it earns anything. Written down now so no later result is judged against
-a friendlier bar.
+The global 16-bar (4 h) time stop does **not** clip this trade: entry 08:40 + 4 h = 12:40 broker,
+well past the 09:15 exit.
 
+**This is a decision against the §4 evidence, deliberately.** The same structure measures −39
+pips/trade with a rule-based direction, and needs a 29.7% full-target rate against a 17.0%
+baseline. Written here so no later result is judged against a friendlier bar.
 
-**6.2 The judge (Jev, one bounded call, one trade/day)**
+### 6.2 The judge (Jev, one bounded call, one trade/day)
 
-- Positioned as an **entry judge** — a separate use of the model from the existing exit path,
-  not a change to it.
-- Inputs, all available at 08:30: last 12 M5 bars and the 00:00-08:30 range, ATR(14, M15) and its
-  20-day percentile, previous-day close and previous US-session return, DXY + US 10y direction
-  over the same window, minutes to the next red-calendar event, day of week. Nothing after 08:40.
-  Same feature set as the §3.1 baseline so the two are comparable.
-- Output, strictly: `LONG | SHORT | NO_TRADE` + confidence 0-1 + one-line reason. No sizing, no
+- Positioned as an **entry judge** — a separate use of the model from the existing exit path, not
+  a change to it.
+- Inputs, all available at 08:30: last 12 M5 bars and the 00:00–08:30 range, ATR(14, M15) and its
+  20-day percentile, previous-day close and previous US-session return, DXY + US 10y direction over
+  the same window, minutes to the next red-calendar event, day of week. Nothing after 08:40. Same
+  feature set as §4.4 so the judge and the baseline stay comparable.
+- Output, strictly: `LONG | SHORT | NO_TRADE` + confidence 0–1 + one-line reason. No sizing, no
   stop, no target.
 - Pinned model version, temperature 0, prompt text hashed into the `setup_decisions` row, so every
   trade is re-derivable. `NO_TRADE` is a first-class answer — expected often (41% of days never
-  reach a 300-pip barrier at all).
-- If Jev times out or returns unparseable output → `NO_TRADE`, never a default side. A silent
-  fallback to "long" is how a judge quietly becomes a coin flip with extra steps.
+  reach even a 300-pip barrier).
+- Timeout or unparseable output → `NO_TRADE`, **never** a default side. A silent fallback to "long"
+  is how a judge quietly becomes a coin flip with extra steps.
 
-**6.3 Exits — and the answer on mid-trade stops**
+### 6.3 Exits — and the answer on mid-trade stops
 
-**No SL adjustment mid-trade.** The stop stays at its 300-pip level. The trade ends in exactly
-three ways, whichever fires first: **TP at 872 pips**, **stop at 300 pips**, or the **09:15 time
-exit**. Nothing moves the stop, ever, for this strategy.
+**No SL adjustment mid-trade, ever, for this strategy.** The stop stays at its 300-pip level. The
+trade ends in exactly three ways, whichever fires first: **TP at 872**, **stop at 300**, or the
+**09:15 time exit**.
 
-Note the asymmetry that follows and is intended: a winner pays +872, a loser costs −300. That is
-the structure you asked for, and it needs **29.7%** of trades to reach the full target just to
-break even after cost (`(300 + 48) / 1172`). The rule baseline reaches it on **17.0%** of days, so
-the judge has to nearly double the full-target rate before this structure pays — see §2.1 for the
-whole surface. Partial profits at 09:15 do not count towards that number; they are what makes a
-"33% win rate" coexist with −39 pips.
+A winner pays +872, a loser costs −300. That needs **29.7%** full-target rate to break even after
+cost; the rule baseline reaches **17.0%** (§4.3). Partial profits at 09:15 do not count toward that
+— they are what lets a "33% win rate" coexist with −39 pips.
 
-Measured, 08:30 entry, n=388 (§4b): every lock variant lowers EV, including the only positive
-cell (+16 → −46 pips at lock 100), while raising the win rate to 82-89%. It is a risk tool, not
-a profit mechanism. If drawdown matters more than expectancy later, it gets revisited
-deliberately — not silently shipped as "profit protection".
+Two live-config facts, checked 2026-10-27:
 
-Two live-config facts this depends on, checked today:
-
-- `trailingStopEnabled = **False**` in the live risk config, so nothing moves the stop now.
-- If it is ever set to `true`, `main.py` wires it into `LifecycleConfig.trailing_enabled` and
-  `_trail_one` runs for **every** open position with **no method gate** — ST legs included. That
-  is a landmine: flipping a global flag for the main strategy would silently start trailing ST
-  trades at 2.0 x ATR with a 10-point break-even buffer. Any future trailing work must gate on
+- `trailingStopEnabled = **False**`, so nothing moves the stop today.
+- If it is ever set to `true`, `main.py:233` wires it into `LifecycleConfig.trailing_enabled` and
+  `_trail_one` runs for **every** open position with **no method gate** — ST legs included, at
+  2.0 x ATR with a 10-point break-even buffer. Any future trailing work must gate on
   `method == "session_transition"` first.
 
-**6.4 Risk and stopping rules (fixed before trade 1)**
+### 6.4 Sizing and stopping rules (fixed before trade 1)
 
-- Size: `riskPerTradePct` as configured on the demo account; minimum lots. One ST trade per day,
-  no re-entry after a stop on the same day.
-- **The metric is the full-target hit rate**, not the win rate. With TP 872 / SL 300 and 48 pips
-  of cost, break-even is `p = (300 + 48) / (872 + 300) = 29.7%` — call it **30%**. Anything above
-  that is real, anything below is a slow leak, and a 70% win rate made of 09:15 partials is still
-  a leak.
+- Sizing is shared with the core strategy: `riskPerTradePct = 0.5` against a 300-pip ($3.00/oz)
+  stop. At a $10,000 demo balance that is ≈0.166 lots. **Check before trade 1:** on a small
+  balance the 0.01 minimum lot binds and effective risk exceeds 0.5% — note it, don't discover it.
+- One ST trade per day, no re-entry after a stop, a TP, or a manual close.
+- **The metric is the full-target rate**, not the win rate: `exit_price >= entry + 872` (any close
+  reason). Break-even 29.7%; at 80 pips of real cost it is 32.4%.
 - Review checkpoints, pre-registered:
-  - **30 trades** — is the judge trading, and is the log complete (side, confidence, hash,
-    outcome, which exit fired)? A judge that only ever says `NO_TRADE` or only `LONG` is broken,
-    not cautious.
-  - **60 trades** — kill if the full-target rate is **< 22%**. At 10-13 successes in 60 the interval
-    is wide, so this is a spend-control rule, not a verdict: the point is to stop paying for a
-    hypothesis that cannot reach 30%, not to prove anything.
+  - **30 trades** — is the judge trading, and is the log complete (side, confidence, hash, outcome,
+    which exit fired)? A judge that only ever says `NO_TRADE`, or only `LONG`, is broken, not
+    cautious.
+  - **60 trades** — kill if the full-target rate is **< 22%**. With 10–13 successes in 60 the
+    interval is wide, so this is spend control, not a verdict: stop paying for a hypothesis that
+    cannot reach 29.7%.
   - **120 trades** — continue only at **≥ 30%**; below that, stop and keep the log.
   - **381 trades** — the real decision: the rate plus its confidence interval has to sit above
-    30% net of the *measured* spread.
-- Hard floor: cumulative **−5% of balance** at any point → stop the strategy and review, regardless
-  of trade count.
-- Nothing gets scaled up on a hot streak; the sample-size arithmetic does not care about streaks.
+    break-even, net of the *measured* spread.
+- Hard floor: cumulative **−5% of balance** at any point → stop and review, regardless of count.
+- Nothing scales up on a hot streak; the sample arithmetic does not care about streaks.
 
-**6.5 What not to build**
+### 6.5 What we will not do
 
-- No SL-lock / trailing / break-even move on this strategy (§4b, §6.3).
-- No second entry window, no extra symbol, no sizing changes until 381 trades.
-- No re-entry after the TP or the stop has fired on the same day.
-
+- No SL-lock, trailing, or break-even move on this strategy (§4.6, §6.3).
+- No second entry window, extra symbol, or sizing change until 381 trades.
+- No lowering `minBodyAtr` to make a particular day trade — the 0.0 here is because the judge
+  decides, not because a filter looked inconvenient.
+- No "hold until the chart looks done". The exit is a number chosen before the entry.
+- No simultaneous multi-parameter changes. The 2026-10-26 edit changed anchor and exit at once, and
+  the outcome is now unattributable to either.
+- No conclusions from one day's chart, in either direction. The 2026-10-27 skip is the proof: it
+  looked like a missed profit and was a saved loss.
 
 ---
 
-## 7. Manual intervention from MT5 (you are watching the trade yourself)
+## 7. Manual intervention from MT5 (you watch the trade yourself)
 
-Verified against the running code, not assumed:
+Verified against the running code:
 
 | Your action in MT5 | What the code does | Log |
 |---|---|---|
-| **Close the trade yourself** | Runner's 09:15 pass gets `closed=False`, logs "already closed by broker/manual", marks the ticket done so it never re-sends. The reconcile pass sees the ticket gone from the broker → `_resolve_missing` → matches the deal → `record_close(close_reason="broker-close")` with the real fill price, real P&L, MFE/MAE and R, and links it back to the decision row | `broker-close`: matched deal … — the trade counts, honestly |
-| **Move SL/TP yourself** | `position.sl` is broker truth and becomes the working stop; `initialSl` stays frozen at open so `rMultiple` stays honest. Trailing is off (§6.3), so nothing reverts your edit | `modify` (yours) or none |
+| **Close the trade yourself** | Runner's 09:15 pass gets `closed=False`, logs "already closed by broker/manual", marks the ticket done so it never re-sends. Reconcile sees the ticket gone → `_resolve_missing` → matches the deal → `record_close(close_reason="broker-close")` with real fill price, real P&L, MFE/MAE and R, linked to the decision row | `broker-close`: matched deal … — the trade counts, honestly |
+| **Move SL/TP yourself** | `position.sl` is broker truth and becomes the working stop; `initialSl` stays frozen at open so `rMultiple` stays honest. Trailing is off, so nothing reverts your edit | `modify` (yours) or none |
 | **Close half the position** | **Not reconciled.** The ticket survives, so `_resolve_missing` never runs and the leg keeps the original `lots`. R, P&L attribution and open risk are then overstated for the remainder | nothing — silent |
-| **Open your own gold trade** | Adopted as `externally-opened` and managed like any other; the ST runner filters `method == session_transition`, so it will **never** close your manual trade at 09:15 | `adopt` |
-| **Close, then want back in the same day** | Blocked by design: `_handled_date` permits one decision per broker day. The runner will not re-enter until tomorrow | — |
-| **Close during a broker hiccup** | Deal history unreadable → leg stays open and retries. If it never resolves, the close is recorded as `unknown-exit` with `pnl=0.0`, `rMultiple=0.0` | `unknown-exit` |
+| **Open your own gold trade** | Adopted as `externally-opened` and managed; the ST runner filters `method == session_transition`, so it will **never** close your manual trade at 09:15 | `adopt` |
+| **Close, then want back in the same day** | Blocked by design: `_handled_date` allows one decision per broker day | — |
+| **Close during a broker hiccup** | Deal history unreadable → leg retries. If never resolved, recorded as `unknown-exit` with `pnl=0.0`, `rMultiple=0.0` | `unknown-exit` |
 
-**Two things to fix before this goes live, both small:**
+Two fixes required, both small (§9.3): **volume reconciliation** for partial closes, and
+**excluding `unknown-exit` rows** from the full-target rate.
 
-1. **Volume reconciliation.** On each reconcile, if `position.volume < leg.lots`, record a `note` and update the leg's lots (or split it), so R and open risk track the remainder. Without it, a single partial close silently corrupts the forward test — the one number this whole plan is being judged on.
-2. **`unknown-exit` must not count as a loss.** Tag those rows and exclude them from the full-target rate, or a broker-history lag will quietly look like a losing trade. Target rate = `exit_price >= entry + 872` (any close reason), so a manual close just below the target counts as a miss, which is correct.
-
-**Operating rule while you have your hands on it:** every manual close is a recorded data point, so close whatever you like — but do not manually enter a second trade and then count it in the stats. The forward test only measures what the judge decided.
-
----
-
-## 8. Open items
-
-- **Live spread at 08:30 broker** is unmeasured. Everything above uses the repo model
-  (`spread 0.30` + `slippage 0.08/side` + commission = 48 pips round trip). Because the target is
-  wide and the stop is tight, cost moves the bar directly: break-even is
-  `p = (300 + cost) / 1172` — **29.7%** at 48 pips, **32.4%** at 80 pips. Pre-London fills on a
-  market entry are the number to measure first.
-- **Pip definition:** "1 pip = $0.01" is VT's quoting convention, not a market standard. All
-  figures here are in that unit, so `872 pips = $8.72/oz`; at 0.01 lots (1 oz) that is $8.72 per
-  trade — the numbers are small in dollars no matter how large they look in "pips".
-- **2026-10-27 entry** remains correctly skipped; see the companion plan.
-- **Calendar gate:** 08:30-09:15 broker may fall inside the red-news blackout on CPI/NFP/FOMC
-  days. If it does, the judge never fires on exactly the days its direction call would be most
-  interesting. Decide before code: block (current behaviour, and the evidence supports blocking)
-  or trade at reduced size. Recommendation: block, and log the blocked day so the sample is
-  explicit about what it excludes.
-- **Slot conflict:** ST and the main strategy can both want a position at 08:30. `maxPositionsPerSymbol`
-  decides; confirm the live value before wiring the entry judge, otherwise the judge's trade can
-  be silently dropped by a risk gate and the log will look like `NO_TRADE`.
+**Operating rule:** every manual close is a recorded data point, so close whatever you like — but
+do not manually enter a second trade and then count it. The forward test only measures what the
+judge decided.
 
 ---
 
-## 9. Implementation checklist (for when code changes are approved — not now)
+## 8. Forward test protocol
 
-Facts gathered while writing this plan, so the next session does not re-discover them:
+- **Pre-register** §6.1 before the first live entry; record the date in this file when done.
+- **Sample:** 30 trades minimum before any judgement (≈14 weeks at ~2.2/week). A week or ten trades
+  says nothing — that is what the 60/120/381 checkpoints are for.
+- **Continue if:** full-target rate ≥ 30% at 120 trades, mean net pips > 0, and no trade exceeds
+  configured risk (execution sanity).
+- **Stop if:** < 22% at 60 trades, two consecutive 20-trade windows negative, or the strategy cannot
+  place a trade for > 10 consecutive weekdays while enabled (broken, not "quiet"), or the −5%
+  floor is hit.
+- **Do not** change anything mid-sample because of one day. New ideas go to a note, not the config.
+- Track per-trade pips and R, not currency; sizing is shared with the core strategy.
+
+---
+
+## 9. Implementation checklist (not started)
+
+### 9.1 The strategy and the judge
 
 | File | What it needs |
 |---|---|
-| `backend/app/db/models.py` (~124) | `SessionTransitionConfig`: add `entryJudgeMode` (`off`/`live`), `takeProfitPips: int \| None`, `slPips: int \| None`, + judge model id. `takeProfitPips` takes precedence over `takeProfitR` when set; defaults keep every existing config valid |
-| `backend/app/session_transition/strategy.py` | `decide_signal` currently owns the direction; the judge must replace the direction, with `NO_TRADE` → `Skip("judge-no-trade")`. Stop/target distances become pip-based; stop wins a same-bar tie. Keep the deterministic path untouched for study parity |
-| `backend/app/session_transition/runner.py` | build the judge input from bars that are closed at 08:30; enforce one call per day; treat timeout/unparseable as `NO_TRADE`; treat TP fill as terminal for the day |
-| `backend/app/live/exit_judge.py` (~301) | reuse `apply_decision` parsing/bounds for the entry call — same strict JSON contract, same timeout discipline |
-| `backend/app/live/lifecycle.py` (~696) | the exit-judge branch currently applies to **all** methods, ST included. With Jev on the entry, exclude ST from the *exit* judge so each leg has exactly one model call and the outcome is attributable |
-| `backend/app/live/lifecycle.py` (~1463) | `_trail_one` has no method gate; `main.py:233` wires `trailingStopEnabled` globally. Gate on `method == "session_transition"` before anyone enables trailing |
-| `backend/scripts/session_transition_study.py` | add `--entry 08:30 --exit 09:15` to the documented examples so §2/§3 reproduce in one command |
-| `backend/app/live/lifecycle.py` (~1138 `/ ~1050) | manual-intervention gap §7: reconcile a shrinking `position.volume` against `leg.lots` and record it (partial close), otherwise R and open risk go stale |
+| `backend/app/db/models.py` (~124) | `SessionTransitionConfig`: add `entryJudgeMode` (`off`/`live`), `takeProfitPips: int \| None`, `slPips: int \| None`, judge model id. `takeProfitPips` takes precedence over `takeProfitR`; defaults keep existing configs valid |
+| `backend/app/session_transition/strategy.py` | `decide_signal` owns the direction today; the judge must replace the direction, with `NO_TRADE` → `Skip("judge-no-trade")`. Stop/target distances become pip-based; stop wins a same-bar tie. Keep the deterministic path intact for study parity |
+| `backend/app/session_transition/runner.py` | build the judge input from bars closed at 08:30; one call per day; timeout/unparseable → `NO_TRADE`; a TP fill is terminal for the day |
+| `backend/app/live/exit_judge.py` (~301) | reuse `apply_decision` parsing/bounds and the timeout discipline for the entry call — same strict JSON contract |
 
-Live config to change when code lands (one write to Mongo `config/_id="risk"`):
-`sessionTransition = {entryTimeBroker: "08:30", exitTimeBroker: "09:15", minBodyAtr: 0.0,
-takeProfitPips: 872, slPips: 300, takeProfitR: null, entryJudgeMode: "live"}` — and remember the
-scheduler resolves cutoffs at wiring, so **restart the backend** after the change.
+### 9.2 Clock hardening (carried over, still needed)
+
+| File | What it needs |
+|---|---|
+| broker connect path | **Boot check:** compare `symbol_info_tick(symbol).time` to `now_utc`; if it differs from `MT5_SERVER_UTC_OFFSET_HOURS` by > ~20 min, log an error and send one Telegram line. One function, one test, no runtime cost |
+| `frontend/src/components/settings/RiskEditor.tsx` (~543) | One sentence under the ST block: "Times are the broker server clock, fixed at UTC+3. `08:30` = `05:30 UTC` year-round; the UK changing clocks does not move this." |
+
+### 9.3 Manual-intervention gaps
+
+| File | What it needs |
+|---|---|
+| `backend/app/live/lifecycle.py` (~1050 / ~1138) | Reconcile a shrinking `position.volume` against `leg.lots` and record it (partial close); otherwise R and open risk go stale |
+| analysis query | Exclude `close_reason="unknown-exit"` rows from the full-target rate instead of counting them as losses |
+
+### 9.4 Keep the study honest
+
+| File | What it needs |
+|---|---|
+| `backend/scripts/session_transition_study.py` | add `--entry 08:30 --exit 09:15` to the documented examples, and a **pip-based TP mode** (today it only supports `--rr`) so §4.3 reproduces from a clean checkout instead of a throwaway script |
+
+### 9.5 Live config write (one Mongo update) and restart
+
+```js
+// config/_id = "risk"
+sessionTransition = {
+  enabled: true,
+  entryTimeBroker: "08:30",
+  exitTimeBroker:  "09:15",
+  minBodyAtr:      0.0,
+  takeProfitPips:  872,
+  slPips:          300,
+  takeProfitR:     null,
+  entryJudgeMode:  "live",
+  notifySkips:     true
+}
+```
+
+**Restart the backend after the write** — scheduler cutoffs and lifecycle trailing resolve once at
+wiring, so a hot config edit does not move the 09:15 exit.
+
+---
+
+## 10. Open items
+
+- **Live spread at 08:30** is unmeasured; everything here uses the repo model (48 pips round trip).
+  Because the target is wide and the stop tight, cost moves the bar directly: break-even `p =
+  (300 + cost) / 1172` — 29.7% at 48 pips, 32.4% at 80. Measure the pre-London market entry first.
+- **Calendar gate:** 08:30–09:15 may fall inside the red-news blackout on CPI/NFP/FOMC days. If it
+  does, the judge never fires on exactly the days that matter most. Recommendation: block (current
+  behaviour, evidence-supported) and log the blocked day so the sample says what it excludes.
+- **Slot conflict:** ST and the core strategy can both want a position at 08:30. `maxPositionsPerSymbol`
+  decides; confirm the live value before wiring, or a risk gate will silently drop the judge's trade
+  and the log will look like `NO_TRADE`.
+- **Pip definition:** "1 pip = $0.01" is VT's quoting convention, not a market standard. All figures
+  here are in that unit: 872 pips = $8.72/oz, i.e. $8.72 per 0.01 lot. Small in dollars however large
+  it looks in pips.
+- **Target drift:** 872 was measured over 39 days whose monthly mean ranged 238–2,228 pips (§4.1).
+  Re-measure at trade 120 and decide then whether to re-fix it. Do not re-fit it mid-sample.
+
+---
+
+## 11. Appendix — reproduction
+
+From `backend/`:
+
+```powershell
+# the structure this plan uses (08:30 anchor, 09:15 exit)
+uv run python scripts/session_transition_study.py --entry 08:30 --exit 09:15 --min-body 0.4 --to 2026-10-27
+# the retired 05:30 / 07:45 variant, for the carried-over evidence in §4.7
+uv run python scripts/session_transition_study.py --entry 05:30 --exit 07:45 --min-body 0.4 --to 2026-10-27
+# the original 06:30 anchor used by the 2026-10-25 design
+uv run python scripts/session_transition_study.py --entry 06:30 --exit 07:45 --min-body 0.4 --to 2026-10-27
+```
+
+The 872-pip tables, the walk-forward direction model, the bracket and the SL-lock numbers came from
+read-only probes over the same M5/M15 store (no MT5, no network) and are **not yet in `scripts/`** —
+item §9.4. Until they are, treat them as reproducible only by re-deriving from the store, not by
+trusting a file.
+
+Live state on 2026-10-27, read from Mongo `config/_id="risk"`: `sessionTransition =
+{05:30, 06:45, 0.4, 0.75, TP 2.0, notifySkips true}`, `trailingStopEnabled=false`,
+`exitJudgeMode=live`, `exitJudgeModel=typesafe-ai/jev-1.14.0`, `exitJudgeLossFloorR=-1.0`,
+`riskPerTradePct=0.5`. **None of §6.1 is applied yet.**
+
+### 11.1 Superseded decisions (do not re-apply)
+
+| Was | Now | Why it died |
+|---|---|---|
+| `entryTimeBroker 05:30` | `08:30` | Owner decision. (The 10-26 change was justified by a DST premise that does not hold — §2.) |
+| `exitTimeBroker 07:45`, no TP | `09:15` + TP 872 | Exit was measured on the 05:30 entry; the 08:30 trade has its own window and target |
+| "Shadow candidates" / shadow phase | Live judge from trade 1 | Demo account; shadow cannot produce fills or the real scheduler path |
+| Previous-M15 confirmation as a live filter | Not adopted | No edge alone (−0.002R), only as an in-sample AND-filter at n=88 (§4.7) |
