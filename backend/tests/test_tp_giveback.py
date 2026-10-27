@@ -116,3 +116,103 @@ def test_config_rejects_nonsense_values() -> None:
         LifecycleConfig(tp_giveback_arm_r=-0.1, tp_giveback_r=0.3)
     with pytest.raises(ValueError):
         LifecycleConfig(tp_giveback_arm_r=0.2, tp_giveback_r=0.0)
+
+
+def _miss_position() -> PositionData:
+    """The 2026-10-27 short: entry 4005.04, SL 4014.6033, TP 3986.4235."""
+    return PositionData(
+        ticket=864466991,
+        symbol="XAUUSD-VIP",
+        side="short",
+        volume=0.37,
+        price_open=4005.04,
+        sl=4014.603260716096,
+        tp=3986.423478567808,
+        time_ms=1793079001319,
+        profit=0.0,
+        swap=0.0,
+    )
+
+
+def _miss_leg() -> dict[str, object]:
+    return {
+        "ticket": "864466991",
+        "direction": "short",
+        "entry": 4005.04,
+        "sl": 4014.603260716096,
+        "tp": 3986.423478567808,
+        "riskInputs": {"atr": 6.85, "slDistance": 9.5633},
+    }
+
+
+def test_arm_032_catches_the_0304r_miss_that_020_missed() -> None:
+    # Best print 3989.33 leaves (3989.33 - 3986.4235) / 9.5633 = 0.304R to TP.
+    best = 3989.33
+    # Retrace (3991.30 - 3989.33) / 9.5633 = 0.206R >= 0.20R.
+    arm_32 = _manager(0.32, 0.20)
+    arm_32._excursion["864466991"] = best
+    assert arm_32._tp_give_back(_miss_position(), _miss_leg(), _quote(3991.30)) is True
+
+    arm_20 = _manager(0.20, 0.20)
+    arm_20._excursion["864466991"] = best
+    assert arm_20._tp_give_back(_miss_position(), _miss_leg(), _quote(3991.30)) is False
+
+
+def test_broker_tp_wins_over_the_frozen_leg() -> None:
+    from dataclasses import replace
+
+    mgr = _manager(0.20, 0.30)
+    mgr._excursion["7"] = 4111.64  # 0.04R from the broker TP
+    position = _position()
+    leg = _leg()
+    leg["tp"] = 4100.0  # stale frozen target: 1.16R away
+    assert mgr._tp_give_back(position, leg, _quote(4114.7)) is True
+    # no broker TP -> fall back to the frozen leg -> not armed
+    assert mgr._tp_give_back(replace(position, tp=0.0), leg, _quote(4114.7)) is False
+
+
+def test_risk_uses_entry_to_initial_stop_not_the_prefill_proposal() -> None:
+    # Fill-based risk 10.0; the pre-fill proposal says 5.0. Best leaves 3.0 to
+    # TP (0.30R actual, 0.60R on the proposal), so only the fill basis arms.
+    position = PositionData(
+        ticket=8,
+        symbol="XAUUSD-VIP",
+        side="short",
+        volume=0.1,
+        price_open=100.0,
+        sl=110.0,
+        tp=90.0,
+        time_ms=0,
+        profit=0.0,
+        swap=0.0,
+    )
+    leg: dict[str, object] = {
+        "ticket": "8",
+        "direction": "short",
+        "entry": 100.0,
+        "sl": 110.0,
+        "tp": 90.0,
+        "riskInputs": {"slDistance": 5.0},
+    }
+    mgr = _manager(0.32, 0.20)
+    mgr._excursion["8"] = 93.0
+    assert mgr._tp_give_back(position, leg, _quote(95.5)) is True
+
+
+def test_st_legs_are_never_touched() -> None:
+    from app.session_transition.strategy import ST_METHOD
+
+    mgr = _manager(0.20, 0.30)
+    mgr._excursion["7"] = 4111.64
+    leg = _leg()
+    leg["method"] = ST_METHOD
+    assert mgr._tp_give_back(_position(), leg, _quote(4114.7)) is False
+
+
+async def test_st_legs_never_trail() -> None:
+    from app.session_transition.strategy import ST_METHOD
+
+    mgr = object.__new__(LifecycleManager)
+    leg = _leg()
+    leg["method"] = ST_METHOD
+    assert await mgr._trail_one(_position(), leg, _quote(4114.7), now_ms=0) == "held"

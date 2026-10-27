@@ -233,7 +233,8 @@ reason it is allowed in the order path.
 
 **Exit rule: TP 872 pips or 09:15, whichever comes first.** One trade per day; after the TP fills
 the runner does nothing until tomorrow. Inside a single M5 bar that touches both levels the
-**stop wins** — conservative, and the same assumption the study uses.
+**stop wins** — conservative, and the same assumption the study uses (a live broker may fill the
+resting TP first, which biases the study slightly against us: 1 trade in 388).
 
 The global 16-bar (4 h) time stop does **not** clip this trade: entry 08:40 + 4 h = 12:40 broker,
 well past the 09:15 exit.
@@ -476,6 +477,10 @@ remaining `slAtrMultiple: 0.75` is inert while `slPips` is set — it is left at
 - **Pip definition:** "1 pip = $0.01" is VT's quoting convention, not a market standard. All figures
   here are in that unit: 872 pips = $8.72/oz, i.e. $8.72 per 0.01 lot. Small in dollars however large
   it looks in pips.
+- **Defaults are still the legacy block.** `SessionTransitionConfig` and the UI
+  `DEFAULT_RISK_CONFIG` keep `06:30 / 07:45 / 0.4 / 0.75 / 2R / judge off`, so "Reset to defaults" in
+  Settings restores the retired anchor, not §6.1. The live values are an operator override stored in
+  Mongo. Do not press that button mid-sample unless you mean to retire this configuration.
 - **Target drift:** 872 was measured over 39 days whose monthly mean ranged 238–2,228 pips (§4.1).
   Re-measure at trade 120 and decide then whether to re-fix it. Do not re-fit it mid-sample.
 

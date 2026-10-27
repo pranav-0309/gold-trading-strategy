@@ -1468,10 +1468,18 @@ class LifecycleManager:
         Arms only once the best print is within ``tp_giveback_arm_r`` of the
         take profit, so a trade that is not about to finish is never touched.
         It closes; it never moves a stop, so it cannot widen risk.
+
+        TP is broker truth (``position.tp``) so a manual edit is honoured; the
+        frozen leg is only a fallback. Risk is the fill-based entry-to-initial-
+        stop distance (the same basis as ``_r_now`` and the exit judge), not the
+        pre-fill proposal distance.
         """
         arm_r = self._config.tp_giveback_arm_r
         give_r = self._config.tp_giveback_r
         if arm_r is None or give_r is None:
+            return False
+        # ST legs exit only at TP / SL / the strategy's own time exit.
+        if leg.get("method") == ST_METHOD:
             return False
         ticket = str(position.ticket)
         best = self._excursion.get(ticket)
@@ -1482,21 +1490,30 @@ class LifecycleManager:
             return False
         raw_entry = leg.get("entry", position.price_open)
         entry = float(raw_entry) if isinstance(raw_entry, (int, float)) else position.price_open
-        raw_tp = leg.get("tp")
+        entry_sl = _entry_sl(leg)
+        risk = abs(entry - entry_sl) if entry_sl is not None else _sl_distance(leg)
+        if risk is None or risk <= 0.0:
+            return False
+        raw_tp = position.tp if position.tp > 0.0 else leg.get("tp")
         if not isinstance(raw_tp, (int, float)):
             return False
         tp = float(raw_tp)
-        risk = _sl_distance(leg)
-        if risk is None:
-            entry_sl = _entry_sl(leg)
-            risk = abs(entry - entry_sl) if entry_sl is not None else None
-        if risk is None or risk <= 0.0:
-            return False
         long = _direction(leg) == "long"
         remaining_r = (tp - best) / risk if long else (best - tp) / risk
+        retrace_r = (best - current) / risk if long else (current - best) / risk
+        if remaining_r <= 0.5:
+            logger.debug(
+                "TP give-back near arm",
+                extra=log_extra(
+                    ticket=ticket,
+                    remaining_r=remaining_r,
+                    retrace_r=retrace_r,
+                    arm_r=arm_r,
+                    give_r=give_r,
+                ),
+            )
         if remaining_r > arm_r:
             return False
-        retrace_r = (best - current) / risk if long else (current - best) / risk
         if retrace_r < give_r:
             return False
         logger.info(
@@ -1513,6 +1530,10 @@ class LifecycleManager:
         *,
         now_ms: int,
     ) -> Literal["modified", "held", "widening", "failure"]:
+        # ST legs exit only at TP / SL / the strategy's own time exit, and must
+        # never have their stop edited mid-trade (ST plan §6.3).
+        if leg.get("method") == ST_METHOD:
+            return "held"
         ticket = str(position.ticket)
         current = self._current_price(position, prices)
         if current is None:

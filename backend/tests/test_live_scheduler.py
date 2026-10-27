@@ -148,6 +148,7 @@ class StubLifecycle:
         self._events = events
         self.calls = 0
         self.last_paused: bool | None = None
+        self.last_prices: Mapping[str, tuple[float, float]] = {}
 
     async def run_cycle(
         self,
@@ -159,6 +160,7 @@ class StubLifecycle:
     ) -> CycleResult:
         self.calls += 1
         self.last_paused = paused
+        self.last_prices = dict(prices)
         self._events.append("lifecycle")
         return CycleResult()
 
@@ -316,6 +318,23 @@ async def test_cycle_order_lifecycle_before_entries() -> None:
     order = [event for event in events if event in ("lifecycle", "detector", "pipeline", "equity")]
     assert order == ["lifecycle", "detector", "pipeline", "equity"]
     assert equity.calls == 1
+
+
+async def test_lifecycle_gets_the_cycle_start_quote() -> None:
+    """The pass must see this cycle's quote, not the previous fold's mid.
+
+    With no equity engine the fold never writes ``_last_price``; before this
+    change the lifecycle got an empty price map on every cycle.
+    """
+    events: list[str] = []
+    broker = RecordingBroker()
+    _seed_rates(broker)
+    scheduler, _, lifecycle = _make(broker, events, tick=(ENTRY + 5.0, ENTRY + 6.0), equity=None)
+    assert scheduler._last_price is None
+
+    await scheduler.run_cycle()
+
+    assert lifecycle.last_prices == {GOLD: (ENTRY + 5.0, ENTRY + 6.0)}
 
 
 async def test_no_m15_close_runs_lifecycle_but_no_scan() -> None:

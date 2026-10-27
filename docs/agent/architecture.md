@@ -182,8 +182,9 @@ Supervised by `_loop_supervisor` (`backend/app/main.py:612`): recovery runs befo
    H4 bars land on the broker's 4h anchor (21/01/05/09/13/17 UTC on this GMT+3 server).
 3. **Lifecycle pass first** — `LifecycleManager.run_cycle` (`backend/app/live/lifecycle.py`): adopt fills →
    reconcile a manual partial close (`position.volume` < leg `lots` ⇒ `record_partial_close`, remainder becomes
-   the leg's lots) → resolve missing tickets → kill-switch flatten → weekend flatten → time-stop / trailing /
-   break-even. Every
+   the leg's lots) → resolve missing tickets → kill-switch flatten → weekend flatten → time-stop / exit judge
+   (once per closed M15 bar) / near-TP give-back (every 5s poll) / trailing / break-even. The pass receives the
+   quote read at **cycle start**, not the previous cycle's fold. Every
    transition emits one `position_update` (`:634`, `backend/app/live/events.py:298`).
 4. **Calendar + scan + detector** — `calendar_fn` feeds the pre-check; a broken feed is a loud note, never a
    crash (`backend/app/live/scheduler.py:947-957`). The scan runs only on a newly-closed M15 bar

@@ -1,7 +1,9 @@
 # Plan — Capture profit when price is near TP (exit-capture review)
 
 **Date:** 2026-10-27
-**Status:** proposal only; no code or config changed.
+**Status:** code hardening shipped 2026-10-27 (cycle-start quote, fill-based R + broker TP, ST gate,
+near-arm telemetry); live config set to arm `0.32` / give `0.20`. **TP 1.85R rejected by the replay in
+§5.1** (kept at the per-trade target; one-line override available). Layer 3 remains optional.
 **Trigger:** live paper trade 2026-10-27 (ticket `864466991`): short from 4005.04, TP 3986.42,
 price reached 3989.33, then reversed and the strategy closed at 3998.69 — about $200 realized while
 ~$565 gross was available at the extreme (~$689 if TP had filled).
@@ -27,8 +29,10 @@ price reached 3989.33, then reversed and the strategy closed at 3998.69 — abou
    already tracks the true excursion high-water mark; only its thresholds are wrong for this case.
 4. **$600+ was never available on this trade.** TP was 3986.42 and price stopped at 3989.33; no
    resting order could have filled at TP. The realistic ceiling at the extreme was ~$565 gross
-   (~$531 net); the current logic took $200. The proposed guard would have taken roughly
-   **$476–511 net** (+$276–311).
+   (~$553 net after ~$34 fees); the current logic took $200.54 net. The proposed give-back would have
+   taken roughly **$482 net**, i.e. **+$282 on top of the $200 already made — not $282 total**. The
+   remaining gap to the exact peak is ~$60–70, not $200. Section 5.1 prices the alternative
+   ("close as soon as we are near TP") and shows why it is not free.
 
 ---
 
@@ -167,14 +171,65 @@ already runs every 5s.
 (1.947R is the backtested target). The guard captures a *specific failure mode* — price approaches TP
 and reverses — without changing the edge or the backtest contract.
 
+### Layer 1b — "ignore the TP": close as soon as price is close (the owner's alternative)
+
+This is a different policy from the give-back: when `remaining_r <= A`, **market-close immediately**
+and do not wait for a retrace. The TP stays on the broker as a hard cap but is no longer the exit
+trigger. Measured on the same 41 trades (M5 replay, conservative ordering, level fills):
+
+| Policy | This trade (net) | Total Δ vs actual | TP-runner Δ | Big-winner Δ | Worst trade |
+|---|---|---|---|---|---|
+| Actual (judge + ts16) | **$200** | — | — | — | — |
+| Give-back 0.32 / 0.20 | **~$482** | **+$740** | ~$0 | ~$0 | −$15 |
+| Close at proximity 0.32R | **~$541** | +$607 | −$112 | −$155 | −$155 |
+| Partial 50% at 0.32R + give-back | ~$512 | +$673 | −$56 | −$77 | −$77 |
+| Sell the exact peak (unachievable ex ante) | ~$553 | — | — | — | — |
+
+Read this as: proximity buys **~$59 more on this trade** and costs **~$133 across the sample** because
+every trade that pauses within 0.32R of TP is sold at ~1.63R, including the two that went on to fill
+at 1.95R. It is a preference for certainty, not an optimization. It also caps the best possible exit
+at `1 − A` R (1.68R at A=0.32) — the TP can never be reached.
+
+#### TP 1.85R + arm 0.32 is worse, not better (measured 2026-10-27)
+
+Because the arm is **relative to TP**, lowering the target moves the arm earlier: TP 1.85R arms at
+1.53R, and a 0.20R give-back exits near 1.33R. Replay of the same 41 trades:
+
+| Configuration | Total Δ vs actual | This trade | TP runner | Big winner |
+|---|---|---|---|---|
+| TP kept (1.95–2.37R), arm 0.32 / give 0.20 | **+$740** | +$282 | ~$0 | ~$0 |
+| TP 1.85R, arm 0.32 / give 0.20 | **+$35** | +$282 | −$189 | −$329 |
+| TP 1.85R, no give-back | +$285 | $0 | −$60 | −$118 |
+
+The 1.85R target loses ~$700 because it arms the guard early and clips the runners; it does not
+improve the trigger trade. **Keep the per-trade TP (default `riskReward=2.0`) and use 0.32 / 0.20.**
+If a fixed 1.85R target is still wanted, it must be validated without the give-back over full history
+— it is a different strategy, not an exit tweak. The setting is a one-line config change if the owner
+overrides this measurement.
+
+If certainty is the objective, this is the cleanest implementation:
+
+- Treat `tpGivebackR = 0` as "close on arm": relax the validator from `gt=0` to `ge=0`
+  (`LifecycleConfig.__post_init__` and `RiskConfig.tpGivebackR`) and return `True` immediately after
+  the arm check in `_tp_give_back` (before the retrace calculation). Two lines plus a test.
+- **Do not** implement it as a partial close: measured worse than both alternatives and the broker
+  adapter has no partial-close path.
+- A mechanically better version of the same idea is to lower `riskReward` to ~1.65 (a resting limit
+  at the same level fills more reliably than a 5s market-close poll), but that changes the strategy's
+  target and every backtest statistic, so it needs the full-history validation in §6, not a 41-trade
+  decision.
+
+The only path that could keep the runners **and** cut the reversals is a model veto (Layer 3): at
+proximity, close unless JEV is confident TP will fill before a 0.20R retrace. That must be calibrated
+offline on the ~25 historical proximity events and shadowed; it is not a reason to delay Layer 1.
+
 ### Layer 2 — make the guard trustworthy (small hardening, each independently testable)
 
 1. **Fresh quote for the lifecycle pass.** In `scheduler.run_cycle`, read `tick_fn()` **before** the
    lifecycle pass and use it for `prices`; keep the existing fold for equity. This removes the
-   one-cycle (≈7s) lag and the Sunday-reopen stale-Friday-price case. If the quote is `None`, keep
-   today's last-good behaviour but bound it: refuse to act on a quote older than ~60s (time-stop and
-   SL/TP still work at the broker). Do not feed the lifecycle a mid as both bid and ask — pass the
-   real bid/ask from the aggregator quote.
+   one-cycle (≈7s) lag and gives the pass a quote even when no equity engine is wired. The tick seam
+   is currently mid-only (`forming M1 close` returned as both bid and ask), so true bid/ask and a
+   quote-age bound remain follow-ups; the time-stop and broker SL/TP still work at the broker.
 2. **One R/TP basis.** In `_tp_give_back`, resolve risk once as fill-based `|entry − initialSl|`
    (agreeing with `_r_now`), and read TP from the broker position when present (`leg.tp` fallback), so
    a manual TP edit cannot leave the guard arming against a dead level.
@@ -206,8 +261,9 @@ Do **not** call the judge every 5s synchronously. If we want a model opinion at 
   guard before enabling `live`.
 
 **Explicitly rejected:** judge every N seconds (blocking, 12× audit volume, no new decision rule);
-partial closes (unsupported by the broker adapter); moving SL to lock profit (measured brittle:
-arm 1.0R / lock 1.25R = −$408 worst trade); tightening TP (changes the edge, not the exit).
+partial closes (measured worse than both full policies: +$673 vs +$740, and the broker adapter has no
+partial-close path); moving SL to lock profit (measured brittle: arm 1.0R / lock 1.25R = −$408 worst
+trade); tightening TP (changes the edge, not the exit).
 
 ---
 
@@ -253,6 +309,8 @@ freshness/ST/R-basis fixes and leave the guard at 0.20/0.30; do not tune to 41 t
 - `test_exit_judge.py`: pin that a cached `hold` still does not block the give-back (already true —
   add the assertion so a future refactor cannot silently couple them).
 - `test_session_transition_isolation.py`: give-back and trailing skip ST legs.
+- If Layer 1b is chosen: `tpGivebackR=0` is accepted by both config models and closes on the arm cycle
+  with `closeReason="tp-giveback"`; a value >0 keeps today's retrace behaviour.
 
 **Docs (same commit, per `docs/agent/updating-guide.md`):**
 `docs/agent/strategy.md` §2 exit rows (cadence, thresholds, ST exclusion), `docs/agent/glossary.md:74-75`

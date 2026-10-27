@@ -942,9 +942,15 @@ class LiveScheduler:
                 notes.append(f"gap: {timeframe} closed-bar gap at cycle {cycle}")
 
         # Step 3 — lifecycle pass FIRST, before any entry consideration.
+        # Read the quote at cycle start so the pass acts on this cycle's price,
+        # not the previous cycle's fold. The fold below re-reads for equity, so
+        # its behaviour (and the scan's `_last_price`) is unchanged.
         paused = self._paused_fn()
+        quote = self._tick_fn()
         prices: dict[str, tuple[float, float]] = {}
-        if self._last_price is not None:
+        if quote is not None:
+            prices[self._config.symbol] = quote
+        elif self._last_price is not None:
             prices[self._config.symbol] = (self._last_price, self._last_price)
         try:
             lifecycle_result = await self._lifecycle.run_cycle(
