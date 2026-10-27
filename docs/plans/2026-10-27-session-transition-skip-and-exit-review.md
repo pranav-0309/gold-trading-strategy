@@ -1,11 +1,20 @@
 # Plan — Session transition: the 2026-10-27 skip, and where the problem actually is
 
 **Date:** 2026-10-27
-**Status:** Proposal — no code changed yet
+**Status:** Partly superseded the same day — see the box below; none of §6 is implemented
 **Scope:** `session_transition` only; demo account (no real capital)
-**Related:** [`2026-10-25-session-transition-0630.md`](2026-10-25-session-transition-0630.md),
+**Related:** [`2026-10-27-0830-fixed-pip-tp-review.md`](2026-10-27-0830-fixed-pip-tp-review.md),
+[`2026-10-25-session-transition-0630.md`](2026-10-25-session-transition-0630.md),
 [`docs/agent/strategy.md`](../agent/strategy.md),
 [`docs/operations/broker-facts.md`](../operations/broker-facts.md)
+
+> **Superseded in part (same day).** The anchor and exit structure were replaced by
+> [`2026-10-27-0830-fixed-pip-tp-review.md`](2026-10-27-0830-fixed-pip-tp-review.md): entry
+> **08:30** broker (not 05:30), TP **872 pips** with stop **300 pips** and a 09:15 time exit,
+> and a **live** Jev entry judge with **no shadow phase**. So **§5 and §6.4 below are obsolete** —
+> do not apply them. Still current here: the §1–§3 evidence, §6.1 (keep the exit judge off ST
+> legs), §6.2 (broker-offset boot check), §6.3 (Settings copy, with the numbers corrected to
+> "08:30 = 05:30 UTC").
 
 ---
 
@@ -248,7 +257,7 @@ rule regardless. After 40 entries, compare hit rates. That answers the question 
 
 ---
 
-## 5. Recommended configuration (Phase 0 — do now, config only)
+## 5. Recommended configuration (SUPERSEDED — do not apply; see the box at the top)
 
 ```yaml
 sessionTransition:
@@ -310,7 +319,7 @@ year-round; the UK changing clocks does not move this."
 
 That single sentence prevents the next DST edit.
 
-### 6.4 Shadow candidates (optional, no orders)
+### 6.4 Shadow candidates (SUPERSEDED — no shadow phase; the judge goes live)
 
 For each trading day, after the live decision, evaluate and log the candidates with
 `reason="st-shadow"`, `traded=false`:
