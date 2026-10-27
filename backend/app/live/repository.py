@@ -239,6 +239,33 @@ class TradeLifecycleRepository:
         )
         return result.matched_count == 1
 
+    async def record_partial_close(
+        self, ticket: str, *, lots: float, timestamp_ms: int, reason: str
+    ) -> bool:
+        """Set the remaining lots after a manual partial close; False when unknown.
+
+        The remaining volume is broker truth and replaces ``lots`` on the open
+        leg, so R and open risk describe what is still open. The closed part's
+        P&L is not booked here because MT5 reports it as a separate deal the
+        loop does not yet consume. Downstream aggregates must treat the row as
+        remainder-only: its ``pnl`` and ``rMultiple`` cover the volume still
+        open, not the original size.
+        """
+        event = {
+            "timestamp": timestamp_ms,
+            "kind": "note",
+            "actor": "broker",
+            "price": None,
+            "reason": reason,
+            "sl": None,
+            "tp": None,
+        }
+        result = await self._collection.update_one(
+            {"ticket": ticket, "status": _OPEN},
+            {"$set": {"lots": lots}, "$push": {"lifecycle": event}},
+        )
+        return result.matched_count == 1
+
     async def record_modify(
         self,
         ticket: str,

@@ -46,7 +46,9 @@ If you touched `frontend/`, also `cd frontend` → `npm run build` (`tsc -b && v
 `seed_recent_history.py` / `pull_full_history.py` (data) · `check_dxy_symbol.py`, `mt5_session.py` ·
 `run_pipeline_once.py` (needs `AI_GATEWAY_API_KEY`) · `live_dry_run.py` / `live_spot_check.py` /
 `live_failure_drill.py` (drills) · `sweep_*.py` (grids) · `mc_risk.py` (risk gate) ·
-`analyze_decisions.py`, `evaluate_forecast.py` · `migrate_*.py` / `fix_*.py` (one-off, idempotent).
+`analyze_decisions.py`, `evaluate_forecast.py` · `session_transition_study.py` (08:30 study) ·
+`st_forward_check.py` (read-only full-target-rate check for the live ST forward test; excludes
+`unknown-exit` rows and flags manual partial closes) · `migrate_*.py` / `fix_*.py` (one-off, idempotent).
 
 **Env**: `backend/.env` (pydantic-settings; blank = unset, unknown keys ignored) and `frontend/.env`
 (`VITE_API_BASE_URL`, `VITE_WS_URL` = `http://localhost:8000`). **Restart the backend after any

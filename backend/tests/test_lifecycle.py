@@ -18,6 +18,7 @@ from app.broker.fake import FakeBroker
 from app.live.lifecycle import (
     M15_MS,
     BarsReader,
+    CycleResult,
     InMemoryTradeStore,
     LifecycleConfig,
     LifecycleManager,
@@ -53,12 +54,13 @@ def _position(
     tp: float = LONG_TP,
     profit: float = 0.0,
     swap: float = 0.0,
+    volume: float = 1.0,
 ) -> PositionData:
     return PositionData(
         ticket=ticket,
         symbol=GOLD,
         side=side,
-        volume=1.0,
+        volume=volume,
         price_open=price_open,
         sl=sl,
         tp=tp,
@@ -89,12 +91,13 @@ async def _seed_open(
     entry: float = ENTRY,
     sl: float = LONG_SL,
     tp: float = LONG_TP,
+    lots: float = 1.0,
 ) -> None:
     await store.record_open(
         ticket,
         symbol=GOLD,
         direction=direction,
-        lots=1.0,
+        lots=lots,
         entry=entry,
         sl=sl,
         tp=tp,
@@ -1593,3 +1596,165 @@ async def test_shadow_judge_none_below_loss_floor_does_not_close() -> None:
     leg = await store.get_by_ticket("101")
     assert leg is not None
     assert leg["status"] == "open"
+
+
+# ---------------------------------------------------------------------------
+# manual partial close: a shrinking broker volume shrinks the leg's lots
+# ---------------------------------------------------------------------------
+
+
+class RecordingPartialCloseStore(InMemoryTradeStore):
+    """In-memory store that records manual partial-close writes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.partial_closes: list[tuple[str, float, str]] = []
+
+    async def record_partial_close(
+        self, ticket: str, *, lots: float, timestamp_ms: int, reason: str
+    ) -> bool:
+        self.partial_closes.append((ticket, lots, reason))
+        return await super().record_partial_close(
+            ticket, lots=lots, timestamp_ms=timestamp_ms, reason=reason
+        )
+
+
+class FailingPartialCloseStore(InMemoryTradeStore):
+    """In-memory store whose volume write fails, like an unreachable Mongo."""
+
+    async def record_partial_close(
+        self, ticket: str, *, lots: float, timestamp_ms: int, reason: str
+    ) -> bool:
+        raise RuntimeError("db down")
+
+
+class StalePartialCloseStore(InMemoryTradeStore):
+    """In-memory store whose partial-close write matches no open leg."""
+
+    async def record_partial_close(
+        self, ticket: str, *, lots: float, timestamp_ms: int, reason: str
+    ) -> bool:
+        return False
+
+
+async def test_partial_close_records_remainder_and_the_close_path_sees_it() -> None:
+    store, broker = RecordingPartialCloseStore(), FakeBroker()
+    await _seed_open(store, "101", lots=0.10)
+    broker.open_positions = [_position(101, volume=0.05, profit=30.0)]
+    manager = LifecycleManager(store, broker, config=LifecycleConfig(), contract_size=100.0)
+
+    result = await manager.run_cycle(
+        prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon(), paused=True
+    )
+
+    assert len(store.partial_closes) == 1
+    ticket, lots, reason = store.partial_closes[0]
+    assert (ticket, lots) == ("101", 0.05)
+    assert "partial-close" in reason
+    # Reconcile runs before the flatten, so the close path sees the remainder.
+    assert result.partial_closed == ("101",)
+    assert result.kill_closed == ("101",)
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["lots"] == 0.05
+    assert leg["status"] == "closed"
+    # 30 / (0.05 * 3.0 * 100) = 2R from the remainder, not 1R from the old 0.10.
+    assert leg["rMultiple"] == pytest.approx(2.0)
+
+
+async def test_partial_close_with_no_matching_open_leg_keeps_leg_lots(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store, broker = StalePartialCloseStore(), FakeBroker()
+    await _seed_open(store, "101", lots=0.10)
+    broker.open_positions = [_position(101, volume=0.05)]
+    manager = _manager(store, broker, trailing_enabled=False)
+
+    with caplog.at_level(logging.WARNING, logger="app.live.lifecycle"):
+        result = await manager.run_cycle(
+            prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon()
+        )
+
+    assert result.held == ("101",)
+    assert result.partial_closed == ()
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["lots"] == 0.10
+    assert [event["kind"] for event in leg["lifecycle"]] == ["open"]
+    assert "Partial-close reconcile found no open leg" in caplog.text
+
+
+async def test_non_finite_broker_volume_records_no_partial_close() -> None:
+    store, broker = RecordingPartialCloseStore(), FakeBroker()
+    await _seed_open(store, "101", lots=0.10)
+    broker.open_positions = [_position(101, volume=float("nan"))]
+    manager = _manager(store, broker, trailing_enabled=False)
+
+    result = await manager.run_cycle(prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon())
+
+    assert store.partial_closes == []
+    assert result.held == ("101",)
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["lots"] == 0.10
+
+
+async def test_equal_broker_volume_records_no_partial_close() -> None:
+    store, broker = RecordingPartialCloseStore(), FakeBroker()
+    await _seed_open(store, "101", lots=0.10)
+    broker.open_positions = [_position(101, volume=0.10)]
+    manager = _manager(store, broker, trailing_enabled=False)
+
+    result = await manager.run_cycle(prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon())
+
+    assert store.partial_closes == []
+    assert result.held == ("101",)
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert [event["kind"] for event in leg["lifecycle"]] == ["open"]
+
+
+async def test_growing_broker_volume_records_no_partial_close() -> None:
+    store, broker = RecordingPartialCloseStore(), FakeBroker()
+    await _seed_open(store, "101", lots=0.10)
+    broker.open_positions = [_position(101, volume=0.20)]
+    manager = _manager(store, broker, trailing_enabled=False)
+
+    await manager.run_cycle(prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon())
+
+    assert store.partial_closes == []
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert [event["kind"] for event in leg["lifecycle"]] == ["open"]
+
+
+async def test_partial_close_is_recorded_once_across_cycles() -> None:
+    store, broker = RecordingPartialCloseStore(), FakeBroker()
+    await _seed_open(store, "101", lots=0.10)
+    broker.open_positions = [_position(101, volume=0.05)]
+    manager = _manager(store, broker, trailing_enabled=False)
+
+    for _ in range(2):
+        await manager.run_cycle(prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon())
+
+    assert len(store.partial_closes) == 1
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["lots"] == 0.05
+    assert [event["kind"] for event in leg["lifecycle"]] == ["open", "note"]
+
+
+async def test_partial_close_store_failure_does_not_abort_the_cycle() -> None:
+    store, broker = FailingPartialCloseStore(), FakeBroker()
+    await _seed_open(store, "101", lots=0.10)
+    broker.open_positions = [_position(101, volume=0.05)]
+    manager = _manager(store, broker, trailing_enabled=False)
+
+    result = await manager.run_cycle(prices=_prices(ENTRY), now_ms=NOW, now_utc=_wednesday_noon())
+
+    assert isinstance(result, CycleResult)
+    assert result.held == ("101",)
+    assert broker.closed_tickets == []
+    leg = await store.get_by_ticket("101")
+    assert leg is not None
+    assert leg["lots"] == 0.10

@@ -101,6 +101,55 @@ async def test_modify_unknown_ticket_returns_false(test_db: MongoDatabase) -> No
     )
 
 
+async def test_partial_close_sets_remaining_lots_and_appends_one_note(
+    test_db: MongoDatabase,
+) -> None:
+    from app.live.repository import TradeLifecycleRepository
+
+    repo = TradeLifecycleRepository(test_db)
+    await _open_ticket(repo)  # opened at 1.0 lots
+
+    reason = "partial-close: broker volume 0.4 < leg lots 1"
+    assert (
+        await repo.record_partial_close(
+            TICKET, lots=0.4, timestamp_ms=OPENED_AT + 60_000, reason=reason
+        )
+        is True
+    )
+
+    stored = await repo.get_by_ticket(TICKET)
+    assert stored is not None
+    assert stored["lots"] == 0.4
+    # A partial close is not a close: the leg stays open and books no result.
+    assert stored["status"] == "open"
+    assert "closedAt" not in stored
+    assert "pnl" not in stored
+    assert [event["kind"] for event in stored["lifecycle"]] == ["open", "note"]
+    event = stored["lifecycle"][1]
+    assert event["timestamp"] == OPENED_AT + 60_000
+    assert event["actor"] == "broker"
+    assert event["reason"] == reason
+    assert event["price"] is None
+    assert event["sl"] is None
+    assert event["tp"] is None
+
+
+async def test_partial_close_unknown_ticket_returns_false_and_writes_nothing(
+    test_db: MongoDatabase,
+) -> None:
+    from app.live.repository import TradeLifecycleRepository
+
+    repo = TradeLifecycleRepository(test_db)
+
+    assert (
+        await repo.record_partial_close(
+            "no-such-ticket", lots=0.4, timestamp_ms=OPENED_AT, reason="partial-close: x"
+        )
+        is False
+    )
+    assert await test_db[TRADES].count_documents({}) == 0
+
+
 async def test_close_resolves_leg_and_drops_it_from_list_open(
     test_db: MongoDatabase,
 ) -> None:

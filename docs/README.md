@@ -78,6 +78,7 @@ Repo rules for coding agents live in [`../AGENTS.md`](../AGENTS.md). The agent-f
 | [`plans/2026-10-18-live-fixes-and-winrate.md`](plans/2026-10-18-live-fixes-and-winrate.md) | **Newest live-side evidence and shipping decisions** (ts16, rr=2.0, exit judge) |
 | [`plans/2026-10-25-session-transition-0630.md`](plans/2026-10-25-session-transition-0630.md) | **Second strategy, implemented** (Phases 1–4; demo rollout pending): 06:30-broker 10-min momentum, own slot, UI config, Telegram; Phase 0 evidence; reproduction check shows a thinner edge than first reported |
 | [`plans/2026-10-27-0830-fixed-pip-tp-review.md`](plans/2026-10-27-0830-fixed-pip-tp-review.md) | **The single operative ST plan** (ready to implement): 08:30 entry, live Jev direction judge, TP 872 / SL 300 / 09:15-whichever-first; the 872-pip evidence, barrier arithmetic, 50.0% walk-forward direction result, SL-lock and bracket rejections, fixed GMT+3 clock facts, 2026-10-27 skip record, manual MT5 handling, kill rules |
+| [`plans/2026-10-27-near-tp-exit-capture.md`](plans/2026-10-27-near-tp-exit-capture.md) | **Near-TP exit review** (proposal): ticket 864466991 forensics, why the 0.20R give-back missed a 0.30R print, M5 replay grid (0.32/0.20 → +$740 on 41 trades), judge cadence vs deterministic guard, quote freshness, ST gate, validation and rollout |
 
 ## Handoffs (`docs/handoffs/`)
 

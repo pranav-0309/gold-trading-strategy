@@ -1,9 +1,10 @@
 # Plan — Session transition: 08:30 broker entry, live Jev direction judge, fixed-pip target
 
 **Date:** 2026-10-27
-**Status:** §9.1 implemented 2026-10-27 (config fields, pip geometry, live entry judge, judge
-attribution, ST legs excluded from the exit judge); §9.2–§9.5 pending. Live from trade 1 (demo
-account), no shadow phase.
+**Status:** §9.1–§9.3 implemented 2026-10-27 (config fields, pip geometry, live entry judge, judge
+attribution, ST legs excluded from the exit judge, broker-clock boot check, partial-close
+reconcile, forward-test report); §9.4–§9.5 pending. Live from trade 1 (demo account), no shadow
+phase.
 **Scope:** one `session_transition` entry per day at 08:30 broker (05:30 UTC) on `XAUUSD-VIP`; demo account.
 **Related:** [`2026-10-25-session-transition-0630.md`](2026-10-25-session-transition-0630.md),
 [`docs/agent/strategy.md`](../agent/strategy.md),
@@ -389,12 +390,24 @@ and `main.py` sends one Telegram line when it is off. The Settings block now sta
 GMT+3 clock and the 08:30 = 05:30 UTC equivalence, the two stale captions were removed, and the
 new `slPips` / `takeProfitPips` / `entryJudgeMode` controls plus an honest summary line were added.
 
-### 9.3 Manual-intervention gaps
+### 9.3 Manual-intervention gaps — **done 2026-10-27**
 
 | File | What it needs |
 |---|---|
 | `backend/app/live/lifecycle.py` (~1050 / ~1138) | Reconcile a shrinking `position.volume` against `leg.lots` and record it (partial close); otherwise R and open risk go stale |
 | analysis query | Exclude `close_reason="unknown-exit"` rows from the full-target rate instead of counting them as losses |
+
+**As built:** `run_cycle` reconciles a manual partial close before anything reads `lots` — one atomic
+`record_partial_close` (`$set lots` to the broker remainder, one `note`/`broker` event whose reason
+starts `partial-close: `), the in-memory leg follows, a `False` return is a warning, never a
+phantom reconcile, and the cycle emits a `position_update`. `lots` on a `trades` row therefore
+means *remaining open volume*; its `pnl`/`rMultiple` cover the remainder only (the closed half's
+deal is not booked). `app/session_transition/report.py` + `scripts/st_forward_check.py` now compute
+the full-target rate (price-based, `pips >= tp`), exclude `unknown-exit` before every count, report
+gross **and** net pips (48-pip cost model), flag partial-close rows, and print the §6.4 verdict at
+the reader's own break-even.
+Note: the exit-judge exclusion that would otherwise give ST legs a fourth exit was shipped in
+§9.1, not here.
 
 ### 9.4 Keep the study honest
 

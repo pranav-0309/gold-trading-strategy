@@ -48,6 +48,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -127,6 +128,12 @@ class TradeStore(Protocol):
         tp: float | None = None,
     ) -> bool:
         """Append one lifecycle event to an open leg. False when unknown."""
+        ...
+
+    async def record_partial_close(
+        self, ticket: str, *, lots: float, timestamp_ms: int, reason: str
+    ) -> bool:
+        """Set the leg's remaining lots after a manual partial close; False when unknown."""
         ...
 
     async def record_modify(
@@ -267,6 +274,28 @@ class InMemoryTradeStore:
                 "reason": reason,
                 "sl": sl,
                 "tp": tp,
+            }
+        )
+        return True
+
+    async def record_partial_close(
+        self, ticket: str, *, lots: float, timestamp_ms: int, reason: str
+    ) -> bool:
+        leg = self._legs.get(ticket)
+        if leg is None or leg.get("status") != "open":
+            return False
+        leg["lots"] = lots
+        events = leg["lifecycle"]
+        assert isinstance(events, list)
+        events.append(
+            {
+                "timestamp": timestamp_ms,
+                "kind": "note",
+                "actor": "broker",
+                "price": None,
+                "reason": reason,
+                "sl": None,
+                "tp": None,
             }
         )
         return True
@@ -446,6 +475,7 @@ class CycleResult:
     held: tuple[str, ...] = ()
     widening_skipped: tuple[str, ...] = ()
     modify_failures: tuple[str, ...] = ()
+    partial_closed: tuple[str, ...] = ()
 
 
 def _outcome(pnl: float) -> TradeOutcome:
@@ -603,6 +633,48 @@ class LifecycleManager:
 
         legs = await self._store.list_open()
         legs_by_ticket = {str(leg.get("ticket")): leg for leg in legs}
+        partial_closed: list[str] = []
+        # A manual partial close leaves the ticket live at a smaller volume: the
+        # broker volume is truth, so record the remainder before anything reads
+        # lots. Never invents a partial close and never handles a growing one.
+        for ticket, leg in legs_by_ticket.items():
+            position = broker_by_ticket.get(ticket)
+            if position is None:
+                continue
+            leg_lots = _number(leg.get("lots"))
+            if leg_lots <= 0:
+                continue
+            volume = _number(position.volume)
+            if not math.isfinite(volume) or volume <= 0:
+                continue
+            if volume >= leg_lots - 1e-9:
+                continue
+            try:
+                recorded = await self._store.record_partial_close(
+                    ticket,
+                    lots=volume,
+                    timestamp_ms=now_ms,
+                    reason=(f"partial-close: broker volume {volume:g} < leg lots {leg_lots:g}"),
+                )
+            except Exception:
+                logger.warning(
+                    "Partial-close reconcile failed; leg volume unchanged",
+                    extra=log_extra(ticket=ticket),
+                    exc_info=True,
+                )
+                continue
+            if not recorded:
+                logger.warning(
+                    "Partial-close reconcile found no open leg",
+                    extra=log_extra(ticket=ticket),
+                )
+                continue
+            leg["lots"] = volume
+            partial_closed.append(ticket)
+            logger.warning(
+                "Partial close reconciled",
+                extra=log_extra(ticket=ticket, lots=volume),
+            )
         broker_closed: list[str] = []
         unknown_exits: list[str] = []
         for ticket, leg in legs_by_ticket.items():
@@ -630,6 +702,7 @@ class LifecycleManager:
                 broker_closed=tuple(broker_closed),
                 unknown_exits=tuple(unknown_exits),
                 kill_closed=tuple(kill_closed),
+                partial_closed=tuple(partial_closed),
             )
             await self._maybe_emit_positions(result, broker_by_ticket, prices, equity=equity)
             return result
@@ -648,6 +721,7 @@ class LifecycleManager:
                 broker_closed=tuple(broker_closed),
                 unknown_exits=tuple(unknown_exits),
                 weekend_closed=tuple(weekend_closed),
+                partial_closed=tuple(partial_closed),
             )
             await self._maybe_emit_positions(result, broker_by_ticket, prices, equity=equity)
             return result
@@ -855,6 +929,7 @@ class LifecycleManager:
             widening_skipped=tuple(widening_skipped),
             modify_failures=tuple(modify_failures),
             time_closed=tuple(time_closed),
+            partial_closed=tuple(partial_closed),
         )
         await self._maybe_emit_positions(result, broker_by_ticket, prices, equity=equity)
         return result
@@ -882,6 +957,7 @@ class LifecycleManager:
             or result.weekend_closed
             or result.kill_closed
             or result.time_closed
+            or result.partial_closed
         ):
             return
         try:
