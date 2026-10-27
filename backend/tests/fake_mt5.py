@@ -14,8 +14,10 @@ Build a ``FakeMt5``, then mutate its public attributes to describe the scenario:
 * ``init_results`` scripts ``initialize()``: a list of bools consumed in order,
   then always True. ``login_ok`` scripts ``login()``.
 * ``tick_mode`` scripts ``symbol_info_tick()``: ``"ok"`` pops the next queued tick,
-  ``"none"`` returns None (market closed), ``"raise"`` raises ``RuntimeError``, and
-  ``"stuck"`` keeps returning the same tick so ``time_msc`` dedupe is testable.
+  ``"none"`` returns None (market closed), ``"raise"`` raises ``RuntimeError``,
+  ``"stuck"`` keeps returning the same tick so ``time_msc`` dedupe is testable, and
+  ``"advancing"`` returns a live stamp shifted by ``tick_clock_offset_s`` (a feed
+  whose quote moves, for clock-skew liveness).
 * ``rates_none`` makes ``copy_rates_from_pos()`` return None.
 * ``order_result`` is returned verbatim by ``order_send()``.
 
@@ -24,6 +26,7 @@ Every call is recorded (``init_calls``, ``initialize_kwargs``, ``login_calls``,
 on the worker's side effects.
 """
 
+import time
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -232,6 +235,7 @@ class FakeMt5:
         self.order_result: SimpleNamespace = make_order_result()
         self.sent_requests: list[dict[str, Any]] = []
         self.tick_mode = "ok"
+        self.tick_clock_offset_s = 0.0
         self.rates_none = False
         self.rates_range_none = False
 
@@ -275,6 +279,9 @@ class FakeMt5:
             raise RuntimeError("tick failure")
         if self.tick_mode == "none":
             return None
+        if self.tick_mode == "advancing":
+            stamp_ms = int((time.time() + self.tick_clock_offset_s) * 1000)
+            return make_tick(symbol, stamp_ms, 2000.0, 2000.5)
         ticks = self.ticks.get(symbol)
         if not ticks:
             return None

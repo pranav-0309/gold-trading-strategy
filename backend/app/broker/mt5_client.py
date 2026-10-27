@@ -28,6 +28,7 @@ from app.broker.base import (
     SymbolSpec,
     TickData,
 )
+from app.broker.clock import ClockOffset, check_clock_offset
 from app.broker.mt5_worker import Mt5Health, Mt5Worker
 from app.broker.symbols import SymbolMap, SymbolRegistry
 from app.logging_setup import log_extra
@@ -62,6 +63,7 @@ class Mt5Client(BrokerClient):
         self._worker = worker if worker is not None else Mt5Worker(settings, symbols)
         self._registry = SymbolRegistry(symbol_map=SymbolMap.from_settings(settings))
         self._shutdown = False
+        self._clock_offset: ClockOffset | None = None
 
     async def connect(self) -> None:
         """Start the worker, establish the session, and cache symbol metadata.
@@ -82,6 +84,34 @@ class Mt5Client(BrokerClient):
                 )
                 continue
             self._registry.set_spec(spec)
+        # One diagnostic read of the raw server stamp: a broker offset change shifts
+        # every broker-time window (08:30 entry, 09:15 exit, FRIDAY_CUTOFF).
+        try:
+            skew = await asyncio.wait_for(
+                _resolve(self._worker.clock_skew_s(self._symbols[0])), timeout=10.0
+            )
+        except TimeoutError:
+            logger.warning("broker clock check timed out; offset unmeasured")
+        except Exception as exc:  # noqa: BLE001 - a diagnostic must not fail boot
+            logger.warning("Broker clock offset read failed", extra=log_extra(error=str(exc)))
+        else:
+            self._clock_offset = check_clock_offset(
+                skew_seconds=skew,
+                expected_hours=self._settings.mt5_server_utc_offset_hours,
+            )
+            if self._clock_offset is not None and not self._clock_offset.ok:
+                logger.error(
+                    "Broker clock offset drift: server is %+.1f min from the configured "
+                    "UTC%+g (observed UTC%+g); every broker-time window is shifted",
+                    self._clock_offset.skew_minutes,
+                    self._clock_offset.expected_hours,
+                    self._clock_offset.observed_hours,
+                    extra=log_extra(
+                        symbol=self._symbols[0],
+                        skew_minutes=self._clock_offset.skew_minutes,
+                        expected_offset_hours=self._clock_offset.expected_hours,
+                    ),
+                )
 
     async def shutdown(self) -> None:
         """Release the session and stop the worker threads. Idempotent."""
@@ -164,6 +194,10 @@ class Mt5Client(BrokerClient):
     def health(self) -> Mt5Health:
         """Return the worker's current session state."""
         return self._worker.health()
+
+    def clock_offset(self) -> ClockOffset | None:
+        """Return the connect-time broker-clock check, or None when unmeasured."""
+        return self._clock_offset
 
     def spec_for(self, symbol: str) -> SymbolSpec | None:
         """Return the cached metadata for ``symbol``, or None when not loaded."""

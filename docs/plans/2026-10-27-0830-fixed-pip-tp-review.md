@@ -373,12 +373,21 @@ exits are true. Judge model id: the entry judge reuses `exit_judge_model` /
 `exit_judge_base_url` / `exit_judge_timeout_s`; the model actually used is recorded per row, so a
 setting change is visible retroactively (prompt hash covers the model id too).
 
-### 9.2 Clock hardening (carried over, still needed)
+### 9.2 Clock hardening — **done 2026-10-27**
 
 | File | What it needs |
 |---|---|
 | broker connect path | **Boot check:** compare `symbol_info_tick(symbol).time` to `now_utc`; if it differs from `MT5_SERVER_UTC_OFFSET_HOURS` by > ~20 min, log an error and send one Telegram line. One function, one test, no runtime cost |
 | `frontend/src/components/settings/RiskEditor.tsx` (~543) | One sentence under the ST block: "Times are the broker server clock, fixed at UTC+3. `08:30` = `05:30 UTC` year-round; the UK changing clocks does not move this." |
+
+**As built:** `app/broker/clock.py` holds the pure 20-minute-tolerance check; the worker reads the
+raw stamp in `_op_clock_skew_s`, which trusts it only when the quote **advances between two reads
+2 s apart** — a weekend/holiday/wedged feed leaves a stale stamp that would otherwise look like a
+many-hour clock error, so it reports "unmeasurable" instead. `Mt5Client.connect()` runs it after
+the symbols are ensured (with a 10 s cap, so a wedged IPC cannot hang boot), logs one error line,
+and `main.py` sends one Telegram line when it is off. The Settings block now states the fixed
+GMT+3 clock and the 08:30 = 05:30 UTC equivalence, the two stale captions were removed, and the
+new `slPips` / `takeProfitPips` / `entryJudgeMode` controls plus an honest summary line were added.
 
 ### 9.3 Manual-intervention gaps
 

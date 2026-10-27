@@ -704,6 +704,15 @@ async def _wire_live_loop(
     try:
         marker = LoopStateRepository(db)
         notifier = build_notifier(settings)
+        reader = getattr(broker, "clock_offset", None)
+        offset = reader() if callable(reader) else None
+        # Only reached when the live loop is wired: LOOP_ENABLED=false logged above.
+        if offset is not None and not offset.ok and notifier is not None:
+            notifier.notify_text(
+                f"Broker clock drift: the server stamp is {offset.skew_minutes:+.1f} min "
+                f"from the configured UTC{offset.expected_hours:+g}; "
+                "broker-time windows are shifted"
+            )
         store = TradeLifecycleRepository(
             db, notifier=notifier.notify_trade if notifier is not None else None
         )

@@ -340,7 +340,12 @@ export function RiskEditor({ config }: RiskEditorProps) {
       draft.counterTrendEnabled !== config.counterTrendEnabled ||
       draft.strategyMethod !== config.strategyMethod ||
       draft.exitJudgeMode !== config.exitJudgeMode ||
-      JSON.stringify(st) !== JSON.stringify(config.sessionTransition)
+      // Compare by key, never by JSON key order: the backend emits the ST fields
+      // in a different order than the UI defaults, which made every load dirty.
+      Object.keys(config.sessionTransition).some((key) => {
+        const k = key as keyof SessionTransitionConfig
+        return st[k] !== config.sessionTransition[k]
+      })
   }, [draft, config, st])
 
   const defaultsDirty = useMemo(() => {
@@ -540,7 +545,7 @@ export function RiskEditor({ config }: RiskEditorProps) {
         ) : null}
       </div>
 
-      {/* Session-transition strategy (06:30 broker) — an additive block on the
+      {/* Session-transition strategy — an additive block on the
           same draft; the single Save button below persists everything. */}
       <Separator />
 
@@ -589,8 +594,8 @@ export function RiskEditor({ config }: RiskEditorProps) {
               ) : null}
             </Label>
             <p className="mt-1 text-xs text-muted-foreground">
-              Broker server time. On this server 06:30 ≈ 03:30 UTC. Change to 05:30
-              when the UK clock shifts if that is what you want.
+              Broker server clock, fixed at UTC+3 — 08:30 broker = 05:30 UTC
+              year-round. The UK changing clocks does not move this.
             </p>
           </div>
           <div className="shrink-0">
@@ -620,7 +625,8 @@ export function RiskEditor({ config }: RiskEditorProps) {
               ) : null}
             </Label>
             <p className="mt-1 text-xs text-muted-foreground">
-              Measured best in the 07:15–07:45 window.
+              Hard time exit, broker clock. Whichever of target, stop or this time
+              comes first — the trade is closed here either way.
             </p>
           </div>
           <div className="shrink-0">
@@ -639,7 +645,7 @@ export function RiskEditor({ config }: RiskEditorProps) {
 
         <StNumberRow
           label="Min body (× ATR)"
-          caption="Skip the day when the 10-minute body is smaller than this × ATR(14, M15)"
+          caption="Skip the day when the 10-minute body is smaller than this × ATR(14, M15). Ignored while the entry judge is live — NO_TRADE is the filter."
           suffix="×"
           max={3}
           value={st.minBodyAtr}
@@ -651,7 +657,7 @@ export function RiskEditor({ config }: RiskEditorProps) {
 
         <StNumberRow
           label="Stop (× ATR)"
-          caption="Initial stop distance as a multiple of ATR(14, M15)"
+          caption="Initial stop distance as a multiple of ATR(14, M15). Used only when the stop in pips is blank."
           suffix="×"
           max={5}
           minExclusive={0.1}
@@ -664,7 +670,7 @@ export function RiskEditor({ config }: RiskEditorProps) {
 
         <StNumberRow
           label="Take profit (R)"
-          caption="Early exit only. If 2R is not hit, the trade still closes at the close time."
+          caption="Used only when the take profit in pips is blank."
           suffix="R"
           max={10}
           nullable
@@ -672,6 +678,59 @@ export function RiskEditor({ config }: RiskEditorProps) {
           onChange={(v) => setSt({ takeProfitR: v })}
           differs={st.takeProfitR !== DEFAULT_RISK_CONFIG.sessionTransition.takeProfitR}
         />
+
+        <StNumberRow
+          label="Stop (pips)"
+          caption="Fixed stop distance in pips (1 pip = $0.01). Set = replaces the ATR multiple. Live plan: 300."
+          suffix="pips"
+          max={100000}
+          nullable
+          value={st.slPips ?? null}
+          onChange={(v) => setSt({ slPips: v === null ? null : Math.max(1, Math.round(v)) })}
+          differs={st.slPips !== DEFAULT_RISK_CONFIG.sessionTransition.slPips}
+        />
+
+        <StNumberRow
+          label="Take profit (pips)"
+          caption="Fixed target in pips. Takes precedence over the R target. Live plan: 872 — the 08:30→09:15 average move."
+          suffix="pips"
+          max={100000}
+          nullable
+          value={st.takeProfitPips ?? null}
+          onChange={(v) => setSt({ takeProfitPips: v === null ? null : Math.max(1, Math.round(v)) })}
+          differs={st.takeProfitPips !== DEFAULT_RISK_CONFIG.sessionTransition.takeProfitPips}
+        />
+
+        {/* Entry judge — decides the side; replaces both the body rule and the filter. */}
+        <div className="flex items-center justify-between gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4">
+          <div className="min-w-0">
+            <Label className="text-[13px]">
+              Entry judge
+              {st.entryJudgeMode !== DEFAULT_RISK_CONFIG.sessionTransition.entryJudgeMode ? (
+                <span
+                  aria-label="differs from default"
+                  className="ml-1 inline-block size-1.5 shrink-0 translate-y-[-1px] rounded-full bg-foreground/50"
+                />
+              ) : null}
+            </Label>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Live: Jev decides the side and NO_TRADE skips the day (no body
+              filter). Off: the 10-minute body decides.
+            </p>
+          </div>
+          <Select
+            value={st.entryJudgeMode ?? 'off'}
+            onValueChange={(v) => setSt({ entryJudgeMode: v as 'off' | 'live' })}
+          >
+            <SelectTrigger size="sm" aria-label="Entry judge" className="w-40">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="off">Off</SelectItem>
+              <SelectItem value="live">Live (Jev)</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
 
         {/* Telegram skip notices — boolean switch */}
         <div className="flex items-center justify-between gap-3 sm:grid sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4">
@@ -700,8 +759,15 @@ export function RiskEditor({ config }: RiskEditorProps) {
           Whatever the take profit does, an open position is closed at the close time.
         </p>
         <p className="font-mono text-xs text-muted-foreground">
-          {st.entryTimeBroker} → {signalTime(st.entryTimeBroker)} signal · close{' '}
-          {st.exitTimeBroker} · {st.minBodyAtr}×ATR filter · 1 trade/day
+          {st.entryTimeBroker} → {signalTime(st.entryTimeBroker)} signal · exit{' '}
+          {st.exitTimeBroker} · TP{' '}
+          {st.takeProfitPips != null
+            ? `${st.takeProfitPips} pips`
+            : st.takeProfitR != null
+              ? `${st.takeProfitR}R`
+              : '—'}{' '}
+          · SL {st.slPips != null ? `${st.slPips} pips` : `${st.slAtrMultiple}×ATR`} ·{' '}
+          {st.entryJudgeMode === 'live' ? 'judge live' : 'body rule'} · 1 trade/day
         </p>
         {stError !== null ? (
           <p role="alert" className="text-xs text-destructive">

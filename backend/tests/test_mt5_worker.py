@@ -429,3 +429,60 @@ def test_rates_in_range_shifts_bounds_and_times_onto_utc(
 
     # Server bars [0, 2*900] fall inside the UTC window after the -3h shift.
     assert [bar.time for bar in bars] == [utc_from + i * 900 for i in range(5)]
+
+
+def test_clock_skew_reads_the_raw_server_stamp(
+    worker_factory: Callable[..., Mt5Worker],
+) -> None:
+    """A live tick stamped 3 h ahead of UTC reports ~+3 h of server lead over UTC."""
+    fake = FakeMt5()
+    fake.tick_mode = "advancing"
+    fake.tick_clock_offset_s = 3 * 3600
+    worker = worker_factory(fake)
+
+    skew = worker.clock_skew_s(GOLD).result()
+
+    assert skew is not None
+    assert abs(skew - 3 * 3600) < 2
+
+
+def test_clock_skew_is_none_when_the_quote_does_not_advance(
+    worker_factory: Callable[..., Mt5Worker],
+) -> None:
+    """A stamp that never moves (weekend, holiday, wedged feed) is not a clock error."""
+    fake = FakeMt5()
+    fake.tick_mode = "stuck"
+    fake.ticks[GOLD] = [make_tick(GOLD, 1_700_000_000_000, 2000.0, 2000.5)]
+    worker = worker_factory(fake)
+
+    assert worker.clock_skew_s(GOLD).result() is None
+
+
+def test_clock_skew_is_near_zero_when_the_server_matches_the_configured_offset(
+    worker_factory: Callable[..., Mt5Worker],
+) -> None:
+    """A +3h server tick against a configured +3h leaves the configured offset intact."""
+    fake = FakeMt5()
+    fake.tick_mode = "advancing"
+    fake.tick_clock_offset_s = 3 * 3600
+    worker = worker_factory(fake, settings=_settings(mt5_server_utc_offset_hours=3.0))
+
+    skew = worker.clock_skew_s(GOLD).result()
+
+    assert skew is not None
+    assert abs(skew) < 2
+
+
+def test_clock_skew_sees_a_server_one_hour_behind_the_config(
+    worker_factory: Callable[..., Mt5Worker],
+) -> None:
+    """Configured +3h but the server is effectively +2h: skew ~= -3600 s."""
+    fake = FakeMt5()
+    fake.tick_mode = "advancing"
+    fake.tick_clock_offset_s = 2 * 3600
+    worker = worker_factory(fake, settings=_settings(mt5_server_utc_offset_hours=3.0))
+
+    skew = worker.clock_skew_s(GOLD).result()
+
+    assert skew is not None
+    assert abs(skew + 3600) < 2

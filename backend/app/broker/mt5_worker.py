@@ -298,6 +298,10 @@ class Mt5Worker:
         """Return contract metadata for a visible ``symbol``."""
         return self.submit("symbol_info", symbol)
 
+    def clock_skew_s(self, symbol: str) -> Future[float | None]:
+        """Return the broker-clock skew in seconds, or None when unmeasurable."""
+        return self.submit("clock_skew_s", symbol)
+
     def account_info(self) -> Future[AccountData]:
         """Return the current account snapshot."""
         return self.submit("account_info")
@@ -373,6 +377,8 @@ class Mt5Worker:
                 return self._op_ensure_symbol(*args)
             case "symbol_info":
                 return self._op_symbol_info(*args)
+            case "clock_skew_s":
+                return self._op_clock_skew_s(*args)
             case "account_info":
                 return self._op_account_info()
             case "positions":
@@ -423,6 +429,29 @@ class Mt5Worker:
         if not bool(info.visible):
             raise SymbolNotSelected(f"Symbol {symbol!r} is not in Market Watch")
         return self._symbol_spec_from(info)
+
+    def _op_clock_skew_s(self, symbol: str) -> float | None:
+        """Return ``server_stamp - (utc_now + configured)`` in seconds, or None.
+
+        A diagnostic only: it must never raise into the session.
+
+        The quote must advance between two reads 2 s apart: a stale stamp (weekend,
+        holiday, wedged feed) looks exactly like a many-hour clock error, so it is
+        never an alarm. The 2 s pause is paid once, at boot, on the command thread.
+        """
+        try:
+            first = self._mt5.symbol_info_tick(symbol)
+            if first is None:
+                return None
+            self._sleep(2.0)
+            second = self._mt5.symbol_info_tick(symbol)
+            if second is None:
+                return None
+            if int(second.time_msc) <= int(first.time_msc):
+                return None
+            return float(second.time) - (time.time() + self._offset_ms / 1000.0)
+        except Exception:  # noqa: BLE001 - a diagnostic must not break the session
+            return None
 
     def _op_account_info(self) -> AccountData:
         account = self._mt5.account_info()
