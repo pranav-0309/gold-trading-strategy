@@ -32,6 +32,15 @@ def test_rollover_boundaries_inclusive() -> None:
     assert is_rollover(_utc(*WED, 22, 0, 1)) is False
 
 
+def test_rollover_follows_us_dst() -> None:
+    # After the US fall-back (2026-11-01) rollover is 22:00-23:00 GMT, not 21:00.
+    winter = (2026, 11, 2)
+    assert is_rollover(_utc(*winter, 22, 30)) is True
+    assert is_rollover(_utc(*winter, 21, 30)) is False
+    assert is_rollover(_utc(*winter, 20, 59, 59)) is False
+    assert is_rollover(_utc(*winter, 23, 0, 1)) is False
+
+
 def test_entry_blocked_during_rollover() -> None:
     allowed, reason = entry_allowed(_utc(*WED, 21, 30))
     assert allowed is False

@@ -1,10 +1,11 @@
 """Session/rollover/weekend/news-window entry filter (plan §5.4).
 
-Rules (all times GMT/UTC):
+Rules:
 
-* Daily rollover 21:00–22:00 GMT hard-blocked, boundaries inclusive,
+* Daily rollover (17:00–18:00 New York = 21:00–22:00 GMT in US summer,
+  22:00–23:00 GMT in US winter) hard-blocked, boundaries inclusive,
   non-configurable in v1.
-* Weekend: no new entries after Friday 20:00 GMT until Sunday 22:05 GMT
+* Weekend (GMT): no new entries after Friday 20:00 GMT until Sunday 22:05 GMT
   (the broker's last Friday M15 bar is 20:45 UTC; closed by 21:00).
 * Weekend flatten is a first-class signal: :func:`should_flatten` reports
   whether ``weekendFlatTimeGMT`` (default ``"20:30"`` Friday) has passed.
@@ -19,9 +20,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
+from zoneinfo import ZoneInfo
 
-ROLLOVER_START_MIN = 21 * 60
-ROLLOVER_END_MIN = 22 * 60
+#: The FX daily rollover/swap window follows New York: 17:00–18:00 there is
+#: 21:00–22:00 GMT in US summer and 22:00–23:00 GMT in US winter. Anchoring to
+#: the zone (not a GMT constant) keeps it on the broker's 00:00–01:00 server
+#: break, which moves by an hour at the same US DST switch.
+_ROLLOVER_TZ = ZoneInfo("America/New_York")
+ROLLOVER_START_MIN = 17 * 60
+ROLLOVER_END_MIN = 18 * 60
 
 TradingSession = Literal["asian", "london", "newyork", "rollover"]
 
@@ -47,17 +54,19 @@ def _parse_hhmm(value: str) -> int:
 
 
 def is_rollover(ts: datetime) -> bool:
-    """True inside 21:00:00–22:00:00 GMT inclusive."""
-    t = _as_utc(ts)
+    """True inside 17:00:00–18:00:00 New York (21:00–22:00 GMT in US summer)."""
+    t = _as_utc(ts).astimezone(_ROLLOVER_TZ)
     secs = t.hour * 3600 + t.minute * 60 + t.second
-    return 21 * 3600 <= secs <= 22 * 3600
+    return ROLLOVER_START_MIN * 60 <= secs <= ROLLOVER_END_MIN * 60
 
 
 def session_for_timestamp(epoch_ms: int) -> TradingSession:
     """Map a UTC timestamp to the contract ``TradingSession`` (GMT estimate).
 
-    Rollover 21:00–22:00 GMT is its own session; overnight 22:00–08:00 counts
-    as Asian. Boundaries are estimates for trade labelling, not gate logic.
+    The ``rollover`` label stays on the fixed 21:00–22:00 GMT window so stored
+    labels stay comparable (the real window is 22:00–23:00 GMT in US winter;
+    :func:`is_rollover` is the DST-aware gate). Overnight 22:00–08:00 counts as
+    Asian. Boundaries are estimates for trade labelling, not gate logic.
     """
     moment = datetime.fromtimestamp(epoch_ms / 1000, tz=UTC)
     mins = moment.hour * 60 + moment.minute
@@ -97,7 +106,7 @@ def entry_allowed(
     """Return ``(allowed, reason)``; ``reason`` is None when allowed."""
     t = _as_utc(ts)
     if is_rollover(t):
-        return False, "rollover 21:00-22:00 GMT"
+        return False, "rollover 17:00-18:00 New York"
     if is_weekend_closed(t, friday_cutoff=friday_cutoff, sunday_reopen=sunday_reopen):
         return False, "weekend close"
     for w in blocked_windows:

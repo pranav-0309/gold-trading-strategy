@@ -325,8 +325,8 @@ export interface AgentRunFilter {
 /**
  * Opt-in session-transition momentum strategy. Off by default; additive block.
  * The anchor is configurable (no longer hard-wired to 06:30): the live setup
- * enters at 08:30 broker (05:30 UTC), TP 872 pips, SL 300 pips, 09:15 exit —
- * whichever of TP/stop/exit fires first.
+ * enters at 08:30 broker (05:30 UTC in US summer, 06:30 UTC in winter), TP 872
+ * pips, SL 300 pips, 09:15 exit — whichever of TP/stop/exit fires first.
  */
 export interface SessionTransitionConfig {
   enabled: boolean;

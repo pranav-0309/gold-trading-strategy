@@ -232,7 +232,7 @@ App shell: unauthenticated → `LoginView`. Authenticated → `Shell` with 4 vie
 Precondition: MT5 terminal running + logged in; backend `broker_connected=True`.
 
 1. Watch the hero card 30s: bid/ask move at least every ~2s (`ACCOUNT_SNAPSHOT_MS=2000`, ticks `250ms`). Spread = ask − bid, small positive.
-2. Session clock: compare label vs current UTC hour (`sessionForHourUtc`): Asian ~00–07, London ~07–12, NewYork ~12–21, rollover 21–22 GMT. At 21:00–22:00 GMT expect `rollover` + entries blocked.
+2. Session clock: compare label vs current UTC hour (`sessionForHourUtc`): Asian ~00–07, London ~07–12, NewYork ~12–21, rollover 21–22 GMT (summer label; the block moves to 22–23 GMT in US winter). At 17:00–18:00 New York (21:00–22:00 GMT summer / 22:00–23:00 GMT winter) expect entries blocked.
 3. Chart tabs: click M5 → M15 → H1 → H4. Each loads once (`GET /api/history?timeframe=M5…`). Expect candlesticks + forming candle + price line. Setup markers (B/S flags) appear only for `trade`-outcome runs.
 4. Kill backend mid-session (`Ctrl+C`): expect chart banner `Couldn't refresh {TF} candles — showing last-known bars` + `Retry`. Restart backend → `Retry` recovers.
 5. Account card: cross-check numbers against `curl -H "Authorization: Bearer <token>" http://localhost:8000/api/account/summary`. Caps (`dailyLossCapPct`, `drawdownGatePct`, `openRiskCapPct`) match Settings → Risk Controls.
@@ -379,7 +379,7 @@ Copy into your test run notes (Pass/Fail + build hash):
 
 1. **Stay on demo.** Server `VTMarkets-Demo` only. Never point `MT5_*` at a real account during QA.
 2. **Kill switch first.** Know where Settings → Kill Switch is before starting the loop with `LOOP_ENABLED=true`.
-3. **Weekend/rollover.** 21:00–22:00 GMT rollover + Friday cutoff + news windows block entries by design — a quiet loop then is correct behavior, not a bug.
+3. **Weekend/rollover.** Rollover (17:00–18:00 New York; 21:00–22:00 GMT in US summer, 22:00–23:00 GMT in winter) + Friday cutoff + news windows block entries by design — a quiet loop then is correct behavior, not a bug.
 4. **No secrets in reports.** Redact `*_PASSWORD`, `*_API_KEY`, `*_SECRET`, tokens from logs/screenshots.
 5. Backend `.env` (minimal shipped copy) ≠ `.env.example` (full): merge missing keys instead of overwriting your working `.env`.
 

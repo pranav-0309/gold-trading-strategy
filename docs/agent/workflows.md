@@ -211,7 +211,7 @@ collide. `fake_broker` (`:40-50`) needs symbols registered explicitly. `asyncio_
 | Frontend blank / old API URL after `.env` edit, or `npm run build` type error | Vite bakes env at start; `tsc -b` is strict | Restart `npm run dev`; fix the reported file:line — a `contract.ts` change ripples to every importer |
 | Login `401` with the right password | `backend/.env` / `CORS_ORIGINS` | Fix `.env`, **restart the backend** (env is read at boot) |
 | A live change "did not take effect" | resolution timing | Risk config = next trade; detector params + scheduler/lifecycle cutoffs = **restart** (`main.py:690-696`) — except `allowLongs`/`counterTrendEnabled`, which apply per scan |
-| Loop is quiet | by design | Rollover 21:00–22:00 GMT, Friday cutoff, news windows, 3–15 setups/day are normal. Check `GET /api/loop/status` and `setup_decisions` reasons |
+| Loop is quiet | by design | Rollover (17:00–18:00 New York; 21:00–22:00 GMT in US summer, 22:00–23:00 GMT in winter), Friday cutoff, news windows, 3–15 setups/day are normal. Check `GET /api/loop/status` and `setup_decisions` reasons |
 
 ## 11. Do-not-touch list
 

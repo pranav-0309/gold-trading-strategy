@@ -594,8 +594,8 @@ export function RiskEditor({ config }: RiskEditorProps) {
               ) : null}
             </Label>
             <p className="mt-1 text-xs text-muted-foreground">
-              Broker server clock, fixed at UTC+3 — 08:30 broker = 05:30 UTC
-              year-round. The UK changing clocks does not move this.
+              Broker server clock (UTC+3 in US summer, UTC+2 in US winter) —
+              08:30 broker is 05:30 UTC in summer and 06:30 UTC in winter.
             </p>
           </div>
           <div className="shrink-0">

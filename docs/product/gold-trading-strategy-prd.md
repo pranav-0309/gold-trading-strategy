@@ -61,7 +61,7 @@ This is the part of the system most likely to determine whether the account surv
 
 This gives a layered "de-risking after losses / cautious re-scaling after wins" behavior without letting the account blow up on a bad streak, satisfying the "doesn't go down too bad" requirement directly.
 
-- **Session policy:** trade 24/5 whenever a valid setup appears, with the rollover window (21:00–22:00 GMT) and high-impact news windows (via economic calendar) blocked.
+- **Session policy:** trade 24/5 whenever a valid setup appears, with the rollover window (17:00–18:00 New York; 21:00–22:00 GMT in US summer, 22:00–23:00 GMT in winter) and high-impact news windows (via economic calendar) blocked.
 
 ## Backtesting Layer
 

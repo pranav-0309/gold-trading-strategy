@@ -25,7 +25,7 @@ Monorepo: `backend/` (FastAPI, Python ≥3.12, `uv`) + `frontend/` (React 19 + T
 - MT5 Python package is **Windows-only**; terminal at `C:\Program Files\MetaTrader 5\terminal64.exe`. `(-10005, 'IPC timeout')` = terminal mid-update → wait/restart terminal, retry with backoff.
 - Boot: missing gold symbol = fatal; any other broker failure = degraded mode (API serves DB data, `/health/ready` reports it).
 - Single-flight by design → `409`: one backtest at a time (`BacktestRunner.has_active`), one pipeline run at a time. No concurrency knob.
-- Quiet loop is often correct: rollover 21:00–22:00 GMT, Friday cutoff, and calendar news windows block entries by design.
+- Quiet loop is often correct: rollover (17:00–18:00 New York, i.e. 21:00–22:00 GMT in US summer and 22:00–23:00 GMT in US winter), Friday cutoff, and calendar news windows block entries by design.
 - Config granularity: risk config resolves per trade (edits apply to next trade); scheduler cutoffs + lifecycle trailing/weekend resolve once at wiring (need restart). Exception — `RiskConfig.allowLongs` / `counterTrendEnabled` overlay `StrategyParams.allow_longs` / `counter_trend_enabled` **per scan** (`LiveScheduler._resolve_strategy_params`; lands on the next M15 close, ≤~35 s after the save, no restart). Never re-declare `WEEKEND_FLAT`/`FRIDAY_CUTOFF` in `Settings` — read `RiskConfig`. Live and backtest both use `StrategyParams()` defaults for parity.
 - `services/pipeline` pulls `langgraph` transitively — `app.live` and `main.py` top level must **lazily import** it (see `_pipeline_busy`, `_pipeline_runner`).
 - Ruff line-length 100, target `py312`; MT5 import alias is `mt5`. Never commit `.env`, tokens, or passwords.

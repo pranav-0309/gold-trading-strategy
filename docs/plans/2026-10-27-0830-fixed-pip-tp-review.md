@@ -30,9 +30,16 @@ trade 1 (demo account), no shadow phase.
 
 ---
 
-## 2. Broker clock — fixed GMT+3, and why that matters
+## 2. Broker clock — US-DST dependent, and why that matters
 
-- The server clock is **fixed UTC+3**, verified live on 2026-10-27 (04:55:51 UTC → tick time
+> **Correction (2026-11-01):** the broker announced server time moving GMT+3 → GMT+2 when US
+> DST ends, so the offset is **not** fixed year-round. `MT5_SERVER_UTC_OFFSET_HOURS` is 3 in US
+> summer and 2 in US winter, and 08:30 broker is 05:30 UTC in summer / 06:30 UTC in winter. The
+> "no 1-hour discontinuity" evidence below was circular — the market's own schedule is
+> server-local, so bars always look continuous under a constant shift. Everything else in this
+> plan stands; re-check the UTC equivalence before changing the anchor.
+
+- The server clock is **UTC+3 through US summer**, verified live on 2026-10-27 (04:55:51 UTC → tick time
   07:55:50) and corroborated by 18 months of stored bars with **no 1-hour discontinuity** at
   either the EU or US DST boundary. Stored bars are shifted onto the server clock in
   `app/broker/mt5_worker.py`; the runner converts with `MT5_SERVER_UTC_OFFSET_HOURS=3`.

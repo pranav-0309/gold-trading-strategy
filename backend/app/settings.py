@@ -67,7 +67,8 @@ class Settings(BaseSettings):
         ge=-12.0,
         le=14.0,
         description=(
-            "Hours the broker server clock runs ahead of UTC (VT Markets demo is +3). "
+            "Hours the broker server clock runs ahead of UTC (VT Markets demo is +3 in "
+            "US summer and +2 in US winter). "
             "Subtracted from every broker timestamp on ingress so ticks, bars, deals and "
             "session/news windows all share the true UTC base. Set 0 only for a UTC server."
         ),
